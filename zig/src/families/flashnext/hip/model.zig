@@ -1,7 +1,6 @@
 //! Flash Next on a HIP rank: the device weights the forward reads, and the dimensions this rank sees.
 const std = @import("std");
 const hip = @import("hip");
-const serve = @import("hip_serve");
 const config = @import("../config.zig");
 
 pub const Projection = hip.ops.Projection;
@@ -83,8 +82,19 @@ pub const Dims = struct {
     }
 };
 
+/// Pre-quantized INT8 (per-128 sym + fp32 scale) or 6-bit affine (per-32 lo4+hi2 + half2 scale/min) HC weights.
+pub const HcI8 = struct {
+    down_q: u64 = 0,
+    down_hi: u64 = 0,
+    down_sc: u64 = 0,
+    up_q: u64 = 0,
+    up_hi: u64 = 0,
+    up_sc: u64 = 0,
+    w12_packed: bool = false,
+};
+
 /// A hyper-connection: its stream norm's fp32 scale (W), the down projection with the inject rows under it, the up.
-pub const Hc = struct { scale: u64, down: Projection, up: Projection };
+pub const Hc = struct { scale: u64, down: Projection, up: Projection, i8: HcI8 = .{} };
 
 pub const Linear = struct {
     qkv: Projection,
@@ -147,10 +157,24 @@ pub const Model = struct {
     head: Projection,
     ple: Ple,
     mtp: ?Head = null,
+    /// The EXL3 head's screen (`head_screen=on`), null without one.
+    head_screen: ?@import("head_screen.zig").Screen = null,
+    /// A DFlash2 drafter's tapped layers and its streams' ring rows (none by default).
+    taps: @import("taps.zig").Taps = .{},
     /// The cache slots' DeltaNet plans (null: the per-row snapshot path, which keeps the state a row).
     gdn: ?*@import("gdn_replay.zig").Slots = null,
-    /// A drafter's tapped layers: each tapped layer's attention-entry mix lands in the stream's tap ring.
-    taps: serve.draft_config.Taps = .{},
+    /// Deferred anchor GDN + rolling conv + PLE shift state (preferred over `gdn` when supported).
+    anchor: ?*@import("anchor.zig").State = null,
+    /// Zeroed multi-WG indexer select scratch (`slice_rows * idx_sel_work_bytes`), self-cleared on each select.
+    idx_work: u64 = 0,
+    /// Zeroed workspace (128B flags + 516 KiB fp32 partials) for zero-spin-wait M=1 HC fusion.
+    hc_work: u64 = 0,
+    /// Tiered KV prompt staging buffers (`tier_stage.Flat`), unset for flat device KV.
+    tier_flat: @import("tier_stage.zig").Flat = .{},
+    /// Load-time sparse KV placement (`device`: flat device KV, zero overhead; `host`/`nvme`: tiered).
+    kv_tier: hip.Policy.KvTier = .device,
+    /// Load-time DeltaNet recurrent state dtype (true: fp16 state, false: fp32 state).
+    gdn_state_f16: bool = false,
 };
 
 test "a rank's dimensions: heads, value heads and the vocabulary split, the kv heads held two ranks a head" {

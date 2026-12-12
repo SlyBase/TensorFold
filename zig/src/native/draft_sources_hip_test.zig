@@ -74,6 +74,7 @@ test "draft sources: HIP Flash Next checkpoint head and explicit zero" {
     e.o.capacity = 16;
     e.act = .bf16;
     b.e = &e;
+    b.timed = null;
     b.streams = 4;
     b.drafts = 3;
     e.weights.model.mtp = null;

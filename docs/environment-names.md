@@ -226,6 +226,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `SPARK_LOAD_LIMIT_GB` | release, tool, test | other |
 | `STEP5_LOAD_LIMIT_GB` | release, tool, test | other |
 | `TEMP` | release, tool, test | writes |
+| `TENSORFOLD_ADMIT_WINDOW_MS` | release, tool, test | other |
 | `TENSORFOLD_AOTRITON` | release, tool, test | loads |
 | `TENSORFOLD_API_KEY` | release, tool, test | other |
 | `TENSORFOLD_BENCHMARK_TOKEN` | release, tool, test | other |
@@ -641,6 +642,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_FLASHNEXT_OWNED` | release, tool, test | other |
 | `TF_FLASHNEXT_PDL` | release, tool, test | other |
 | `TF_FLASHNEXT_PENALTIES` | release, tool, test | other |
+| `TF_FLASHNEXT_PLE_CACHE_MIB` | release, tool, test | other |
 | `TF_FLASHNEXT_PLE_IO` | release, tool, test | other |
 | `TF_FLASHNEXT_PREFILL_MTP_LEAN` | release, tool, test | other |
 | `TF_FLASHNEXT_PROFILE` | release, tool, test | logs |

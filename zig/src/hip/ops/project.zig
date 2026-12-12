@@ -9,6 +9,7 @@ pub const DenseTile = @import("../launches/dense.zig").Tile;
 const registry = @import("core").registry;
 const Ops = @import("ops.zig").Ops;
 const counting = @import("../launches/util.zig").counting;
+const exl3 = @import("exl3.zig");
 const Error = t.Error;
 const Tensor = t.Tensor;
 const Affine = t.Affine;
@@ -33,6 +34,7 @@ fn affineOf(proj: Projection, h: mlx.Matrix) Affine {
 pub fn project(o: Ops, x: Tensor, proj: Projection, m: usize, f32_out: bool) Error!Tensor {
     if (proj.nvfp4) |h| return nvfp4Project(o, x, proj, h, m, f32_out);
     if (proj.fp8) |h| return fp8Project(o, x, proj, h, m, f32_out);
+    if (proj.exl3) |h| return exl3.project(o, x, proj, h, m, f32_out);
     switch (proj.handle orelse {
         return error.BadShape;
     }) {
@@ -55,6 +57,8 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, m: usize, f32_out: bool) Err
                 try denseGemm(o, o.l.dense.serve, x, h.weight, out, m, proj.n, proj.k);
                 return out;
             },
+            // an EXL3 checkpoint's unquantized linears, kept in the fp16 they are stored in
+            .f16 => return exl3.plain(o, x, proj, h.weight, m, f32_out),
             else => {
                 return error.BadShape;
             },
@@ -85,6 +89,7 @@ pub fn projectSilu(o: Ops, x: Tensor, proj: Projection, m: usize, act: Tensor) E
 
 /// Up to four products of the same `m` rows in one launch; false, nothing launched, when no grouped tile takes them.
 pub fn projectGroup(o: Ops, x: Tensor, ps: []const Projection, m: usize, outs: []Tensor) Error!bool {
+    if (try exl3.projectGroup(o, x, ps, m, outs)) return true;
     var ws: [4]Affine = undefined;
     if (ps.len > ws.len) return false;
     // a decoded projection (NVFP4, FP8) has no grouped tile: false sends the caller to the plain product
@@ -252,6 +257,23 @@ pub fn embedRows(o: Ops, table: Projection, ids: u64, n: usize, out: Tensor) Err
     }
 }
 
+/// gather_rows with broadcast: `n` rows at `ids[r * id_stride]`, each written `copies` consecutive times into `out`.
+pub fn embedRowsCopies(o: Ops, table: Projection, ids: u64, n: usize, id_stride: usize, copies: usize, out: Tensor) Error!void {
+    return embedRowsCopiesStrided(o, table, ids, n, id_stride, copies, out, 0, 0);
+}
+
+/// `embedRowsCopies` with explicit output `(out_row_stride, out_stream_stride)` for padded planar streams.
+pub fn embedRowsCopiesStrided(o: Ops, table: Projection, ids: u64, n: usize, id_stride: usize, copies: usize, out: Tensor, out_row_stride: usize, out_stream_stride: usize) Error!void {
+    switch (table.handle orelse return error.BadShape) {
+        .mlx => |h| {
+            if (id_stride != copies or out_row_stride != 0 or out_stream_stride != 0) return error.BadShape;
+            return embedAffine(o, affineOf(table, h), ids, n * copies, out);
+        },
+        .dense => |h| try o.l.tf_embed_dense_copies_strided(p(h.weight), @backingInt(try kindOf(h.dtype)), @ptrFromInt(ids), int(n), int(id_stride), int(copies), int(table.k), p(out.ptr), @backingInt(out.kind), int(out_row_stride), int(out_stream_stride), o.stream),
+        .bf16 => |h| try o.l.tf_embed_dense_copies_strided(p(h.weight), @backingInt(t.Kind.bf16), @ptrFromInt(ids), int(n), int(id_stride), int(copies), int(table.k), p(out.ptr), @backingInt(out.kind), int(out_row_stride), int(out_stream_stride), o.stream),
+    }
+}
+
 /// The product of `m` rows of x with `w` as the registry sees it; a lane round keeps its decode tile at any row count.
 fn shapeOf(o: Ops, x: Tensor, w: Affine, m: usize) registry.Shape {
     return .{
@@ -283,6 +305,24 @@ pub fn affine(o: Ops, x: Tensor, w: Affine, m: usize, f32_out: bool) Error!Tenso
     var half = false;
     const z = o.l;
     const shape = shapeOf(o, x, w, m);
+    if (wmma12(o, x, &.{w}, m)) |fs| {
+        const out = try o.arena.take(m * n * @as(usize, if (f32_out) 4 else 2));
+        try fs.go(z.r, .{
+            .x = x.ptr,
+            .words = w.words,
+            .scale = .{ .p = w.scale, .kind = kind },
+            .bias = .{ .p = w.bias, .kind = kind },
+            .out = if (f32_out) out else 0,
+            .m = int(m),
+            .n = int(n),
+            .k = int(w.k),
+            .bits = w.bits,
+            .group = w.group,
+            .fp16 = 0,
+            .out16 = if (f32_out) 0 else out,
+        }, .{}, o.stream);
+        return .{ .ptr = out, .kind = if (f32_out) .f32 else x.kind };
+    }
     const tile = z.affine.choose(.project, if (o.prefill) .prefill else .decode, shape) orelse return error.BadShape;
     half = !f32_out and tile.roundsAct(shape);
     const out = try o.arena.take(m * n * @as(usize, if (half) 2 else 4));
@@ -324,7 +364,8 @@ pub fn affineGroup(o: Ops, x: Tensor, ws: []const Affine, m: usize, outs: []Tens
     const kind = ws[0].tables.table();
     var widest_w = ws[0];
     widest_w.n = widest;
-    if (z.affine.choose(.group, .decode, shapeOf(o, x, widest_w, m)) == null) return false;
+    const fast = wmma12(o, x, ws, m);
+    if (fast == null and z.affine.choose(.group, .decode, shapeOf(o, x, widest_w, m)) == null) return false;
     var sides: [4]affine_launch.Side = undefined;
     for (ws, outs[0..ws.len], sides[0..ws.len]) |w, *out, *side| {
         out.* = .{ .ptr = try o.arena.take(m * w.n * 2), .kind = x.kind };
@@ -343,8 +384,69 @@ pub fn affineGroup(o: Ops, x: Tensor, ws: []const Affine, m: usize, outs: []Tens
         .group = int(ws[0].group),
         .fp16 = @intFromBool(x.kind == .f16),
     };
+    if (fast) |fs| {
+        var group: affine_launch.StreamSides = .{ .count = @intCast(ws.len), .out_half = 1 };
+        for (sides[0..ws.len], 0..) |side, at| {
+            group.words[at] = side.words;
+            group.scale[at] = side.scale;
+            group.bias[at] = side.bias;
+            group.out[at] = side.out;
+            group.n[at] = side.n;
+        }
+        try fs.go(z.r, arg, group, o.stream);
+        return true;
+    }
     try z.affine.groupRun(z.r, arg, sides[0..ws.len], true, o.stream);
     return true;
+}
+
+/// silu(x gate) * up in x's kind in one gfx12 WMMA launch for a drafter's rows; null where the tile does not take them.
+pub fn projectPairSilu(o: Ops, x: Tensor, gate: Projection, up: Projection, m: usize) Error!?Tensor {
+    const g = switch (gate.handle orelse return null) {
+        .mlx => |h| affineOf(gate, h),
+        .dense, .bf16 => return null,
+    };
+    const u = switch (up.handle orelse return null) {
+        .mlx => |h| affineOf(up, h),
+        .dense, .bf16 => return null,
+    };
+    if (m > @import("../launches/affine_wmma12.zig").pair_rows or g.n != u.n or g.k != u.k or g.group != u.group or g.tables != u.tables) return null;
+    const fs = wmma12(o, x, &.{ g, u }, m) orelse return null;
+    const out = try o.arena.take(m * g.n * 2);
+    const kind = g.tables.table();
+    var sides: affine_launch.StreamSides = .{ .count = 2, .out_half = 1 };
+    for ([2]Affine{ g, u }, 0..) |w, at| {
+        sides.words[at] = w.words;
+        sides.scale[at] = w.scale;
+        sides.bias[at] = w.bias;
+        sides.out[at] = out;
+        sides.n[at] = int(w.n);
+    }
+    try fs.goPair(o.l.r, .{
+        .x = x.ptr,
+        .words = 0,
+        .scale = .{ .p = 0, .kind = kind },
+        .bias = .{ .p = 0, .kind = kind },
+        .out = 0,
+        .m = int(m),
+        .n = int(g.n),
+        .k = int(g.k),
+        .bits = int(g.bits),
+        .group = int(g.group),
+        .fp16 = 0,
+    }, sides, o.stream);
+    return .{ .ptr = out, .kind = x.kind };
+}
+
+/// gfx12 WMMA tile for `ws` over `m` rows outside lane rounds and prompts (keeps stream-tile sums in rounds).
+fn wmma12(o: Ops, x: Tensor, ws: []const Affine, m: usize) ?*const @import("../launches/affine_wmma12.zig").Functions {
+    const fs = if (o.l.affine.wmma12) |*fs| fs else return null;
+    if (o.prefill or o.window or !o.fused() or x.kind != .bf16 or x.ptr % 16 != 0) return null;
+    for (ws) |w| {
+        if (w.partial or w.tables == .f32 or w.words % 16 != 0) return null;
+        if (!@import("../launches/affine_wmma12.zig").takes(m, w.k, w.bits, w.group, o.draft)) return null;
+    }
+    return fs;
 }
 
 /// Routed gate and up in one launch, silu(gate) * up as epilogue into x's kind; null when the tile cannot.
@@ -470,16 +572,7 @@ fn nvfp4Project(o: Ops, x: Tensor, proj: Projection, h: quant.nvfp4.Matrix, m: u
     // the counting stream sizes the arena: no product runs on its addresses, and its kind is the one stored
     if (o.stream == counting) return .{ .ptr = try o.arena.take(m * proj.n * (if (f32_out) 4 else x.kind.size())), .kind = if (f32_out) .f32 else x.kind };
     const launched = @import("../launches/nvfp4.zig");
-    const w: launched.Weight = .{
-        .x = x.ptr,
-        .words = h.codes,
-        .scale = .{ .p = h.scale, .kind = @backingInt(h.tables) },
-        .out = wide.ptr,
-        .m = int(m),
-        .n = int(proj.n),
-        .k = int(proj.k),
-        .global = h.global,
-    };
+    const w: launched.Weight = .{ .x = x.ptr, .words = h.codes, .scale = .{ .p = h.scale, .kind = @backingInt(h.tables) }, .out = wide.ptr, .m = int(m), .n = int(proj.n), .k = int(proj.k), .global = h.global };
     // one product for every row count, so a row's bits do not depend on how many rows its round carries
     launched.Kernels.gemmGo(&o.l.nvfp4, o.l.r, w, o.stream) catch |err|
         return if (err == error.Invalid) error.BadShape else error.HipFailed;
@@ -521,7 +614,9 @@ fn nvfp4Routed(o: Ops, x: Tensor, proj: Projection, h: quant.nvfp4.Matrix, items
 
 test "a grouped product declines both ModelOpt formats; plain NVFP4 refuses stacks and routed validates before counting" {
     var arena = @import("../arena.zig").Arena.counting();
-    const o: Ops = .{ .l = undefined, .bf16 = true, .stream = null, .arena = &arena };
+    var l: launches.Launcher = undefined;
+    l.exl3_adapter = .{};
+    const o: Ops = .{ .l = &l, .bf16 = true, .stream = null, .arena = &arena };
     const x = Tensor{ .ptr = 0, .kind = .bf16 };
     const nv: Projection = .{ .n = 1024, .k = 2048, .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = 1 } };
     const fp: Projection = .{ .n = 1024, .k = 2048, .fp8 = .{ .codes = 0, .scale = 0 } };

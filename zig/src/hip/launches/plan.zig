@@ -92,6 +92,21 @@ pub fn tapRows(l: *const Launcher, x: u64, ring: u64, rows: usize, hidden: usize
     try l.flat(l.plan.tap_rows, @intCast(rows * hidden / 2), s, &a);
 }
 
+/// `tapRows` with each row's ring (`rings`, u64s, 0 skips) and position (`pos`, i32s) read on the device.
+pub fn tapRingRows(l: *const Launcher, x: u64, rings: u64, pos: u64, rows: usize, hidden: usize, tap: usize, taps: usize, tap_rows: usize, s: S) Error!void {
+    if (hidden % 2 != 0 or tap >= taps or tap_rows == 0) return invalid("ring tap");
+    var a: Args = .{};
+    try a.add(x);
+    try a.add(rings);
+    try a.add(pos);
+    try a.add(@as(c_int, @intCast(rows)));
+    try a.add(@as(c_int, @intCast(hidden)));
+    try a.add(@as(c_int, @intCast(tap)));
+    try a.add(@as(c_int, @intCast(taps)));
+    try a.add(@as(c_int, @intCast(tap_rows)));
+    try l.flat(l.plan.tap_ring_rows, @intCast(rows * hidden / 2), s, &a);
+}
+
 /// Keys a warp scores from score_span keys on, and below it (plan.hip's kScoreKeys and kScoreKeysShort).
 const score_keys = 4;
 const score_keys_short = 2;
@@ -334,6 +349,61 @@ pub fn planGatedDelta(l: *const Launcher, q: u64, k: u64, v: u64, gate: u64, bet
     try a.add(@as(c_int, @intCast(layer)));
     const wide: usize = if (dk == 128) 0 else 1;
     try l.go(l.plan.gdn[wide], dim(@divExact(dv, 8), value_heads, p.slots), dim(32, 8, 1), 0, s, &a);
+}
+
+/// Single-token (1 row/slot) batched DeltaNet recurrence for dk = 128 across active slots (0 LDS, non-temporal state).
+pub fn planGatedDeltaSingle(l: *const Launcher, q: u64, k: u64, v: u64, gate: u64, beta: u64, y: u64, p: PlanRef, layer: usize, key_heads: usize, value_heads: usize, dv: usize, s: S) Error!void {
+    if (@rem(dv, 8) != 0 or key_heads < 1 or @rem(value_heads, key_heads) != 0 or p.slots == 0) return invalid("planned gated delta single");
+    var a: Args = .{};
+    try a.add(q);
+    try a.add(k);
+    try a.add(v);
+    try a.add(gate);
+    try a.add(beta);
+    try a.add(y);
+    try a.add(@as(c_int, @intCast(key_heads)));
+    try a.add(@as(c_int, @intCast(value_heads)));
+    try a.add(@as(c_int, @intCast(dv)));
+    try a.add(p.args);
+    try a.add(@as(c_int, @intCast(layer)));
+    try l.go(l.plan.gdn1, dim(@divExact(dv, 8), value_heads, p.slots), dim(32, 8, 1), 0, s, &a);
+}
+
+/// Matches GdnConvPlan1Args in recurrence/gdn_conv_plan1.hpp.
+pub const GdnConvPlan1Args = extern struct {
+    x: u64,
+    kind: c_int,
+    weight: u64,
+    qw: u64,
+    kw_w: u64,
+    eps: f32,
+    x_in: u64 = 0,
+    ga: u64,
+    gb: u64,
+    a_log: u64,
+    dt_bias: u64,
+    y: u64,
+    flags: u64,
+    plan: PlanArgs,
+    layer: c_int,
+    channels: c_int,
+    kernel: c_int,
+    key_heads: c_int,
+    value_heads: c_int,
+    dv: c_int,
+    x_k: c_int = 0,
+};
+
+/// Single-launch fused depthwise conv + Q/K RMSNorm + optional a/b dot + gate/beta + GDN recurrence (dk=dv=128).
+pub fn planGdnConvSingle(l: *const Launcher, f16_state: bool, arg: GdnConvPlan1Args, slots: usize, s: S) Error!void {
+    if (arg.dv <= 0 or @rem(arg.dv, 32) != 0 or arg.key_heads < 1 or @rem(arg.value_heads, arg.key_heads) != 0)
+        return invalid("planned gdn conv single");
+    if (slots == 0 or arg.flags == 0 or (arg.kind != 1 and arg.kind != 2) or arg.kernel < 1 or arg.kernel > 8)
+        return invalid("planned gdn conv single");
+    var a: Args = .{};
+    try a.add(arg);
+    const f = if (f16_state) l.gdn_f16.conv_plan1 else l.plan.gdn_conv1;
+    try l.go(f, dim(@as(usize, @intCast(@divExact(arg.dv, 32))), @as(usize, @intCast(arg.value_heads)), slots), dim(256, 1, 1), 0, s, &a);
 }
 
 /// Row r of `dst` (`words` words each) from the address in `srcs[r]` (device u64s), for `rows` rows.

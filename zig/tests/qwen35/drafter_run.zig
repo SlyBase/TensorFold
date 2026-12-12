@@ -383,7 +383,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void
     if (longest + steps > ring_rows) return error.RingTooShort;
     const t_load = std.Io.Clock.awake.now(io);
     // frames of two streams at most: a lone stream's holds run frames of one, the pair's frames of two
-    const d = try Draft.init(gpa, io, e, args[0], 2);
+    const d = try Draft.init(gpa, io, qwen35.draft_target.of(e), args[0], 2);
     defer d.deinit();
     const loaded = "PASS drafter load: {d:.1} s, a draft step {d:.2} ms (past a one-draft hold)\n";
     std.debug.print(loaded, .{ ms(io, t_load) / 1e3, d.step_ms });

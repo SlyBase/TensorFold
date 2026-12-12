@@ -9,3 +9,4 @@ pub const mixers = @import("hip/mixers.zig");
 pub const model = @import("hip/model.zig");
 pub const tables = @import("hip/tables.zig");
 pub const ngram = @import("hip/ngram.zig");
+pub const kv_tier_store = @import("kv_tier_store.zig");

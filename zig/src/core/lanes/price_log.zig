@@ -45,6 +45,11 @@ pub fn line(w: *Writer, rule: anytype, plans: anytype, windows: anytype, r: Roun
     try w.print("shared price: round streams={d} sampled={d} trial={d} rows={d} ms={d:.3} head={d:.3} forward=", .{ plans.len, @intFromBool(r.sampled), @intFromBool(r.trial), rows, r.ms, r.head_ms });
     if (rule.shared_costs.get(@intCast(rows))) |v| try w.print("{d:.3}", .{v}) else try w.writeByte('-');
     if (rule.sharedPriceAt(plans.len, r.ctx_bucket, r.sampled)) |p| try w.print(" plain={d:.3} row={d:.3}", .{ p.plain, p.row }) else try w.writeAll(" plain=- row=-");
+    // the round's ms past its forward and head that the allocator learned at this many streams
+    const learned = if (r.sampled) rule.overhead.items else rule.greedy_overhead.items;
+    for (learned) |o| {
+        if (o.streams == plans.len) break try w.print(" over={d:.3}", .{o.ms});
+    } else try w.writeAll(" over=-");
     try w.writeAll(" drafts=");
     for (windows, 0..) |x, i| try w.print("{s}{d}", .{ if (i == 0) "" else ",", x.rows() - 1 });
     try w.writeAll(" depths=");

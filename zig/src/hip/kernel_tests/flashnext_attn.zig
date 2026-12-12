@@ -150,6 +150,110 @@ test "pooled block keys at device positions: the blocks a window's rows complete
     }
 }
 
+test "open-block raw ring update and strided pool match linear pool bit for bit across wrap-around" {
+    const t = try Rig.open(1 << 20);
+    defer t.close();
+    var rng: rig.Rng = .{ .state = 0x9003 };
+    const dims = 128;
+    const ratio = 4;
+    const raw_cap = 12;
+    const blocks = 6;
+    const total = blocks * ratio;
+    const width = 5 * dims;
+    const col_off = 4 * dims;
+    const hidx = try fx.acts(t, &rng, total * width, 2.0);
+    defer gpa.free(hidx);
+    const hraw = try gpa.alloc(u16, total * dims);
+    defer gpa.free(hraw);
+    for (0..total) |r| @memcpy(hraw[r * dims ..][0..dims], hidx[r * width + col_off ..][0..dims]);
+    var scale: [dims]f32 = undefined;
+    for (&scale) |*x| x.* = 1.0 + rng.unit() * 0.5;
+    var d_idx = try t.upload(hidx);
+    defer d_idx.free();
+    var d_raw_full = try t.upload(hraw);
+    defer d_raw_full.free();
+    var sc = try t.upload(&scale);
+    defer sc.free();
+    var want_buf = try t.alloc(blocks * dims * 2);
+    defer want_buf.free();
+    try t.on.fn_idx_pool(
+        ptr(?*const anyopaque, d_raw_full),
+        ptr(?*anyopaque, want_buf),
+        ptr(?[*]const f32, sc),
+        t.kind(),
+        0,
+        blocks,
+        dims,
+        ratio,
+        64,
+        1e7,
+        1e-6,
+        t.stream.handle,
+    );
+    var strided_buf = try t.alloc(blocks * dims * 2);
+    defer strided_buf.free();
+    try t.on.fn_idx_pool_strided(
+        ptr(?*const anyopaque, d_idx),
+        width,
+        col_off,
+        0,
+        ptr(?*anyopaque, strided_buf),
+        ptr(?[*]const f32, sc),
+        t.kind(),
+        0,
+        blocks,
+        dims,
+        ratio,
+        64,
+        1e7,
+        1e-6,
+        t.stream.handle,
+    );
+    var ring = try t.alloc(raw_cap * dims * 2);
+    defer ring.free();
+    try ring.fill8(0);
+    var ring_pooled = try t.alloc(blocks * dims * 2);
+    defer ring_pooled.free();
+    try ring_pooled.fill8(0xff);
+    // step through all 24 positions in windows of 1..7 spanning wrap-around of the 12-slot ring
+    const steps = [_]usize{ 3, 5, 1, 7, 4, 4 };
+    var pos: usize = 0;
+    for (steps) |n| {
+        var hpos: [8]i32 = undefined;
+        for (0..n) |i| hpos[i] = @intCast(pos + i);
+        var dpos = try t.upload(hpos[0..n]);
+        defer dpos.free();
+        try t.on.fn_idx_update_at(
+            @ptrFromInt(at(d_idx) + pos * width * 2),
+            width,
+            col_off,
+            ptr(?*anyopaque, ring),
+            raw_cap,
+            ptr(?*anyopaque, ring_pooled),
+            ptr(?[*]const f32, sc),
+            t.kind(),
+            ptr(?[*]const i32, dpos),
+            @intCast(n),
+            dims,
+            ratio,
+            64,
+            1e7,
+            1e-6,
+            t.stream.handle,
+        );
+        pos += n;
+    }
+    try t.stream.synchronize();
+    const want = try rig.download(u16, want_buf);
+    defer gpa.free(want);
+    const got_strided = try rig.download(u16, strided_buf);
+    defer gpa.free(got_strided);
+    const got_ring = try rig.download(u16, ring_pooled);
+    defer gpa.free(got_ring);
+    try std.testing.expectEqualSlices(u16, want, got_strided);
+    try std.testing.expectEqualSlices(u16, want, got_ring);
+}
+
 /// A row's keys as the reference picks them: the top best blocks (ties: lower id) in block order, then the tail.
 fn selectRef(scores: []const f32, nb: usize, end: usize, top: usize, ratio: usize, out: *std.ArrayList(i32)) !void {
     const order = try gpa.alloc(usize, nb);

@@ -2,11 +2,18 @@
 const std = @import("std");
 const hip = @import("hip");
 const model = @import("model.zig");
+const kv_tier = @import("../kv_tier_store.zig");
+const kv_pages = @import("kv_pages.zig");
 
 const Dims = model.Dims;
 
-/// Most rows a verified window holds: the pending token and up to seven drafts (copies use the width; MTP drafts 3).
-pub const max_window = 8;
+/// Most rows a verified window holds: the pending token and up to 15 drafts (copies use the width; MTP drafts 3).
+pub const max_window = 16;
+
+/// Ring slots kept for unpooled raw indexer keys: holds any open block prefix plus a full verify window.
+pub fn rawCap(ratio: usize) usize {
+    return std.mem.alignForward(usize, ratio - 1 + max_window, ratio);
+}
 
 /// Where the bytes of one sparse layer's caches start, and their strides.
 pub const SparseView = struct { k: u64, v: u64, raw: u64, pooled: u64 };
@@ -19,6 +26,7 @@ pub const Layout = struct {
     linear: usize,
     act: usize,
     cap: usize,
+    raw_cap: usize,
     kv_bytes: usize,
     raw_bytes: usize,
     pooled_bytes: usize,
@@ -30,33 +38,65 @@ pub const Layout = struct {
     head_dim: usize,
     index_dim: usize,
     ratio: usize,
+    tiered: bool = false,
+    planned: bool = false,
+    state_f16: bool = false,
+    /// Side buffers for planned prompt-cache marks inside a chunk (forward.Mark); unplanned: snapshots.
+    sides: usize = 0,
+
+    /// Whether `policy` enables FP16 DeltaNet recurrent state for `d`.
+    pub fn useStateF16(d: Dims, policy: hip.Policy) bool {
+        return policy.kernels != .reference and policy.gdn_state == .f16 and d.key_dim == 128 and d.value_dim == 128;
+    }
 
     pub fn of(d: Dims, kinds: []const bool, cap: usize, act: model.Kind) Layout {
+        return ofMode(d, kinds, cap, act, false, false, false);
+    }
+
+    pub fn ofTiered(d: Dims, kinds: []const bool, cap: usize, act: model.Kind) Layout {
+        return ofMode(d, kinds, cap, act, true, false, false);
+    }
+
+    pub fn ofWith(d: Dims, kinds: []const bool, cap: usize, act: model.Kind, tiered: bool, planned: bool) Layout {
+        return ofMode(d, kinds, cap, act, tiered, planned, false);
+    }
+
+    pub fn ofWithState(d: Dims, kinds: []const bool, cap: usize, act: model.Kind, tiered: bool, planned: bool, state_f16: bool) Layout {
+        return ofMode(d, kinds, cap, act, tiered, planned, state_f16);
+    }
+
+    fn ofMode(d: Dims, kinds: []const bool, cap: usize, act: model.Kind, tiered: bool, planned: bool, state_f16: bool) Layout {
         var sparse: usize = 0;
         for (kinds) |linear| sparse += @intFromBool(!linear);
         const a = act.size();
         const blocks = cap / d.index_ratio + 1;
+        const raw_cap = rawCap(d.index_ratio);
+        const state_elem: usize = if (state_f16) 2 else 4;
         return .{
             .sparse = sparse,
             .linear = kinds.len - sparse,
             .act = a,
             .cap = cap,
+            .raw_cap = raw_cap,
             .kv_bytes = d.kv_heads * cap * d.head_dim * a,
-            .raw_bytes = cap * d.index_dim * a,
+            .raw_bytes = raw_cap * d.index_dim * a,
             .pooled_bytes = blocks * d.index_dim * a,
             .conv_bytes = (d.conv - 1) * d.convWidth() * 4,
-            .state_bytes = d.value_heads * d.key_dim * d.value_dim * 4,
+            .state_bytes = d.value_heads * d.key_dim * d.value_dim * state_elem,
             .tail_rows = d.ngram * (d.ple_taps - 1),
             .tail_bytes = d.ngram * (d.ple_taps - 1) * d.wide() * a,
             .kv_heads = d.kv_heads,
             .head_dim = d.head_dim,
             .index_dim = d.index_dim,
             .ratio = d.index_ratio,
+            .tiered = tiered,
+            .planned = planned,
+            .state_f16 = state_f16,
         };
     }
 
-    fn sparseBytes(l: Layout) usize {
-        return 2 * l.kv_bytes + l.raw_bytes + l.pooled_bytes;
+    pub fn sparseBytes(l: Layout) usize {
+        return (if (l.tiered) 0 else 2 * l.kv_bytes) + l.raw_bytes + l.pooled_bytes;
     }
 
     fn linearBytes(l: Layout) usize {
@@ -73,16 +113,21 @@ pub const Layout = struct {
         return l.sparse * l.sparseBytes() + l.linear * l.linearBytes() + l.tail_bytes;
     }
 
-    /// Bytes of the state after `at` positions: the sparse layers' first `at` rows, the rest whole.
+    /// Bytes of the state after `at` positions: the sparse layers' first `at` rows and raw ring, the rest whole.
     pub fn stateBytes(l: Layout, at: usize) usize {
-        const sparse_rows = 2 * l.kv_heads * at * l.head_dim * l.act + at * l.index_dim * l.act +
+        const sparse_rows = 2 * l.kv_heads * at * l.head_dim * l.act + l.raw_bytes +
             at / l.ratio * l.index_dim * l.act;
         return l.sparse * sparse_rows + l.linear * l.linearBytes() + l.tail_bytes;
     }
 
-    /// Device bytes of a window's snapshots: every DeltaNet layer's conv tail and state after each row.
+    /// Device bytes of a window's snapshots: every DeltaNet layer's conv tail and state (when planned: the mark sides).
     pub fn windowBytes(l: Layout) usize {
-        return max_window * l.linear * l.linearBytes();
+        return if (l.planned) l.sides * l.sideBytes() else max_window * l.linear * l.linearBytes();
+    }
+
+    /// Bytes one mark's side buffer takes in the window buffer: the caches past the sparse layers, 256-aligned.
+    pub fn sideBytes(l: Layout) usize {
+        return std.mem.alignForward(usize, l.restBytes(), 256);
     }
 
     /// Device bytes of the n-gram conv's input over a window: the tail, then the window's rows.
@@ -108,9 +153,17 @@ pub const Caches = struct {
     history: [2]i64,
     /// The slot these caches fill in the engine's pool (every rank's the same): a round's graph is keyed by it.
     id: u32 = 0,
-    /// A drafter's tap ring (`ringBytes` + 8-byte self-pointer descriptor at `tap_desc`); null without a drafter.
-    tap: ?hip.DeviceBuffer = null,
-    tap_desc: u64 = 0,
+    /// Tiered sparse KV storage when policy.kv != .device (null: flat device KV, zero overhead).
+    tier: ?*kv_tier.StreamTier = null,
+    /// `mem` as a reserved range on the shared pool's pages (null: one allocation of its own).
+    paged: ?*kv_pages.Slot = null,
+    /// The slot's DFlash2 tap ring (taps.zig), the pool's; 0: untapped.
+    tap: u64 = 0,
+    /// First position currently valid in `tap` (maxInt until written by prompt final-row copy or decode).
+    tap_from: usize = std.math.maxInt(usize),
+    /// Shared prompt tap slice pointer and generation for this stream's most recent prefill pass.
+    prompt_tap_buf: u64 = 0,
+    prompt_tap_gen: u64 = 0,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -121,7 +174,38 @@ pub const Caches = struct {
         act: model.Kind,
         eos: i64,
     ) !Caches {
-        const layout = Layout.of(dims, kinds, cap, act);
+        return initPolicy(gpa, d, dims, kinds, cap, act, eos, .{});
+    }
+
+    pub fn initPolicy(
+        gpa: std.mem.Allocator,
+        d: *const hip.Runtime,
+        dims: Dims,
+        kinds: []const bool,
+        cap: usize,
+        act: model.Kind,
+        eos: i64,
+        policy: hip.Policy,
+    ) !Caches {
+        return initWith(gpa, d, dims, kinds, cap, act, eos, policy, false, 0, null);
+    }
+
+    pub fn initWith(
+        gpa: std.mem.Allocator,
+        d: *const hip.Runtime,
+        dims: Dims,
+        kinds: []const bool,
+        cap: usize,
+        act: model.Kind,
+        eos: i64,
+        policy: hip.Policy,
+        planned: bool,
+        sides: usize,
+        pages: ?*kv_pages.Shared,
+    ) !Caches {
+        const tiered = policy.kv != .device;
+        var layout = Layout.ofWithState(dims, kinds, cap, act, tiered, planned, Layout.useStateF16(dims, policy));
+        layout.sides = sides;
         const slot = try gpa.alloc(usize, kinds.len);
         errdefer gpa.free(slot);
         var counts: [2]usize = .{ 0, 0 };
@@ -131,13 +215,33 @@ pub const Caches = struct {
         }
         const linear = try gpa.dupe(bool, kinds);
         errdefer gpa.free(linear);
-        var mem = try hip.DeviceBuffer.alloc(d, layout.bytes());
-        errdefer mem.free();
-        try mem.fill8(0);
+        const paged = if (pages != null and !tiered) try kv_pages.Slot.init(pages.?, layout) else null;
+        errdefer if (paged) |p| p.deinit();
+        var mem = if (paged) |p| hip.DeviceBuffer{ .r = d, .ptr = @ptrFromInt(p.base), .len = layout.bytes() } else try hip.DeviceBuffer.alloc(d, layout.bytes());
+        errdefer if (paged == null) mem.free();
+        try zeroRest(mem, layout);
         var window = try hip.DeviceBuffer.alloc(d, @max(layout.windowBytes(), 4));
         errdefer window.free();
         var cin = try hip.DeviceBuffer.alloc(d, layout.cinBytes());
         errdefer cin.free();
+        var tier: ?*kv_tier.StreamTier = null;
+        if (tiered and layout.sparse > 0) {
+            tier = try kv_tier.StreamTier.init(gpa, d, .{
+                .tier = policy.kv,
+                .sparse_layers = layout.sparse,
+                .kv_heads = dims.kv_heads,
+                .head_dim = dims.head_dim,
+                .ratio = dims.index_ratio,
+                .act_bytes = act.size(),
+                .cap = cap,
+                .window_tokens = policy.kv_window,
+                .hot_blocks = policy.kv_hot_blocks,
+                .host_mib = policy.kv_host_mib,
+                .dir = policy.kv_dir.slice() orelse "/tmp",
+                .corrupt_block = policy.kv_corrupt_block,
+            });
+        }
+        errdefer if (tier) |t| t.deinit();
         return .{
             .layout = layout,
             .slot = slot,
@@ -146,65 +250,58 @@ pub const Caches = struct {
             .window = window,
             .cin = cin,
             .history = .{ eos, eos },
+            .tier = tier,
+            .paged = paged,
         };
     }
 
-    /// The state of fresh caches again, the memory kept: zeros, no positions, eos before any row.
+    /// Zeros only linear conv/recurrent states and the n-gram tail; sparse KV/indexer rows stay unzeroed past len.
+    fn zeroRest(mem: hip.DeviceBuffer, l: Layout) !void {
+        const off = l.sparse * l.sparseBytes();
+        const n = l.restBytes();
+        if (n == 0) return;
+        const addr = mem.base() + off;
+        const ptr: hip.abi.DevicePtr = @ptrFromInt(addr);
+        if (addr % 4 == 0 and n % 4 == 0) {
+            try hip.runtime.check(mem.r.api.hipMemsetD32(ptr, 0, n / 4));
+        } else {
+            try hip.runtime.check(mem.r.api.hipMemset(ptr, 0, n));
+        }
+        try hip.runtime.check(mem.r.api.hipStreamSynchronize(null));
+    }
+
+    /// The state of fresh caches again, the memory kept: linear + n-gram tail zeroed, no positions, eos before any row.
     pub fn reset(c: *Caches, eos: i64) !void {
-        try c.mem.fill8(0);
+        try zeroRest(c.mem, c.layout);
+        if (c.tier) |t| try t.reset();
         c.len = 0;
         c.pooled = 0;
         c.history = .{ eos, eos };
-    }
-
-    /// Device bytes reserved for a tap ring of `ring_bytes` plus its trailing 8-byte device descriptor.
-    pub fn tapBytes(ring_bytes: usize) usize {
-        return if (ring_bytes == 0) 0 else std.mem.alignForward(usize, ring_bytes, 8) + 8;
-    }
-
-    /// Initializes stream caches and attaches a tap ring when `tap_ring_bytes` is nonzero.
-    pub fn initWithTap(
-        gpa: std.mem.Allocator,
-        d: *const hip.Runtime,
-        dims: Dims,
-        kinds: []const bool,
-        cap: usize,
-        act: hip.ops.Kind,
-        eos: i64,
-        tap_ring_bytes: usize,
-    ) !Caches {
-        var c = try init(gpa, d, dims, kinds, cap, act, eos);
-        errdefer c.deinit(gpa);
-        if (tap_ring_bytes > 0) try c.attachTap(d, tap_ring_bytes);
-        return c;
-    }
-
-    /// Allocates this stream's tap ring (`bytes`) with a trailing 8-byte device descriptor pointing to its base.
-    pub fn attachTap(c: *Caches, d: *const hip.Runtime, bytes: usize) !void {
-        if (bytes == 0 or c.tap != null) return;
-        const aligned = std.mem.alignForward(usize, bytes, 8);
-        var buf = try hip.DeviceBuffer.alloc(d, tapBytes(bytes));
-        errdefer buf.free();
-        try buf.fill8(0);
-        const base = buf.base();
-        try buf.upload(aligned, std.mem.asBytes(&base));
-        c.tap = buf;
-        c.tap_desc = base + aligned;
+        c.tap_from = std.math.maxInt(usize);
+        c.prompt_tap_buf = 0;
+        c.prompt_tap_gen = 0;
     }
 
     pub fn deinit(c: *Caches, gpa: std.mem.Allocator) void {
-        if (c.tap) |*t| t.free();
+        if (c.tier) |t| t.deinit();
         c.cin.free();
         c.window.free();
-        c.mem.free();
+        if (c.paged) |p| p.deinit() else c.mem.free();
         gpa.free(c.slot);
         gpa.free(c.linear);
         c.* = undefined;
     }
 
+    /// Before a forward writes rows [pos, pos + rows): a tier's blocks made ready, a paged range's pages mapped.
+    pub fn prepareWrite(c: *const Caches, pos: usize, rows: usize, stream: hip.abi.Stream) !void {
+        if (c.tier) |t| try t.prepareWrite(pos, rows, stream);
+        if (c.paged) |p| try p.cover(pos + rows);
+    }
+
     pub fn sparse(c: *const Caches, layer: usize) SparseView {
         const l = c.layout;
         const at = c.mem.base() + c.slot[layer] * l.sparseBytes();
+        if (l.tiered) return .{ .k = 0, .v = 0, .raw = at, .pooled = at + l.raw_bytes };
         return .{
             .k = at,
             .v = at + l.kv_bytes,
@@ -252,6 +349,12 @@ pub const Pool = struct {
     slots: std.ArrayList(?Caches) = .empty,
     /// Each slot's buffers as made (zeros: none yet), leased or not: caches made elsewhere never take a slot's graphs.
     made: std.ArrayList([3]u64) = .empty,
+    /// Each slot's tap ring bytes (0: none) on `driver`, set before any slot is made, and the slot-indexed rings.
+    tap_bytes: usize = 0,
+    driver: ?*const hip.Runtime = null,
+    rings: std.ArrayList(?hip.DeviceBuffer) = .empty,
+    /// The pages every slot's KV maps from when the caches are paged (kv_pages.zig), made before any slot.
+    pages: ?*kv_pages.Shared = null,
 
     /// Slot `slot`'s caches, fresh (`maker.caches(cap)` makes them the first time); a failed reset keeps them there.
     pub fn lease(
@@ -276,16 +379,53 @@ pub const Pool = struct {
     pub fn make(p: *Pool, gpa: std.mem.Allocator, slot: u32, cap: usize, maker: anytype) !void {
         while (p.slots.items.len <= slot) try p.slots.append(gpa, null);
         while (p.made.items.len <= slot) try p.made.append(gpa, .{ 0, 0, 0 });
+        while (p.rings.items.len <= slot) try p.rings.append(gpa, null);
         const held = &p.slots.items[slot];
         if (held.* != null) return;
-        held.* = try maker.caches(cap);
-        held.*.?.id = slot;
+        var c = try maker.caches(cap);
+        errdefer c.deinit(gpa);
+        c.id = slot;
+        // the slot's tap ring first: a failed one leaves the slot unmade, never made without its ring
+        if (p.driver) |d| if (p.tap_bytes > 0) {
+            if (p.rings.items[slot]) |r| {
+                c.tap = r.base();
+            } else {
+                var r = try hip.DeviceBuffer.alloc(d, p.tap_bytes);
+                errdefer r.free();
+                try r.fill8(0);
+                c.tap = r.base();
+                p.rings.items[slot] = r;
+            }
+        };
+        held.* = c;
         p.made.items[slot] = buffersOf(&held.*.?);
     }
 
-    /// A finished stream's caches back to their slot.
+    /// A finished stream's caches back to their slot, the pages it grew into back to the pool.
     pub fn unlease(p: *Pool, c: Caches) void {
+        if (c.paged) |s| s.release();
         p.slots.items[c.id] = c;
+    }
+
+    /// Frees unleased slots `>= keep` and their tap rings so startup timing leaves only slot 0 resident.
+    pub fn trim(p: *Pool, gpa: std.mem.Allocator, keep: usize) void {
+        if (p.slots.items.len <= keep) return;
+        for (p.slots.items[keep..], p.made.items[keep..]) |*c, *m| {
+            if (c.*) |*x| {
+                x.deinit(gpa);
+                c.* = null;
+            }
+            m.* = .{ 0, 0, 0 };
+        }
+        if (p.rings.items.len > keep) {
+            for (p.rings.items[keep..]) |*r| if (r.*) |*buf| {
+                buf.free();
+                r.* = null;
+            };
+            p.rings.shrinkRetainingCapacity(keep);
+        }
+        p.slots.shrinkRetainingCapacity(keep);
+        p.made.shrinkRetainingCapacity(keep);
     }
 
     /// Whether `c` holds the buffers its slot was made with, the ones a graph keyed by that slot names.
@@ -298,20 +438,13 @@ pub const Pool = struct {
         return .{ c.mem.base(), c.window.base(), c.cin.base() };
     }
 
-    /// Drops idle pooled caches and recorded buffer addresses so later leases reallocate with current settings.
-    pub fn clear(p: *Pool, gpa: std.mem.Allocator) void {
-        for (p.slots.items) |*c| {
-            if (c.*) |*x| x.deinit(gpa);
-            c.* = null;
-        }
-        p.slots.clearRetainingCapacity();
-        p.made.clearRetainingCapacity();
-    }
-
     pub fn deinit(p: *Pool, gpa: std.mem.Allocator) void {
-        p.clear(gpa);
+        for (p.slots.items) |*c| if (c.*) |*x| x.deinit(gpa);
         p.slots.deinit(gpa);
         p.made.deinit(gpa);
+        for (p.rings.items) |*r| if (r.*) |*buf| buf.free();
+        p.rings.deinit(gpa);
+        if (p.pages) |s| s.deinit();
     }
 };
 
@@ -325,12 +458,12 @@ test "a stream's bytes at tp 4: 12 sparse layers' caches, 36 DeltaNet states and
     const l = Layout.of(d, &kinds, 4096, .f16);
     try std.testing.expectEqual(@as(usize, 12), l.sparse);
     try std.testing.expectEqual(@as(usize, 36), l.linear);
-    const per_layer = 2 * 4096 * 256 * 2 + 4096 * 128 * 2 + 1025 * 128 * 2;
+    const per_layer = 2 * 4096 * 256 * 2 + rawCap(4) * 128 * 2 + 1025 * 128 * 2;
     const linear = 3 * 2560 * 4 + 12 * 128 * 128 * 4;
     try std.testing.expectEqual(@as(usize, 12 * per_layer + 36 * linear + 9 * 10240 * 2), l.bytes());
 }
 
-test "a window's snapshots hold eight rows at tp 4: the pending token and seven copied or drafted ones" {
+test "a window's snapshots hold max_window rows at tp 4: the pending token and its copied or drafted ones" {
     const config = @import("../config.zig");
     var c = try config.parse(std.testing.allocator, @embedFile("../fixtures/config.json"));
     defer c.deinit();
@@ -339,61 +472,23 @@ test "a window's snapshots hold eight rows at tp 4: the pending token and seven 
     for (&kinds, 0..) |*k, i| k.* = (try c.kind(i)) == .linear_attention;
     const l = Layout.of(d, &kinds, 4096, .f16);
     const linear = 3 * 2560 * 4 + 12 * 128 * 128 * 4;
-    try std.testing.expectEqual(@as(usize, 8 * 36 * linear), l.windowBytes());
-    try std.testing.expectEqual(l.tail_bytes + 8 * (l.tail_bytes / l.tail_rows), l.cinBytes());
+    try std.testing.expectEqual(@as(usize, max_window * 36 * linear), l.windowBytes());
+    try std.testing.expectEqual(l.tail_bytes + max_window * (l.tail_bytes / l.tail_rows), l.cinBytes());
 }
 
-test "Pool.clear frees idle cached slots and invalidates recorded buffer identities" {
-    const State = struct {
-        var frees: usize = 0;
-        fn free(_: hip.abi.DevicePtr) callconv(.c) hip.abi.Result {
-            frees += 1;
-            return 0;
-        }
-    };
-    State.frees = 0;
-    var r: hip.Runtime = undefined;
-    r.api.hipFree = State.free;
-
-    const gpa = std.testing.allocator;
-    const Maker = struct {
-        r: *const hip.Runtime,
-        gpa: std.mem.Allocator,
-        made: usize = 0,
-        pub fn caches(m: *@This(), _: usize) !Caches {
-            m.made += 1;
-            const base = m.made * 0x10000;
-            return .{
-                .layout = undefined,
-                .slot = try m.gpa.alloc(usize, 1),
-                .linear = try m.gpa.alloc(bool, 1),
-                .mem = .{ .r = m.r, .ptr = @ptrFromInt(base + 0x1000), .len = 0 },
-                .window = .{ .r = m.r, .ptr = @ptrFromInt(base + 0x2000), .len = 0 },
-                .cin = .{ .r = m.r, .ptr = @ptrFromInt(base + 0x3000), .len = 0 },
-                .history = .{ 0, 0 },
-                .tap = if (m.made == 2) .{ .r = m.r, .ptr = @ptrFromInt(base + 0x4000), .len = 0 } else null,
-                .tap_desc = if (m.made == 2) base + 0x4008 else 0,
-            };
-        }
-    };
-
-    var pool: Pool = .{};
-    defer pool.deinit(gpa);
-    var maker: Maker = .{ .r = &r, .gpa = gpa };
-    try pool.make(gpa, 0, 64, &maker);
-    const first = pool.slots.items[0].?;
-    try std.testing.expect(pool.holds(&first));
-    try std.testing.expectEqual(@as(u64, 0), first.tap_desc);
-
-    pool.clear(gpa);
-    try std.testing.expectEqual(@as(usize, 0), pool.slots.items.len);
-    try std.testing.expectEqual(@as(usize, 0), pool.made.items.len);
-    try std.testing.expect(!pool.holds(&first));
-    try std.testing.expectEqual(@as(usize, 3), State.frees);
-
-    try pool.make(gpa, 0, 64, &maker);
-    const second = pool.slots.items[0].?;
-    try std.testing.expect(pool.holds(&second));
-    try std.testing.expect(!pool.holds(&first));
-    try std.testing.expect(second.tap_desc != 0);
+test "fp16 DeltaNet state halves state_bytes when policy selects gdn_state=f16" {
+    const config = @import("../config.zig");
+    var c = try config.parse(std.testing.allocator, @embedFile("../fixtures/config.json"));
+    defer c.deinit();
+    const d = try Dims.of(&c, 1);
+    var kinds: [48]bool = undefined;
+    for (&kinds, 0..) |*k, i| k.* = (try c.kind(i)) == .linear_attention;
+    var pol: hip.Policy = .{};
+    try std.testing.expect(!Layout.useStateF16(d, pol));
+    try pol.apply("gdn_state=f16");
+    try std.testing.expect(Layout.useStateF16(d, pol));
+    const l32 = Layout.ofWithState(d, &kinds, 4096, .bf16, false, true, false);
+    const l16 = Layout.ofWithState(d, &kinds, 4096, .bf16, false, true, true);
+    try std.testing.expectEqual(l32.state_bytes / 2, l16.state_bytes);
+    try std.testing.expect(l16.state_f16);
 }

@@ -418,4 +418,17 @@ tf_tap_rows(const unsigned* x, unsigned* ring, int rows, int hidden, int tap, in
     ring[((pos0 + r) % tap_rows * taps + tap) * pairs + j] = x[i];
 }
 
+// tf_tap_rows with each row's ring (`rings`, 0 skips) and position (`pos`) read on the device (graph replays).
+__global__ void __launch_bounds__(256)
+tf_tap_ring_rows(const unsigned* x, const unsigned long long* rings, const int* pos, int rows, int hidden, int tap, int taps, int tap_rows) {
+    const long long i = gid();
+    const int pairs = hidden / 2;
+    if (i >= static_cast<long long>(rows) * pairs) return;
+    const int r = static_cast<int>(i / pairs);
+    const int j = static_cast<int>(i % pairs);
+    unsigned* ring = reinterpret_cast<unsigned*>(rings[r]);
+    if (ring == nullptr) return;
+    ring[(static_cast<long long>(pos[r] % tap_rows) * taps + tap) * pairs + j] = x[i];
+}
+
 }  // extern "C"

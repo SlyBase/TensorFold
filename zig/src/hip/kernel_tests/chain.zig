@@ -240,6 +240,59 @@ fn promptPrep(t: *Rig, rng: *rig.Rng, rows: usize, with_state: bool) !void {
     }
     try t.stream.synchronize();
     for (0..6) |i| try same(bufs[0][i], bufs[1][i]);
+    if (with_state) try windowEqualsPrompt(t, x, weight, hs, norm, dev_a, dev_b, dev_log, bufs[1], rows, kw, vw, vheads, eps);
+}
+
+/// A window's conv split from the same state writes the prompt prep's q, k, v, gate and beta, byte for byte.
+fn windowEqualsPrompt(
+    t: *Rig,
+    x: DeviceBuffer,
+    weight: DeviceBuffer,
+    hs: []const f32,
+    norm: DeviceBuffer,
+    dev_a: DeviceBuffer,
+    dev_b: DeviceBuffer,
+    dev_log: DeviceBuffer,
+    prompt: [6]DeviceBuffer,
+    rows: usize,
+    kw: usize,
+    vw: usize,
+    vheads: usize,
+    eps: f32,
+) !void {
+    var state = try t.upload(hs);
+    defer state.free();
+    var outs: [5]DeviceBuffer = .{ try t.alloc(rows * kw * 4), try t.alloc(rows * kw * 4), try t.alloc(rows * vw * 4), try t.alloc(rows * vheads * 4), try t.alloc(rows * vheads * 4) };
+    defer for (&outs) |*b| b.free();
+    try t.on.tf_conv_split(.{
+        .x = at(x),
+        .kind = t.kind(),
+        .weight = at(weight),
+        .state = at(state),
+        .states = 0,
+        .qn = at(outs[0]),
+        .kn = at(outs[1]),
+        .v = at(outs[2]),
+        .channels = @intCast(2 * kw + vw),
+        .kernel = 4,
+        .rows = @intCast(rows),
+        .kw = @intCast(kw),
+        .vw = @intCast(vw),
+        .qw = at(norm),
+        .kw_w = at(norm) + 512,
+        .eps = eps,
+        .norm = 128,
+        .ga = at(dev_a),
+        .gb = at(dev_b),
+        .a_log = at(dev_log),
+        .dt_bias = at(dev_log) + vheads * 4,
+        .gate = at(outs[3]),
+        .beta = at(outs[4]),
+        .gcount = @intCast(rows * vheads),
+        .heads = @intCast(vheads),
+    }, t.stream.handle);
+    try t.stream.synchronize();
+    for (outs, prompt[0..5]) |w, p| try same(w, p);
 }
 
 test "the prompt's merged conv, split, norms and gates write the chain's q, k, v, gate, beta and conv state" {

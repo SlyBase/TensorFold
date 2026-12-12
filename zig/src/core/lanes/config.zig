@@ -74,6 +74,10 @@ pub const Model = struct {
     context_copies: bool = false, // a lone head window shares its agreeing copy path and appends the rest
     copy_match: i64 = 8, // matching history tokens a copy needs
     lone_copies: bool = true, // a lone stream proposes copies (false: only streams in shared rounds do)
+    copy_agree: u32 = 0, // a lone copy takes the round only if its first N tokens are the head's drafts (0: always)
+    whole_copies: bool = false, // a lone copy proposes the whole window, not the 3, 7, 15 ramp a miss restarts
+    copy_hold: u32 = 1, // head drafts held for a round a copy is ahead of (Constants.copy_hold)
+    copy_tail: bool = false, // a lone head chain whose drafts continue a long context match appends its copy
 };
 
 pub const Config = struct {
@@ -125,6 +129,7 @@ pub const Config = struct {
     depth_prior: []f64,
     family_costs: Table,
     shared_costs: Table,
+    measured_shared: bool = false, // true when shared_costs came from dedicated multi-stream timing
     lane_costs: Table, // window ms by rows to 64 (lanes/plan_lanes.zig)
     mtp_step_ms: f64,
     draft_step_ms: f64 = 0, // Model.draft_step_ms
@@ -135,6 +140,9 @@ pub const Config = struct {
     enter_match: i64 = 8, // matching tokens a copy needs (rejects coincidental indentation)
     copy_rate: f64 = 0.94, // a copied token's chance of landing in allocation
     lone_copies: bool = true, // Model.lone_copies
+    copy_agree: u32 = 0, // Model.copy_agree
+    whole_copies: bool = false, // Model.whole_copies
+    copy_tail: bool = false, // Model.copy_tail
     k: Constants = .{},
 
     pub fn init(gpa: Allocator, m: Model, max_rows: u32, max_draft: u32) !Config {
@@ -186,6 +194,9 @@ pub const Config = struct {
             .context_copies = m.context_copies and m.copy_drafts,
             .enter_match = @max(1, m.copy_match),
             .lone_copies = m.lone_copies,
+            .copy_agree = m.copy_agree,
+            .whole_copies = m.whole_copies,
+            .copy_tail = m.copy_tail and m.copy_drafts,
             .lone_cost_tile = m.lone_cost_tile,
             .family_width = width,
             .max_copy = max_copy,
@@ -215,6 +226,7 @@ pub const Config = struct {
             .depth_prior = depth_prior,
             .family_costs = family_costs,
             .shared_costs = try alloc.extendCosts(gpa, timed.items, batch_rows),
+            .measured_shared = m.window_costs_lone and m.shared_costs.len > 0,
             .lane_costs = try alloc.extendCosts(gpa, m.lane_costs, 64),
             .mtp_step_ms = m.mtp_step_ms,
             .k = .{
@@ -227,6 +239,7 @@ pub const Config = struct {
                 .grant_slack = if (m.draft_slack > 0) m.draft_slack else (Constants{}).grant_slack,
                 .short_slack = if (m.draft_slack > 0) m.draft_slack else (Constants{}).short_slack,
                 .copy_first = m.copy_first and !m.context_copies,
+                .copy_hold = @max(1, m.copy_hold),
                 .floor_rates = m.floor_rates,
                 .hold_costs = m.hold_costs,
                 .absorb_ms = m.absorb_ms,

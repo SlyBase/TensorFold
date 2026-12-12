@@ -156,6 +156,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     const dense_tune_run = b.addRunArtifact(b.addTest(.{ .root_module = dense_tune_module }));
     dense_tune_run.has_side_effects = true; // timings: run every time, never from the cache
     b.step("hip-dense-tune", "Time the dot2 and WMMA BF16 dense tiles at Qwen3-8B's shapes (-Dhip-arch)").dependOn(&dense_tune_run.step);
+    inline for (.{ @import("gdn_wy.zig").benchSteps, @import("exl3_hip.zig").bench }) |bench| bench(b, target, hip_include, objects, coreModule(b, target));
     const stub_kernels = b.createModule(.{ .root_source_file = b.addWriteFiles().add("kernels.zig", stub) });
     const host = engineModules(b, b.graph.host, .Debug, stub_kernels, null);
     const body_images = b.createModule(.{ .root_source_file = b.addWriteFiles().add("gfx942-compile-kernels.zig", b.fmt("pub const arch = \"gfx942\";\npub const images: [{d}][]align(8) const u8 = @splat(&.{{}});\n", .{groups.len})) });
@@ -392,6 +393,9 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
             .{ .name = "core", .module = core },
             .{ .name = "engine_api", .module = api },
             .{ .name = "hip_serve", .module = serve },
+            .{ .name = "qwen_hip_vision", .module = qwen_vision },
+            // the DFlash2 drafter (qwen3_5's HIP drafter over a flashnext target)
+            .{ .name = "qwen3_5", .module = family },
         },
     });
     const nemotron = b.createModule(.{
@@ -468,39 +472,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
     };
 }
 pub const server = hip_tools.server;
-/// A group's source and whether it compiles with IEEE arithmetic (`strict`: -O2 -fno-fast-math, IEEE denormals).
-const Source = struct { path: []const u8, strict: bool = false };
-/// The model-free kernels' source groups, in zig/src/hip/kernels.zig's Group order.
-const groups = [_]Source{
-    .{ .path = "ops/ops.hip" },
-    .{ .path = "ops/act.hip" },
-    .{ .path = "attention/attention.hip" },
-    .{ .path = "recurrence/gated_delta.hip" },
-    .{ .path = "attention/prefill.hip" },
-    .{ .path = "decode/decode.hip" },
-    .{ .path = "decode/plan.hip" },
-    .{ .path = "tiles/dot2_tiles.hip" },
-    .{ .path = "tiles/dot2.hip" },
-    .{ .path = "flashnext/flashnext.hip" },
-    .{ .path = "recurrence/mamba.hip" },
-    .{ .path = "glm_ocr/pointwise.hip" },
-    .{ .path = "joint_schema/joint_schema.hip" },
-    .{ .path = "lighton_ocr.hip", .strict = true },
-    .{ .path = "qwen_vision.hip", .strict = true },
-    .{ .path = "draft/draft.hip" },
-    .{ .path = "exl3/exl3.hip" },
-    .{ .path = "decode/plan_rows.hip" },
-    .{ .path = "inkling2/attention.hip", .strict = true },
-    .{ .path = "deepseek_v41/topk512.hip" },
-    .{ .path = "inkling2/loop.hip", .strict = true },
-    .{ .path = "inkling2/experts.hip", .strict = true },
-    .{ .path = "inkling2/dense.hip", .strict = true },
-    .{ .path = "inkling2/logits.hip", .strict = true },
-    .{ .path = "inkling2/conv.hip", .strict = true },
-    .{ .path = "quant/tfq6_moe.hip", .strict = true },
-    .{ .path = "inkling2/norms.hip", .strict = true },
-    .{ .path = "deepseek_v41/route.hip", .strict = true },
-};
+const groups = @import("hip_groups.zig").groups;
 /// What the group sources include, so an edit to one rebuilds them: every .hpp under the kernels root.
 const headers = @import("hip_headers.zig");
 /// The flags of the kernels' first build: no contraction, wave32 on RDNA, C++20.

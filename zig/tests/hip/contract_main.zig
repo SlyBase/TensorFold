@@ -291,7 +291,9 @@ fn run(a: std.mem.Allocator, io: std.Io) !usize {
     var exl3s: [exl3_k.registrations.len]exl3_k.Case = undefined;
     for (&exl3s, exl3_k.registrations) |*m, reg| m.* = .init(a, &r, s, &l, reg);
     defer for (&exl3s) |*m| m.deinit();
-    for (&exl3s) |*m| try kernels.append(a, m.kernel());
+    for (&exl3s, exl3_k.registrations) |*m, reg| {
+        if ((!reg.wide or l.exl3_prefill_on) and (!reg.rows or l.dense.wmma12)) try kernels.append(a, m.kernel());
+    }
     var topk512s: [topk512_k.registrations.len]topk512_k.TopK = undefined;
     for (&topk512s, topk512_k.registrations) |*m, reg| m.* = .init(a, &r, s, &l, reg.fault);
     defer for (&topk512s) |*m| m.deinit();

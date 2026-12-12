@@ -56,6 +56,7 @@ pub const Config = struct {
     theta: f32,
     taps: [max_layers]u32,
     n_taps: usize,
+    /// is_causal: a block row attends to the block's rows up to itself, not the whole block.
     causal: bool = false,
 
     pub fn qWidth(c: Config) usize {
@@ -133,6 +134,10 @@ pub const Config = struct {
             if (std.mem.indexOfScalar(u32, c.taps[0..i], c.taps[i]) != null) return error.BadDraftConfig;
         }
         c.n_taps = taps.array.items.len;
+        if (o.get("is_causal")) |v| c.causal = switch (v) {
+            .bool => |b| b,
+            else => return error.BadDraftConfig,
+        };
         // what the kernels fix: the head width, two-tap convolutions, a block of 8, the selector's top-k within a row
         const kernel = try int(d.object, "conv_kernel_size");
         if (c.head_dim != 128 or kernel != 2 or c.block != 8 or c.topk > max_top or c.mask >= c.vocab)

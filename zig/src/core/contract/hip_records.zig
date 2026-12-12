@@ -65,10 +65,10 @@ const own_records = [_]Record{
     .{
         .launch = .{ .name = "mamba tf_mamba_conv", .symbol = "tf_mamba_conv", .image = "mamba", .threads = 256 },
         .usage = .{
-            .{ .vgprs = 27, .sgprs = 27, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
-            .{ .vgprs = 26, .sgprs = 27, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
-            .{ .vgprs = 26, .sgprs = 27, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
-            .{ .vgprs = 26, .sgprs = 30, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 27, .sgprs = 26, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 26, .sgprs = 26, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 26, .sgprs = 26, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 26, .sgprs = 28, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
         },
     },
     .{
@@ -92,9 +92,9 @@ const own_records = [_]Record{
     .{
         .launch = .{ .name = "mamba tf_mamba_gnorm", .symbol = "tf_mamba_gnorm", .image = "mamba", .threads = 128 },
         .usage = .{
+            .{ .vgprs = 23, .sgprs = 23, .lds = 16, .private = 0, .bound = 128, .wave = 32 },
             .{ .vgprs = 23, .sgprs = 24, .lds = 16, .private = 0, .bound = 128, .wave = 32 },
-            .{ .vgprs = 23, .sgprs = 24, .lds = 16, .private = 0, .bound = 128, .wave = 32 },
-            .{ .vgprs = 23, .sgprs = 24, .lds = 16, .private = 0, .bound = 128, .wave = 32 },
+            .{ .vgprs = 23, .sgprs = 23, .lds = 16, .private = 0, .bound = 128, .wave = 32 },
             .{ .vgprs = 23, .sgprs = 24, .lds = 16, .private = 0, .bound = 128, .wave = 32 },
         },
     },
@@ -450,19 +450,19 @@ const own_records = [_]Record{
     .{
         .launch = .{ .name = "argmax tf_argmax_part", .symbol = "tf_argmax_part", .image = "ops", .threads = 256 },
         .usage = .{
-            .{ .vgprs = 8, .sgprs = 17, .lds = 2048, .private = 0, .bound = 256, .wave = 32 },
-            .{ .vgprs = 8, .sgprs = 18, .lds = 2048, .private = 0, .bound = 256, .wave = 32 },
-            .{ .vgprs = 8, .sgprs = 17, .lds = 2048, .private = 0, .bound = 256, .wave = 32 },
             .{ .vgprs = 8, .sgprs = 16, .lds = 2048, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 8, .sgprs = 18, .lds = 2048, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 8, .sgprs = 16, .lds = 2048, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 8, .sgprs = 14, .lds = 2048, .private = 0, .bound = 256, .wave = 32 },
         },
     },
     .{
         .launch = .{ .name = "argmax tf_argmax_join", .symbol = "tf_argmax_join", .image = "ops", .threads = 256 },
         .usage = .{
-            .{ .vgprs = 10, .sgprs = 21, .lds = 2048, .private = 0, .bound = 256, .wave = 32 },
-            .{ .vgprs = 10, .sgprs = 21, .lds = 2048, .private = 0, .bound = 256, .wave = 32 },
-            .{ .vgprs = 10, .sgprs = 21, .lds = 2048, .private = 0, .bound = 256, .wave = 32 },
-            .{ .vgprs = 10, .sgprs = 20, .lds = 2048, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 10, .sgprs = 19, .lds = 2048, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 10, .sgprs = 19, .lds = 2048, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 10, .sgprs = 19, .lds = 2048, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 10, .sgprs = 18, .lds = 2048, .private = 0, .bound = 256, .wave = 32 },
         },
     },
     .{
@@ -494,7 +494,7 @@ const own_records = [_]Record{
         },
     },
 };
-pub const records = own_records ++ @import("hip_records_pair.zig").records ++ @import("hip_records_prompt.zig").records ++ @import("hip_records_draft.zig").records ++ @import("hip_records_exl3.zig").records ++ @import("hip_records_dsv41.zig").records ++
+pub const records = own_records ++ @import("hip_records_pair.zig").records ++ @import("hip_records_prompt.zig").records ++ @import("hip_records_draft.zig").records ++ @import("hip_records_exl3.zig").records ++ @import("hip_records_exl3_prefill.zig").records ++ @import("hip_records_exl3_fused.zig").records ++ @import("hip_records_exl3_fp8.zig").records ++ @import("hip_records_exl3_rows.zig").records ++ @import("hip_records_dsv41.zig").records ++
     @import("hip_records_score.zig").records ++ @import("hip_records_score_rows.zig").records ++ @import("hip_records_apply_rows.zig").records ++ @import("hip_records_embed.zig").records ++ @import("hip_records_tail.zig").records ++ @import("hip_records_tap.zig").records ++ @import("hip_records_sparse.zig").records ++
     @import("hip_records_stream.zig").records ++ @import("hip_records_router.zig").records ++
     @import("hip_records_item.zig").records ++ @import("hip_records_qwen3.zig").records ++ @import("hip_records_columns.zig").records ++

@@ -6,6 +6,8 @@ const Function = @import("../module.zig").Function;
 const std = @import("std");
 const kernels = @import("../kernels.zig");
 const util = @import("util.zig");
+const idx = @import("flashnext_idx.zig");
+const decode = @import("flashnext_decode.zig");
 const S = util.S;
 const P = util.P;
 const C = util.C;
@@ -19,48 +21,127 @@ const ad = util.ad;
 const dim = util.dim;
 const cdiv = util.cdiv;
 
+pub const idxPool = idx.idxPool;
+pub const idxPoolAt = idx.idxPoolAt;
+pub const idxPoolStrided = idx.idxPoolStrided;
+pub const idxUpdateAt = idx.idxUpdateAt;
+pub const idxScores = idx.idxScores;
+pub const idxSelect = idx.idxSelect;
+pub const idxSelectWork = idx.idxSelectWork;
+pub const idx_sel_work_bytes = idx.sel_work_bytes;
+pub const kvWriteBlk = idx.kvWriteBlk;
+pub const kvResolve = idx.kvResolve;
+pub const kvGather = idx.kvGather;
+pub const kvMark = idx.kvMark;
+pub const kvStage = idx.kvStage;
+pub const sparseAttentionGated = decode.sparseAttentionGated;
+pub const sparsePrepAt = decode.sparsePrepAt;
+pub const FnSparseSlot = decode.FnSparseSlot;
+pub const sparsePrepBatch = decode.sparsePrepBatch;
+pub const idxScoresBatchBf16 = decode.idxScoresBatchBf16;
+pub const sparseAttentionGatedBatch = decode.sparseAttentionGatedBatch;
+pub const pleConvBatchBf16 = decode.pleConvBatchBf16;
+pub const sparsePrepQkvAt = decode.sparsePrepQkvAt;
+pub const sparsePrepIdxAt = decode.sparsePrepIdxAt;
+pub const FnSparsePrepIdxArgs = decode.FnSparsePrepIdxArgs;
+pub const sparsePrepIdxSelBf16 = decode.sparsePrepIdxSelBf16;
+
 pub const Fns = struct {
     hc_norm: Function,
-    hc_norm_bf16: [2]Function, // single-rank aligned bf16: <= 2048 and <= 4096 dims
+    hc_norm_bf16: Function,
     hc_gates: Function,
     rms_wide: Function,
+    rms_wide_planar: Function,
     rms_wide_waves: Function,
     rms_wide_apply: Function,
     hc_mix: Function,
-    hc_mix_bf16: Function,
     ple_gate: Function,
     ple_conv: Function,
+    ple_conv_bf16: Function,
+    ple_shift: Function,
     ngram_ids: Function,
+    qk_mrope: Function,
     idx_pool: Function,
+    idx_pool_strided: Function,
+    idx_update_at: Function,
+    idx_pool_mrope: Function,
+    idx_pool_strided_mrope: Function,
+    idx_update_at_mrope: Function,
     idx_scores: Function,
+    idx_scores_bf16_128_h4: Function,
     idx_select: Function,
-    sparse_parts: [3]Function, // groups of up to 6, up to 8, and up to 12 query heads
-    sparse_lanes: [3][2]Function, // the same sums from fp16 and bf16 caches, a lane a key and several heads
+    idx_select_1wg: Function,
+    idx_sel_k1: Function,
+    idx_sel_k2: Function,
+    idx_sel_k3: Function,
+    kv_write_blk: Function,
+    kv_resolve: Function,
+    kv_gather: Function,
+    kv_mark: Function,
+    kv_stage: Function,
+    sparse_parts: [2]Function, // groups of up to 6 and up to 12 query heads
+    sparse_lanes: [3][2]Function, // groups of up to 6, 8, and 12 query heads x fp16/bf16 caches
+    sparse_vreg1: [2]Function, // gfx12 VREG1 WMMA (gqa=8, hd=256) x fp16/bf16 caches
+    sparse_vreg1_gate: [2]Function, // 1-launch 8-wave cooperative VREG1 + dynamic eff_parts + Last-Split gate
     sparse_merge: Function,
+    sparse_merge_vec: Function,
+    sparse_prep_at: Function,
+    sparse_prep_batch: Function,
+    idx_scores_batch_bf16_128_h4: Function,
+    sparse_vreg1_gate_batch: [2]Function,
+    ple_conv_batch_bf16: Function,
+    sparse_prep_idx_sel_bf16: Function,
 
     pub fn load(m: Module) Error!Fns {
         return .{
             .hc_norm = try m.function("tf_fn_hc_norm"),
-            .hc_norm_bf16 = .{ try m.function("tf_fn_hc_norm_bf16_2k"), try m.function("tf_fn_hc_norm_bf16_4k") },
+            .hc_norm_bf16 = try m.function("tf_fn_hc_norm_bf16"),
             .hc_gates = try m.function("tf_fn_hc_gates"),
             .rms_wide = try m.function("tf_fn_rms_wide"),
+            .rms_wide_planar = try m.function("tf_fn_rms_wide_planar"),
             .rms_wide_waves = try m.function("tf_fn_rms_wide_waves"),
             .rms_wide_apply = try m.function("tf_fn_rms_wide_apply"),
             .hc_mix = try m.function("tf_fn_hc_mix"),
-            .hc_mix_bf16 = try m.function("tf_fn_hc_mix_bf16"),
             .ple_gate = try m.function("tf_fn_ple_gate"),
             .ple_conv = try m.function("tf_fn_ple_conv"),
+            .ple_conv_bf16 = try m.function("tf_fn_ple_conv_bf16"),
+            .ple_shift = try m.function("tf_fn_ple_shift"),
             .ngram_ids = try m.function("tf_fn_ngram_ids"),
+            .qk_mrope = try m.function("tf_fn_qk_mrope"),
             .idx_pool = try m.function("tf_fn_idx_pool"),
+            .idx_pool_strided = try m.function("tf_fn_idx_pool_strided"),
+            .idx_update_at = try m.function("tf_fn_idx_update_at"),
+            .idx_pool_mrope = try m.function("tf_fn_idx_pool_mrope"),
+            .idx_pool_strided_mrope = try m.function("tf_fn_idx_pool_strided_mrope"),
+            .idx_update_at_mrope = try m.function("tf_fn_idx_update_at_mrope"),
             .idx_scores = try m.function("tf_fn_idx_scores"),
+            .idx_scores_bf16_128_h4 = try m.function("tf_fn_idx_scores_bf16_128_h4"),
             .idx_select = try m.function("tf_fn_idx_select"),
-            .sparse_parts = .{ try m.function("tf_fn_sparse_parts6"), try m.function("tf_fn_sparse_parts8"), try m.function("tf_fn_sparse_parts12") },
+            .idx_select_1wg = try m.function("tf_fn_idx_select_1wg"),
+            .idx_sel_k1 = try m.function("tf_fn_idx_sel_k1_hist"),
+            .idx_sel_k2 = try m.function("tf_fn_idx_sel_k2_gather"),
+            .idx_sel_k3 = try m.function("tf_fn_idx_sel_k3_finish"),
+            .kv_write_blk = try m.function("tf_fn_kv_write_blk"),
+            .kv_resolve = try m.function("tf_fn_kv_resolve"),
+            .kv_gather = try m.function("tf_fn_kv_gather"),
+            .kv_mark = try m.function("tf_fn_kv_mark"),
+            .kv_stage = try m.function("tf_fn_kv_stage"),
+            .sparse_parts = .{ try m.function("tf_fn_sparse_parts6"), try m.function("tf_fn_sparse_parts12") },
             .sparse_lanes = .{
                 .{ try m.function("tf_fn_sparse_lanes6_f16"), try m.function("tf_fn_sparse_lanes6_bf16") },
                 .{ try m.function("tf_fn_sparse_lanes8_f16"), try m.function("tf_fn_sparse_lanes8_bf16") },
                 .{ try m.function("tf_fn_sparse_lanes12_f16"), try m.function("tf_fn_sparse_lanes12_bf16") },
             },
+            .sparse_vreg1 = .{ try m.function("tf_fn_sparse_vreg1_f16"), try m.function("tf_fn_sparse_vreg1_bf16") },
+            .sparse_vreg1_gate = .{ try m.function("tf_fn_sparse_vreg1_gate_f16"), try m.function("tf_fn_sparse_vreg1_gate_bf16") },
             .sparse_merge = try m.function("tf_fn_sparse_merge"),
+            .sparse_merge_vec = try m.function("tf_fn_sparse_merge_vec"),
+            .sparse_prep_at = try m.function("tf_fn_sparse_prep_at"),
+            .sparse_prep_batch = try m.function("tf_fn_sparse_prep_batch"),
+            .idx_scores_batch_bf16_128_h4 = try m.function("tf_fn_idx_scores_batch_bf16_128_h4"),
+            .sparse_vreg1_gate_batch = .{ try m.function("tf_fn_sparse_vreg1_gate_batch_f16"), try m.function("tf_fn_sparse_vreg1_gate_batch_bf16") },
+            .ple_conv_batch_bf16 = try m.function("tf_fn_ple_conv_batch_bf16"),
+            .sparse_prep_idx_sel_bf16 = try m.function("tf_fn_sparse_prep_idx_sel_bf16"),
         };
     }
 };
@@ -85,7 +166,7 @@ pub fn hcNorm(
     eps: f32,
     s: S,
 ) Error!void {
-    return hcNormShares(l, h, branch, inject, h_out, x_out, scale, kind, rows, streams, dims, eps, 0, 0, s);
+    return hcNormStrided(l, h, branch, inject, h_out, x_out, scale, kind, rows, streams, dims, eps, 0, 0, 0, 0, s);
 }
 
 /// hcNorm with the branch as `world` fp32 shares `stride` values apart (a tensor-parallel gather), summed in order.
@@ -106,21 +187,41 @@ pub fn hcNormShares(
     stride: i64,
     s: S,
 ) Error!void {
-    if (rows == 0) return;
-    if (rows < 0 or streams <= 0 or dims <= 0 or dims > most_dims) return util.invalid("hcNorm");
-    if (l.fuse and kind == 2 and world == 0 and rows <= 65535 and (@rem(dims, 4) == 0) and
-        ((ad(h) | ad(x_out) | ad(h_out) | ad(branch)) & 7) == 0 and (ad(scale) & 15) == 0)
+    return hcNormStrided(l, h, branch, inject, h_out, x_out, scale, kind, rows, streams, dims, eps, world, stride, 0, 0, s);
+}
+
+/// `hcNormShares` with optional planar `(h_row_stride, h_stream_stride)` on `h` and `h_out`.
+pub fn hcNormStrided(
+    l: *const Launcher,
+    h: C,
+    branch: C,
+    inject: C,
+    h_out: P,
+    x_out: P,
+    scale: CF,
+    kind: c_int,
+    rows: c_int,
+    streams: c_int,
+    dims: c_int,
+    eps: f32,
+    world: c_int,
+    stride: i64,
+    h_row_stride: c_int,
+    h_stream_stride: c_int,
+    s: S,
+) Error!void {
+    if (dims > most_dims) return util.invalid("hcNorm");
+    if (l.fuse and kind == 2 and world == 0 and dims > 0 and dims <= 2048 and @rem(dims, 8) == 0 and
+        (h_row_stride & 7) == 0 and (h_stream_stride & 7) == 0 and
+        ((ad(h) | ad(branch) | ad(h_out) | ad(x_out) | ad(scale)) & 15) == 0)
     {
-        var a: Args = .{};
-        inline for (.{ ad(h), ad(branch), ad(inject), ad(h_out), ad(x_out), ad(scale), streams, dims, eps }) |v| try a.add(v);
-        const f = l.fnx.hc_norm_bf16[if (dims <= 2048) 0 else 1];
-        return l.go(f, dim(streams, rows, 1), dim(threads, 1, 1), 0, s, &a);
+        var bf: Args = .{};
+        inline for (.{ ad(h), ad(branch), ad(inject), ad(h_out), ad(x_out), ad(scale), streams, dims, eps, h_row_stride, h_stream_stride }) |v| try bf.add(v);
+        return l.go(l.fnx.hc_norm_bf16, dim(streams, rows, 1), dim(threads, 1, 1), 0, s, &bf);
     }
     var a: Args = .{};
-    inline for (.{ ad(h), ad(branch), ad(inject), ad(h_out), ad(x_out), ad(scale), kind, streams, dims, eps, world, stride }) |v| try a.add(v);
-    // a prompt's rows: a block a row over its streams (the branch read once); a few rows: a block a stream, for width
-    const across: c_int = if (rows >= 64) 1 else streams;
-    try l.go(l.fnx.hc_norm, dim(across, rows, 1), dim(1024, 1, 1), 0, s, &a);
+    inline for (.{ ad(h), ad(branch), ad(inject), ad(h_out), ad(x_out), ad(scale), kind, streams, dims, eps, world, stride, h_row_stride, h_stream_stride }) |v| try a.add(v);
+    try l.go(l.fnx.hc_norm, dim(streams, rows, 1), dim(1024, 1, 1), 0, s, &a);
 }
 
 /// act = silu(z / streams) and inject = 2 sigmoid(z / streams) from the down projection's fp32 sums (no inject: null).
@@ -179,6 +280,25 @@ pub fn rmsWide(
     try l.go(l.fnx.rms_wide, dim(rows, 1, 1), dim(threads, 1, 1), 0, s, &a);
 }
 
+pub fn rmsWidePlanar(
+    l: *const Launcher,
+    x: u64,
+    scale: u64,
+    y: u64,
+    rows: usize,
+    streams: usize,
+    hidden: usize,
+    layout: @import("../ops/exl3_int8.zig").HcLayout,
+    eps: f32,
+    s: S,
+) Error!void {
+    var a: Args = .{};
+    inline for (.{ x, scale, y, @as(c_int, @intCast(streams * hidden)), eps, @as(c_int, @intCast(hidden)), @as(c_int, @intCast(layout.row_stride)), @as(c_int, @intCast(layout.stream_stride)) }) |v| {
+        try a.add(v);
+    }
+    try l.go(l.fnx.rms_wide_planar, dim(rows, 1, 1), dim(threads, 1, 1), 0, s, &a);
+}
+
 /// The block input: the mean over the streams of sigmoid(g) times the normed stream.
 pub fn hcMix(
     l: *const Launcher,
@@ -191,16 +311,6 @@ pub fn hcMix(
     dims: c_int,
     s: S,
 ) Error!void {
-    if (rows == 0) return;
-    if (rows < 0 or streams <= 0 or dims <= 0) return util.invalid("hcMix");
-    if (l.fuse and kind == 2 and rows <= 65535 and (@rem(dims, 4) == 0) and (ad(g) & 15) == 0 and
-        ((ad(x) | ad(mixed)) & 7) == 0)
-    {
-        var a: Args = .{};
-        inline for (.{ ad(g), ad(x), ad(mixed), rows, streams, dims }) |v| try a.add(v);
-        const bx: usize = if (rows < 64) 64 else threads;
-        return l.go(l.fnx.hc_mix_bf16, dim(cdiv(@divExact(@as(usize, @intCast(dims)), 4), bx), rows, 1), dim(bx, 1, 1), 0, s, &a);
-    }
     var a: Args = .{};
     inline for (.{ ad(g), ad(x), ad(mixed), kind, rows, streams, dims }) |v| try a.add(v);
     try l.flat(l.fnx.hc_mix, @as(i64, rows) * dims, s, &a);
@@ -223,9 +333,31 @@ pub fn pleGate(
     eps: f32,
     s: S,
 ) Error!void {
+    return pleGateStrided(l, kv, h, key_scale, query_scale, conv_scale, gated, normed, kind, rows, streams, dims, eps, 0, 0, s);
+}
+
+/// `pleGate` with optional planar `(h_row_stride, h_stream_stride)` on `h`.
+pub fn pleGateStrided(
+    l: *const Launcher,
+    kv: C,
+    h: C,
+    key_scale: CF,
+    query_scale: CF,
+    conv_scale: CF,
+    gated: P,
+    normed: P,
+    kind: c_int,
+    rows: c_int,
+    streams: c_int,
+    dims: c_int,
+    eps: f32,
+    h_row_stride: c_int,
+    h_stream_stride: c_int,
+    s: S,
+) Error!void {
     if (dims > most_dims) return util.invalid("pleGate");
     var a: Args = .{};
-    inline for (.{ ad(kv), ad(h), ad(key_scale), ad(query_scale), ad(conv_scale), ad(gated), ad(normed), kind, streams, dims, eps }) |v| try a.add(v);
+    inline for (.{ ad(kv), ad(h), ad(key_scale), ad(query_scale), ad(conv_scale), ad(gated), ad(normed), kind, streams, dims, eps, h_row_stride, h_stream_stride }) |v| try a.add(v);
     try l.go(l.fnx.ple_gate, dim(streams, rows, 1), dim(threads, 1, 1), 0, s, &a);
 }
 
@@ -244,19 +376,38 @@ pub fn pleConv(
     dilation: c_int,
     s: S,
 ) Error!void {
+    return pleConvStrided(l, cin, weight, gated, h, out, kind, rows, width, taps, dilation, 0, 0, 0, s);
+}
+
+/// `pleConv` with optional planar `(dims, h_row_stride, h_stream_stride)` on `h` and `out`.
+pub fn pleConvStrided(
+    l: *const Launcher,
+    cin: C,
+    weight: CF,
+    gated: C,
+    h: C,
+    out: P,
+    kind: c_int,
+    rows: c_int,
+    width: c_int,
+    taps: c_int,
+    dilation: c_int,
+    dims: c_int,
+    h_row_stride: c_int,
+    h_stream_stride: c_int,
+    s: S,
+) Error!void {
+    if (rows == 0 or width == 0) return;
+    const align_ok = ((@intFromPtr(cin) | @intFromPtr(gated) | @intFromPtr(h) | @intFromPtr(out)) & 15) == 0;
+    const strided_ok = h_row_stride == 0 or (dims > 0 and (dims & 7) == 0 and (h_row_stride & 7) == 0 and (h_stream_stride & 7) == 0);
+    if (kind == 2 and (width & 7) == 0 and align_ok and strided_ok) {
+        var a: Args = .{};
+        inline for (.{ ad(cin), ad(weight), ad(gated), ad(h), ad(out), rows, width, taps, dilation, dims, h_row_stride, h_stream_stride }) |v| try a.add(v);
+        const gx = cdiv(width >> 3, threads);
+        return l.go(l.fnx.ple_conv_bf16, dim(gx, rows, 1), dim(threads, 1, 1), 0, s, &a);
+    }
     var a: Args = .{};
-    inline for (.{
-        ad(cin),
-        ad(weight),
-        ad(gated),
-        ad(h),
-        ad(out),
-        kind,
-        rows,
-        width,
-        taps,
-        dilation,
-    }) |v| try a.add(v);
+    inline for (.{ ad(cin), ad(weight), ad(gated), ad(h), ad(out), kind, rows, width, taps, dilation, dims, h_row_stride, h_stream_stride }) |v| try a.add(v);
     try l.flat(l.fnx.ple_conv, @as(i64, rows) * width, s, &a);
 }
 
@@ -277,143 +428,10 @@ pub fn ngramIds(
     try l.flat(l.fnx.ngram_ids, @as(i64, rows) * heads, s, &a);
 }
 
-/// Blocks first .. first + blocks of the raw indexer keys, pooled, normed and rotated into `pooled`.
-pub fn idxPool(
-    l: *const Launcher,
-    raw: C,
-    pooled: P,
-    scale: CF,
-    kind: c_int,
-    first: c_int,
-    blocks: c_int,
-    dims: c_int,
-    ratio: c_int,
-    rotary: c_int,
-    theta: f32,
-    eps: f32,
-    s: S,
-) Error!void {
-    if (blocks == 0) return;
-    if (dims > threads) return util.invalid("idxPool");
-    var a: Args = .{};
-    inline for (.{
-        ad(raw),
-        ad(pooled),
-        ad(scale),
-        kind,
-        first,
-        @as(u64, 0),
-        dims,
-        ratio,
-        rotary,
-        theta,
-        eps,
-    }) |v| try a.add(v);
-    try l.go(l.fnx.idx_pool, dim(blocks, 1, 1), dim(threads, 1, 1), 0, s, &a);
-}
-
-/// The blocks `rows` rows at device positions `pos` complete, pooled into their slots of `pooled` (all blocks').
-pub fn idxPoolAt(
-    l: *const Launcher,
-    raw: C,
-    pooled: P,
-    scale: CF,
-    kind: c_int,
-    pos: CI,
-    rows: c_int,
-    dims: c_int,
-    ratio: c_int,
-    rotary: c_int,
-    theta: f32,
-    eps: f32,
-    s: S,
-) Error!void {
-    if (rows == 0) return;
-    if (dims > threads) return util.invalid("idxPoolAt");
-    var a: Args = .{};
-    inline for (.{
-        ad(raw),
-        ad(pooled),
-        ad(scale),
-        kind,
-        @as(c_int, 0),
-        ad(pos),
-        dims,
-        ratio,
-        rotary,
-        theta,
-        eps,
-    }) |v| try a.add(v);
-    try l.go(l.fnx.idx_pool, dim(rows, 1, 1), dim(threads, 1, 1), 0, s, &a);
-}
-
-/// Every row's score of each of `blocks` pooled blocks it has complete, for rows past `top` complete blocks.
-pub fn idxScores(
-    l: *const Launcher,
-    q: CF,
-    pooled: C,
-    complete: CI,
-    scores: F,
-    kind: c_int,
-    rows: c_int,
-    heads: c_int,
-    dims: c_int,
-    blocks: c_int,
-    stride: i64,
-    top: c_int,
-    s: S,
-) Error!void {
-    if (blocks == 0) return;
-    if (dims > threads) return util.invalid("idxScores");
-    var a: Args = .{};
-    inline for (.{
-        ad(q),
-        ad(pooled),
-        ad(complete),
-        ad(scores),
-        kind,
-        rows,
-        heads,
-        dims,
-        blocks,
-        stride,
-        top,
-    }) |v| try a.add(v);
-    try l.go(l.fnx.idx_scores, dim(cdiv(blocks, 8), cdiv(rows, 8), 1), dim(threads, 1, 1), 0, s, &a);
-}
-
-/// Each row's keys: its `top` best blocks and its tail past `top` complete blocks, else its first ends[r] keys.
-pub fn idxSelect(
-    l: *const Launcher,
-    scores: CF,
-    stride: i64,
-    complete: CI,
-    ends: CI,
-    keys: I,
-    key_stride: i64,
-    count: I,
-    sparse: I,
-    rows: c_int,
-    top: c_int,
-    ratio: c_int,
-    s: S,
-) Error!void {
-    var a: Args = .{};
-    inline for (.{
-        ad(scores),
-        stride,
-        ad(complete),
-        ad(ends),
-        ad(keys),
-        key_stride,
-        ad(count),
-        ad(sparse),
-        top,
-        ratio,
-    }) |v| try a.add(v);
-    try l.go(l.fnx.idx_select, dim(rows, 1, 1), dim(1024, 1, 1), 0, s, &a);
-}
-
+pub const qkMrope = @import("flashnext_mrope.zig").qkMrope;
+pub const idxPoolMrope = @import("flashnext_mrope.zig").idxPoolMrope;
+pub const idxPoolStridedMrope = @import("flashnext_mrope.zig").idxPoolStridedMrope;
+pub const idxUpdateAtMrope = @import("flashnext_mrope.zig").idxUpdateAtMrope;
 /// Attention of each row's heads over its listed keys (or its first count[r] keys) in `parts` parts, then merged.
 pub fn sparseAttention(
     l: *const Launcher,
@@ -437,29 +455,7 @@ pub fn sparseAttention(
     parts: c_int,
     s: S,
 ) Error!void {
-    return sparseWith(
-        .auto,
-        l,
-        q,
-        k,
-        v,
-        cache_kind,
-        ids,
-        id_stride,
-        count,
-        sparse,
-        parts_o,
-        parts_ms,
-        out,
-        rows,
-        heads,
-        kv_heads,
-        dims,
-        cap,
-        scale,
-        parts,
-        s,
-    );
+    return decode.sparseWith(.auto, l, q, k, v, cache_kind, ids, id_stride, count, sparse, parts_o, parts_ms, null, out, rows, heads, kv_heads, dims, cap, scale, parts, s);
 }
 
 /// `sparseAttention` on the kernel that stages keys as fp32 one tile at a time, for tests of the faster kernel's bits.
@@ -485,115 +481,25 @@ pub fn sparseAttentionScalar(
     parts: c_int,
     s: S,
 ) Error!void {
-    return sparseWith(
-        .scalar,
-        l,
-        q,
-        k,
-        v,
-        cache_kind,
-        ids,
-        id_stride,
-        count,
-        sparse,
-        parts_o,
-        parts_ms,
-        out,
-        rows,
-        heads,
-        kv_heads,
-        dims,
-        cap,
-        scale,
-        parts,
-        s,
-    );
+    return decode.sparseWith(.scalar, l, q, k, v, cache_kind, ids, id_stride, count, sparse, parts_o, parts_ms, null, out, rows, heads, kv_heads, dims, cap, scale, parts, s);
 }
 
-/// Selects the sparse-attention specialization bucket: 0 (<=6), 1 (<=8), or 2 (<=12 query heads per kv head).
-fn sparseBucket(heads: c_int, kv_heads: c_int) usize {
-    const group = @divExact(heads, kv_heads);
-    return if (group <= 6) 0 else if (group <= 8) 1 else 2;
-}
-
-fn sparseWith(
-    kernel: enum { auto, scalar },
+/// In-graph PLE tail shift: advances `cin[0..tail_rows)` by device `dev_prev_n[slot]` (or copies `tail_buf`).
+pub fn pleShift(
     l: *const Launcher,
-    q: CF,
-    k: C,
-    v: C,
-    cache_kind: c_int,
-    ids: CI,
-    id_stride: i64,
-    count: CI,
-    sparse: CI,
-    parts_o: F,
-    parts_ms: F,
-    out: F,
-    rows: c_int,
-    heads: c_int,
-    kv_heads: c_int,
-    dims: c_int,
-    cap: i64,
-    scale: f32,
-    parts: c_int,
+    cin: u64,
+    tail_buf: u64,
+    dev_prev_n: u64,
+    dev_prev_idx: u64,
+    slot: c_int,
+    max_window: c_int,
+    tail_rows: c_int,
+    row_u32s: c_int,
+    flush_to_tail: c_int,
     s: S,
 ) Error!void {
-    if (dims > 256 or @rem(heads, kv_heads) != 0 or @divExact(heads, kv_heads) > 12)
-        return util.invalid("sparseAttention");
+    if (tail_rows < 1 or tail_rows > 16 or row_u32s < 1) return util.invalid("ple shift");
     var a: Args = .{};
-    inline for (.{
-        ad(q),
-        ad(k),
-        ad(v),
-        cache_kind,
-        ad(ids),
-        id_stride,
-        ad(count),
-        ad(sparse),
-        ad(parts_o),
-        ad(parts_ms),
-        heads,
-        kv_heads,
-        dims,
-        cap,
-        scale,
-        parts,
-    }) |x| try a.add(x);
-    const wide = sparseBucket(heads, kv_heads);
-    const aligned = ((ad(q) | ad(k) | ad(v) | ad(parts_o)) & 15) == 0;
-    if (kernel == .auto and (cache_kind == 1 or cache_kind == 2) and dims > 0 and @rem(dims, 8) == 0 and aligned) {
-        var c: Args = .{};
-        inline for (.{
-            ad(q),
-            ad(k),
-            ad(v),
-            ad(ids),
-            id_stride,
-            ad(count),
-            ad(sparse),
-            ad(parts_o),
-            ad(parts_ms),
-            heads,
-            kv_heads,
-            dims,
-            cap,
-            scale,
-            parts,
-        }) |x| try c.add(x);
-        const kind: usize = @intCast(cache_kind - 1);
-        const block_threads: u32 = if (wide == 2) 128 else 64;
-        try l.go(l.fnx.sparse_lanes[wide][kind], dim(kv_heads, rows, parts), dim(block_threads, 1, 1), 0, s, &c);
-    } else try l.go(l.fnx.sparse_parts[wide], dim(kv_heads, rows, parts), dim(256, 1, 1), 0, s, &a);
-    var b: Args = .{};
-    inline for (.{ ad(parts_o), ad(parts_ms), ad(out), heads, dims, parts }) |x| try b.add(x);
-    try l.go(l.fnx.sparse_merge, dim(heads, rows, 1), dim(256, 1, 1), 0, s, &b);
-}
-
-test "sparseBucket selects group-6, group-8, and group-12 specializations" {
-    try std.testing.expectEqual(@as(usize, 0), sparseBucket(4, 1));
-    try std.testing.expectEqual(@as(usize, 0), sparseBucket(6, 1));
-    try std.testing.expectEqual(@as(usize, 1), sparseBucket(7, 1));
-    try std.testing.expectEqual(@as(usize, 1), sparseBucket(16, 2));
-    try std.testing.expectEqual(@as(usize, 2), sparseBucket(24, 2));
+    inline for (.{ cin, tail_buf, dev_prev_n, dev_prev_idx, slot, max_window, tail_rows, row_u32s, flush_to_tail }) |v| try a.add(v);
+    try l.go(l.fnx.ple_shift, dim(cdiv(@as(usize, @intCast(row_u32s)), threads), 1, 1), dim(threads, 1, 1), 0, s, &a);
 }

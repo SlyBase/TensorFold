@@ -74,6 +74,18 @@ pub fn CacheOf(comptime Key: type, comptime Out: type, comptime Exec: type) type
             if (g.captured > 0) g.captured -= 1;
         }
 
+        /// Removes every entry whose key satisfies `pred`, freeing its executable graph if captured.
+        pub fn dropWhere(g: *Self, comptime pred: fn (Key) bool) void {
+            var i: usize = 0;
+            while (i < g.entries.items.len) {
+                if (pred(g.entries.items[i].key)) {
+                    if (g.entries.items[i].exec) |*x| x.deinit();
+                    if (g.entries.items[i].state == .ready and g.captured > 0) g.captured -= 1;
+                    _ = g.entries.swapRemove(i);
+                } else i += 1;
+            }
+        }
+
         /// `body(ctx)` recorded on `stream`: its outputs and the graph (nothing ran), or null when the capture failed.
         pub fn record(stream: Stream, ctx: anytype, comptime body: fn (@TypeOf(ctx)) anyerror!Out) !?struct { out: Out, graph: hip_graph.Graph } {
             hip_graph.beginCapture(stream, .thread_local) catch return null;
@@ -129,4 +141,29 @@ test "a held replay is the shape's until the cache drops it" {
     try std.testing.expectEqual(@as(usize, 1), drops);
     try std.testing.expectEqual(State.failed, (try c.find(7)).state);
     c.deinit();
+}
+
+test "dropWhere removes matching entries, frees their replays, and keeps others" {
+    const Fake = struct {
+        drops: *usize,
+        fn deinit(f: *@This()) void {
+            f.drops.* += 1;
+        }
+    };
+    const isMulti = struct {
+        fn f(k: u32) bool {
+            return k > 1;
+        }
+    }.f;
+    var drops: usize = 0;
+    var c = CacheOf(u32, u8, Fake).init(std.testing.allocator);
+    defer c.deinit();
+    c.hold(try c.find(1), .{ .drops = &drops }, 10);
+    c.hold(try c.find(2), .{ .drops = &drops }, 20);
+    _ = try c.find(3);
+    c.dropWhere(isMulti);
+    try std.testing.expectEqual(@as(usize, 1), drops);
+    try std.testing.expectEqual(@as(u64, 1), c.captured);
+    try std.testing.expectEqual(@as(usize, 1), c.entries.items.len);
+    try std.testing.expectEqual(@as(u32, 1), c.entries.items[0].key);
 }

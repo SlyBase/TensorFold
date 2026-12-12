@@ -352,6 +352,26 @@ test "the MTP wide norm's two launches store tf_fn_rms_wide's bytes at rows 1 to
         defer gpa.free(gy);
         try std.testing.expectEqualSlices(u16, base[0 .. m * w], gy[0 .. m * w]);
     }
+
+    const hidden = 2048;
+    const streams = w / hidden;
+    const layout = @import("../ops/exl3_int8.zig").HcLayout{
+        .row_stride = hidden + 128,
+        .stream_stride = (rows + 1) * (hidden + 128) + 256,
+    };
+    const planar = try gpa.alloc(u16, streams * layout.stream_stride);
+    defer gpa.free(planar);
+    @memset(planar, 0x7fc0);
+    for (0..streams) |s| for (0..rows) |r| {
+        @memcpy(planar[s * layout.stream_stride + (r + 1) * layout.row_stride ..][0..hidden], hx[r * w + s * hidden ..][0..hidden]);
+    };
+    var pl = try t.upload(planar);
+    defer pl.free();
+    try wide.rmsWidePlanar(&t.on, at(pl) + 2 * layout.row_stride, at(sc), at(got), rows, streams, hidden, layout, eps, st);
+    try t.stream.synchronize();
+    const gy = try rig.download(u16, got);
+    defer gpa.free(gy);
+    try std.testing.expectEqualSlices(u16, base, gy);
 }
 
 test "the n-gram gate and its dilated conv: gate, norm, conv and residual sums as the reference rounds them" {

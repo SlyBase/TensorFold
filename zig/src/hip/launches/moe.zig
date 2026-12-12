@@ -41,7 +41,7 @@ pub fn routerWith(l: *const Launcher, x: C, kind: c_int, rows: CF, logits: F, r:
 
 /// A lane round's router at any row count; false (nothing launched) where the shape keeps the other kernels.
 pub fn routerWindow(l: *const Launcher, x: C, kind: c_int, rows: CF, logits: F, r: c_int, d: c_int, e: c_int, s: S) Error!bool {
-    if (!l.fuse or r < 1 or @rem(d, 4) != 0 or ad(rows) % 16 != 0 or ad(x) % 8 != 0) return false;
+    if (!l.fuse or r < 1 or cdiv(r, 16) > 65535 or @rem(d, 4) != 0 or ad(rows) % 16 != 0 or ad(x) % 8 != 0) return false;
     var a: Args = .{};
     try a.add(ad(x));
     try a.add(ad(rows));
@@ -49,13 +49,13 @@ pub fn routerWindow(l: *const Launcher, x: C, kind: c_int, rows: CF, logits: F, 
     try a.add(r);
     try a.add(d);
     try a.add(e);
-    try l.go(l.dec.router[if (kind == 1) 0 else 1], dim(cdiv(e, 4), cdiv(r, 16), 1), dim(128, 1, 1), 0, s, &a);
+    try l.go(l.dec.router[if (kind == 1) 0 else 1], dim(cdiv(e, 2), cdiv(r, 16), 1), dim(64, 1, 1), 0, s, &a);
     return true;
 }
 
 /// A lane round's router over the stored bf16 rows, which are the fp32 rows' values held narrower.
 pub fn routerBf16(l: *const Launcher, x: C, bf16: C, kind: c_int, logits: F, r: c_int, d: c_int, e: c_int, s: S) Error!bool {
-    if (!l.fuse or r < 1 or r > 16 or @rem(d, 4) != 0 or ad(x) % 8 != 0 or ad(bf16) % 8 != 0) return false;
+    if (!l.fuse or r < 1 or cdiv(r, 16) > 65535 or @rem(d, 4) != 0 or ad(x) % 8 != 0 or ad(bf16) % 8 != 0) return false;
     var a: Args = .{};
     try a.add(ad(x));
     try a.add(ad(bf16));
@@ -78,7 +78,7 @@ pub fn tf_moe_router(l: *const Launcher, x: C, kind: c_int, rows: CF, logits: F,
     try a.add(e);
     const k: usize = if (kind == 1) 0 else 1;
     if (l.fuse and r <= 16 and @rem(d, 4) == 0 and ad(rows) % 16 == 0 and ad(x) % 8 == 0) {
-        return l.go(l.dec.router[k], dim(cdiv(e, 4), 1, 1), dim(128, 1, 1), 0, s, &a);
+        return l.go(l.dec.router[k], dim(cdiv(e, 2), 1, 1), dim(64, 1, 1), 0, s, &a);
     }
     if (r >= 64 and @rem(d, 32) == 0) return l.go(l.op.router_tile[k], dim(cdiv(e, 64), cdiv(r, 64), 1), dim(256, 1, 1), 0, s, &a);
     try l.go(l.op.router_rows[k], dim(cdiv(e, 8), cdiv(r, 8), 1), dim(256, 1, 1), 0, s, &a);

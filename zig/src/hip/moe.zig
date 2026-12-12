@@ -26,6 +26,8 @@ pub const Experts = struct {
     shared: ?Shared = null,
     /// Present when routed and stacked shared experts live in a TFQ v6 layer (A16 or A8 Hadamard).
     tfq6: ?tfq6.Layer = null,
+    /// EXL3 stacks in place of `fused` and `down` (moe_exl3.zig), with the shared expert as a stack of one.
+    exl3: ?@import("moe_exl3.zig").Stacks = null,
 };
 
 /// The router's rows in fp32 (E + 1, D), the shared expert's gate last, and the experts.
@@ -33,6 +35,8 @@ pub const Routed = struct {
     rows32: u64,
     /// The same rows as the bf16 they are held in (the fp32 rows' values widened), which a round reads instead.
     rows16: u64 = 0,
+    /// The same rows as the fp16 they are held in (exact fp16 -> fp32 widening, half the router bandwidth).
+    rows_f16: u64 = 0,
     experts: Experts,
     top_k: usize,
     /// The router's rows, E + 1: the model's expert count, whatever share of the experts this rank holds.
@@ -41,6 +45,8 @@ pub const Routed = struct {
     remap: u64 = 0,
     /// Plan the rows' own pairs, not a power-of-two bucket's (no graph replays the launches at other row counts).
     exact: bool = false,
+    /// True when every fp32 weight in `rows32` has zero lower 16 mantissa bits (lossless in 1-term BF16 WMMA).
+    bf16_exact: bool = false,
 
     /// Routed experts, the shared one not counted.
     pub fn count(r: Routed) usize {
@@ -123,10 +129,24 @@ pub fn expertRows(rows: usize, top_k: usize, experts: usize) u32 {
     return @intCast((rows * top_k + experts - 1) / experts);
 }
 
+/// Fused EXL3 MoE + combine + 4-stream HC write + `part_sq`; returns `false` if caller must run `run` + `hcBranchSq`.
+pub fn runHc(o: Ops, kind: Kind, r: Routed, x: Tensor, rows: usize, h: u64, inject: u64, part_sq: u64, streams: usize, hc_layout: @import("ops/exl3.zig").HcLayout) ops.Error!bool {
+    const stacks = r.experts.exl3 orelse return false;
+    return @import("moe_exl3.zig").runHc(o, kind, r, stacks, x, rows, .{
+        .h = h,
+        .inject = inject,
+        .part_sq = part_sq,
+        .streams = streams,
+        .h_row_stride = hc_layout.row_stride,
+        .h_stream_stride = hc_layout.stream_stride,
+    });
+}
+
 /// `x` (rows, D) to (rows, D) in its dtype: the top-k experts plus the shared one; a tp rank returns its fp32 share.
 pub fn run(o: Ops, kind: Kind, r: Routed, x: Tensor, rows: usize, prefill: bool) ops.Error!Tensor {
     _ = prefill; // the affine experts' arithmetic does not depend on it (the plan's tiles come from `o`)
     const ex = r.experts;
+    if (ex.exl3) |stacks| return @import("moe_exl3.zig").run(o, kind, r, stacks, x, rows);
     const slots = r.top_k + 1;
     const size = planRows(o, r.exact, rows);
     const pairs = rows * slots;
@@ -194,6 +214,7 @@ pub const Parts = struct { y: u64, wts: u64, slots: usize };
 
 pub fn parts(o: Ops, kind: Kind, r: Routed, x: Tensor, rows: usize) ops.Error!Parts {
     std.debug.assert(r.experts.shared == null);
+    if (r.experts.exl3 != null) return error.BadShape; // EXL3 stacks combine in moe_exl3.run alone
     const slots = r.top_k + 1;
     const size = planRows(o, r.exact, rows);
     const cap = capacity(size * slots, r.rows);

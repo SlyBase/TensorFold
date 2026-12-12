@@ -34,9 +34,9 @@ pub const Gpu = struct {
         g.act = if (caps.act == .f16) .f16 else .bf16;
         g.stream = try hip.Stream.init(&g.r);
         errdefer g.stream.deinit();
-        g.on = try hip.Launcher.load(&g.r, .{}, hip.kernels.images);
+        g.on = try hip.Launcher.load(&g.r, .{ .products = .{ .matrix = .off } }, hip.kernels.images);
         errdefer g.on.unload();
-        g.off = try hip.Launcher.load(&g.r, .{ .fuse = false }, hip.kernels.images);
+        g.off = try hip.Launcher.load(&g.r, .{ .fuse = false, .products = .{ .matrix = .off } }, hip.kernels.images);
         errdefer g.off.unload();
         g.arena = try hip.Arena.init(&g.r, arena_bytes);
     }

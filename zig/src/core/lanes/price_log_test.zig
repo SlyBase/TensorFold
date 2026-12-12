@@ -50,12 +50,12 @@ test "shared price log: a round line has its trial, rows, time, each stream's dr
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
     try log.line(&out.writer, &r, &plans, &windows, round);
-    try t.expectEqualStrings("shared price: round streams=2 sampled=0 trial=0 rows=3 ms=15.250 head=0.500 forward=13.000 plain=- row=- drafts=1,0 depths=1,- accept=0.625/0.500,-", out.written());
+    try t.expectEqualStrings("shared price: round streams=2 sampled=0 trial=0 rows=3 ms=15.250 head=0.500 forward=13.000 plain=- row=- over=- drafts=1,0 depths=1,- accept=0.625/0.500,-", out.written());
     try r.observeShared(2, 2, 15, false, 0, true, false);
     try r.observeShared(2, 4, 19, false, 0, false, false);
     out.clearRetainingCapacity();
     try log.line(&out.writer, &r, &plans, &windows, .{ .trial = true, .sampled = false, .ms = 15, .head_ms = 0, .heads = &.{0}, .depths = &.{0} });
-    try t.expectEqualStrings("shared price: round streams=2 sampled=0 trial=1 rows=3 ms=15.000 head=0.000 forward=13.000 plain=3.000 row=1.000 drafts=1,0 depths=0,- accept=0.625/0.500,-", out.written());
+    try t.expectEqualStrings("shared price: round streams=2 sampled=0 trial=1 rows=3 ms=15.000 head=0.000 forward=13.000 plain=3.000 row=1.000 over=3.400 drafts=1,0 depths=0,- accept=0.625/0.500,-", out.written());
 }
 
 test "shared price log: a shared-drafts round line carries every stream's depth and acceptance" {
@@ -70,7 +70,7 @@ test "shared price log: a shared-drafts round line carries every stream's depth 
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
     try log.line(&out.writer, &r, &plans, &windows, .{ .trial = false, .sampled = false, .ms = 15.25, .head_ms = 0.5, .heads = &.{ 0, 1 }, .depths = &.{ 1, 1 } });
-    try t.expectEqualStrings("shared price: round streams=2 sampled=0 trial=0 rows=4 ms=15.250 head=0.500 forward=14.000 plain=- row=- drafts=1,1 depths=1,1 accept=0.625/0.500,0.625/0.500", out.written());
+    try t.expectEqualStrings("shared price: round streams=2 sampled=0 trial=0 rows=4 ms=15.250 head=0.500 forward=14.000 plain=- row=- over=- drafts=1,1 depths=1,1 accept=0.625/0.500,0.625/0.500", out.written());
 }
 
 test "shared price log: the shared-drafts path reads the flag and leaves the plain price unobserved" {
