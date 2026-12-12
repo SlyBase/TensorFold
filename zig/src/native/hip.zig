@@ -323,10 +323,13 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
         .context_window = @intCast(offer.window orelse r.options.window),
         .prefill_step = F.prefill_step,
         .decode_share = o.decode_share,
+        .default_decode_share = 0.25, // as CUDA's #3397: long fills share with decoding streams, short prompts do not
         .policy = offer.policy orelse h.policy_line,
         .startup = loaded.startup,
         .draft_sources = hip_drafter.draftSources(o, wrapped.drafted),
         .structures = text and loaded.backend.vtable.first_masked != null,
+        .logprobs = text and loaded.backend.vtable.first_row != null,
+        .prompt_logprobs = text and loaded.backend.vtable.prompt_rows,
         .text_generation = text,
         .embeddings = offer.embeddings,
         .decides = offer.decides,
@@ -369,10 +372,7 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
                 else => |x| return x,
             };
             defer r.deinit(gpa);
-            F.follow(a, gpa, io, r.dev, o.dir, r.options, problem) catch |err| switch (err) {
-                error.Refused => return false,
-                else => |x| return x,
-            };
+            F.follow(a, gpa, io, r.dev, o.dir, r.options, problem) catch |err| return if (err == error.Refused) false else err;
             return true;
         }
     }

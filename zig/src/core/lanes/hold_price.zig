@@ -24,7 +24,7 @@ pub fn holdMs(costs: []const HoldCost, streams: usize, depth: i64) f64 {
             under = c.streams;
         };
         const u = under orelse return at_lo * @as(f64, @floatFromInt(streams)) / @as(f64, @floatFromInt(lo));
-        const slope = (at_lo - atDepth(costs, u, depth)) / @as(f64, @floatFromInt(lo - u));
+        const slope = @max(0.0, (at_lo - atDepth(costs, u, depth)) / @as(f64, @floatFromInt(lo - u)));
         return at_lo + slope * @as(f64, @floatFromInt(streams - lo));
     }
     const t = @as(f64, @floatFromInt(streams - lo)) / @as(f64, @floatFromInt(hi - lo));

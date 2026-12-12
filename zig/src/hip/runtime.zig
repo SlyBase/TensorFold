@@ -11,6 +11,9 @@ const names: []const []const u8 = if (builtin.os.tag == .windows)
 else
     &.{"libamdhip64.so"};
 
+/// Hardware queues for this process's streams: 2 beats the runtime's 4 for prompts, and 8 slows one-stream decode.
+pub const hw_queues = "2";
+
 pub const Runtime = struct {
     lib: platform.DynLib,
     api: abi.Api,
@@ -27,6 +30,8 @@ pub const Runtime = struct {
     }
 
     pub fn openPath(path: []const u8) Error!Runtime {
+        // read when the runtime starts, so set before it loads; a value the environment names stands
+        _ = platform.env.setenv("GPU_MAX_HW_QUEUES", hw_queues, 0);
         var lib = platform.DynLib.open(path) catch return error.DriverUnavailable;
         errdefer lib.close();
         const api = try @import("symbols.zig").resolve(abi.Api, &lib);

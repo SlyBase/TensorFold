@@ -3,20 +3,22 @@ const std = @import("std");
 const hip = @import("hip");
 const lanes = @import("lanes");
 const serve = @import("hip_serve");
-const Engine = @import("engine.zig").Engine;
+const engine_mod = @import("engine.zig");
+const Engine = engine_mod.Engine;
 const cache = @import("cache.zig");
 const facts_mod = @import("facts.zig");
 const forward = @import("forward.zig");
 const head_mod = @import("head.zig");
 const draft_batch = @import("draft_batch.zig");
+const timed_mod = @import("timed.zig");
 const load = @import("load.zig");
 const worker = @import("worker.zig");
 const snapshot = @import("snapshot.zig");
 const states = @import("lanes_states.zig");
-const lanes_taps = @import("lanes_taps.zig");
 const ngram = @import("ngram.zig");
-const tree = @import("tree.zig");
+const vision = @import("vision.zig");
 const pc = @import("engine_api").prompt_cache;
+const logrows = @import("logrows.zig");
 
 const be = lanes.backend;
 const draw = serve.draw;
@@ -32,6 +34,8 @@ pub const Fill = struct {
     stops: [16]u32 = undefined,
     count: usize = 0,
     next: usize = 0,
+    from: usize = 0,
+    kept0: u64 = 0,
 };
 
 /// A kept row inside a prompt chunk (forward.Mark): its position, the n-gram history there and its side buffer.
@@ -39,23 +43,27 @@ pub const Marked = struct { at: usize, history: [2]i64, side: u64 };
 
 pub const Lane = struct {
     caches: cache.Caches,
-    /// The head's caches (none on a rank that does not draft).
-    head: ?cache.Caches,
+    head: ?cache.Caches, // head's caches (none on a rank that does not draft)
+    head_stale: bool = false,
     /// The residual streams of the last forward's rows: the head's input.
     streams: hip.DeviceBuffer,
     held: [max_depth]u32 = undefined,
     held_n: usize = 0,
     /// The prompt pass: the row it reached and the cuts where the prompt cache keeps a state (null once it is in).
     fill: ?Fill = null,
-    /// The last verify's tokens until its keep (with tree parents when verified as a tree).
-    pending: ?struct { tokens: [cache.max_window]u32, parents: [cache.max_window]i32 = @splat(-1), rows: usize, is_tree: bool = false } = null,
+    /// The last verify's tokens until its keep.
+    pending: ?struct { tokens: [cache.max_window]u32, rows: usize } = null,
     first_row: ?[]u16 = null,
+    /// The first token drawn after the prompt (the first logprob row's pick).
+    first_token: u32 = 0,
     id: u32 = 0,
-    /// First position recorded in `caches.tap` (the prompt-cache resume point, or 0 for a fresh lane).
+    vision: ?vision.Request = null,
+    /// The first position this stream's tap ring holds: rows below a prompt-cache restore are another stream's.
     tapped_from: usize = 0,
-    /// Exclusive end of the highest slot in `caches.tap` (survives non-prefix tree keeps until next verify).
-    tapped_end: usize = 0,
 };
+
+/// The engine this thread's HIP calls go to.
+threadlocal var bound: ?*Engine = null;
 
 pub const Fx = struct {
     gpa: std.mem.Allocator,
@@ -81,6 +89,13 @@ pub const Fx = struct {
     keeps: ?states.Keeps = null,
     /// Pinned host memory the kept states' copies pass through (snapshot.Copy), made with the store.
     bounce: ?hip.HostBuffer = null,
+    /// Dedicated stream, ordering event, scratch arena and staging so MTP absorb overlaps target commit (`keepWindow`).
+    draft_stream: ?hip.Stream = null,
+    draft_ready: ?hip.Event = null,
+    draft_arena: ?hip.Arena = null,
+    draft_host: ?forward.Host = null,
+    /// A lone stream's window and head-step costs timed at load (null: the lane core's priors).
+    timed: ?timed_mod.Costs = null,
 
     pub fn init(gpa: std.mem.Allocator, e: *Engine, streams: usize) !*Fx {
         const f = try gpa.create(Fx);
@@ -96,11 +111,24 @@ pub const Fx = struct {
             .streams = streams,
             .ones = try hip.DeviceBuffer.fromHost(&e.driver, std.mem.sliceAsBytes(host)),
             .draft_ids = &.{},
-            .drafts = if (e.weights.model.taps.n > 0) 0 else facts_mod.capDrafts(e.o.policy.mtp.drafts),
+            .drafts = facts_mod.capDrafts(e.o.policy.mtp.drafts),
         };
         errdefer f.ones.free();
-        if (e.weights.model.mtp != null and e.weights.model.taps.n == 0) f.draft_ids = try load.draftIds(gpa);
+        if (e.weights.model.taps.n == 0) if (e.weights.model.mtp) |h| {
+            f.draft_ids = try load.headIds(gpa, h.draft.n, h.dims.vocab);
+            draft_batch.initDraftStream(f, streams);
+        };
+        // a tiered KV boot skips the timing pass (its rounds would run on a tiered slot): drafts price from priors
+        if (e.o.world == 1 and e.o.policy.kv == .device) f.timed = timed_mod.measure(f) catch |err| blk: {
+            std.log.warn("flashnext: round costs not timed ({s}); draft depth runs on priors", .{@errorName(err)});
+            break :blk null;
+        };
         return f;
+    }
+
+    /// Record that `lane.streams` (and any prior `lane.head` prompt keys) on `e.stream` are ready for `draft_stream`.
+    pub fn signalDraftReady(f: *Fx) !void {
+        if (f.draft_ready) |ev| try ev.record(f.e.stream);
     }
 
     pub fn deinit(f: *Fx) void {
@@ -108,6 +136,13 @@ pub const Fx = struct {
         if (f.store) |*st| st.deinit();
         if (f.bounce) |*b| b.free();
         if (f.link != null) f.send(&.{@backingInt(worker.Op.stop)}) catch {};
+        if (f.draft_stream) |*ds| {
+            ds.synchronize() catch {};
+            ds.deinit();
+        }
+        if (f.draft_ready) |*ev| ev.deinit();
+        if (f.draft_arena) |*a| a.deinit();
+        if (f.draft_host) |*h| h.staging.free();
         f.e.stream.synchronize() catch {};
         var it = f.lanes.valueIterator();
         while (it.next()) |l| f.free(l.*);
@@ -126,20 +161,7 @@ pub const Fx = struct {
     pub fn keepPrompts(f: *Fx, budget: u64) void {
         if (budget == 0) return;
         f.bounce = hip.HostBuffer.alloc(&f.e.driver, bounce_bytes) catch null; // none: the copies pin their pages
-        f.store = pc.Store.init(
-            f.gpa,
-            .{
-                .ptr = f,
-                .vtable = &.{ .bytes = states.bytes, .save = states.save, .restore = states.restore, .drop = states.drop },
-            },
-            .{ .lookahead = 1, .planned = true, .grid = 64 },
-            budget,
-        );
-    }
-
-    /// The offered store LaneHost uses for cross-request waiting, lookup and reports.
-    pub fn promptCache(f: *Fx) ?*pc.Store {
-        return if (f.store) |*st| st else null;
+        f.store = pc.Store.init(f.gpa, .{ .ptr = f, .vtable = &.{ .bytes = states.bytes, .save = states.save, .restore = states.restore, .drop = states.drop } }, .{ .lookahead = 1, .planned = true, .grid = 64 }, budget);
     }
 
     /// How the kept states are copied: through the bounce buffer when there is one.
@@ -156,29 +178,37 @@ pub const Fx = struct {
         return .{ .ptr = f, .first_before_draft = true, .vtable = &.{
             .prefill = prefillFn,
             .prefill_step = prefillStepFn,
+            .prefill_many = @import("prompts_many.zig").prefillMany,
+            .many_rows = @import("prompts_many.zig").many_rows,
             .first = firstFn,
             .first_masked = firstMaskedFn,
             .held = heldTokensFn,
             .queue = queueFn,
             .read = readFn,
             .verify = verifyFn,
+            .grow = @import("kv_pages.zig").grow,
             .keep = keepFn,
             .draft = draftFn,
+            .draft_capacity = draft_batch.draftCapacity,
             .tree = heldFn,
             .release = releaseFn,
-            .prepare_features = prepareFeaturesFn,
-            .features = featuresFn,
+            .first_row = firstRowFn,
+            .prepare_features = @import("lanes_taps.zig").prepare,
+            .features = @import("lanes_taps.zig").features,
+            .prompt_rows = true,
+            .reports_fill = true,
         } };
     }
 
     pub fn facts(f: *const Fx) lanes.Model {
         const e = f.e;
         const drafting = e.weights.model.mtp != null and f.drafts > 0;
-        var facts_ = facts_mod.factsFor(cache.max_window, f.streams, drafting, f.drafts);
+        var facts_ = facts_mod.factsFor(cache.max_window, f.streams, drafting, f.drafts, e.cfg.format == .exl3);
         if (drafting) {
             const layout = cache.Layout.of(e.weights.model.mtp.?.dims, &.{false}, e.o.capacity, e.act);
             facts_.draft_kv = .{ .bytes = 2 * layout.kv_bytes, .dtype = if (e.act == .bf16) .bf16 else .f16, .scope = .stream_limit };
         }
+        if (f.timed) |*t| t.apply(&facts_);
         return facts_;
     }
 
@@ -189,10 +219,12 @@ pub const Fx = struct {
     }
 
     fn free(f: *Fx, l: *Lane) void {
+        if (f.draft_stream) |ds| ds.synchronize() catch {};
+        if (f.e.ple_pipe) |p| p.invalidate();
         f.e.stream.synchronize() catch {};
-        if (f.e.tail) |*t| t.clear();
         f.e.unlease(l.caches);
         if (l.head) |*h| h.deinit(f.gpa);
+        if (l.vision) |*v| v.deinit();
         l.streams.free();
         if (l.first_row) |row| f.gpa.free(row);
         f.gpa.destroy(l);
@@ -200,7 +232,10 @@ pub const Fx = struct {
 
     pub fn of(ptr: *anyopaque) *Fx {
         const f: *Fx = @ptrCast(@alignCast(ptr));
-        serve.backend.bind(&f.e.ctx);
+        if (bound != f.e) {
+            f.e.ctx.makeCurrent() catch |err| std.log.err("hipSetDevice on the lane thread: {s}", .{@errorName(err)});
+            bound = f.e;
+        }
         return f;
     }
 
@@ -211,7 +246,7 @@ pub const Fx = struct {
         return at;
     }
 
-    fn sampling(s: *const lanes.Stream) ?lanes.Sampling {
+    pub fn sampling(s: *const lanes.Stream) ?lanes.Sampling {
         return s.sampling;
     }
 
@@ -241,7 +276,7 @@ pub const Fx = struct {
         return false;
     }
 
-    fn begin(f: *Fx, s: *lanes.Stream) !*Lane {
+    pub fn begin(f: *Fx, s: *lanes.Stream) !*Lane {
         const prompt = s.prompt();
         const total = prompt.len + s.max_new + cache.max_window + 1;
         if (prompt.len == 0 or total > f.e.o.capacity) return error.PromptTooLong;
@@ -253,45 +288,50 @@ pub const Fx = struct {
         const m = &e.weights.model;
         var slot: u32 = 0;
         while (f.slotBusy(slot, gop.key_ptr.*)) slot += 1;
+        // Start chunk 0's host n-gram gather before cache lease/zeroing so it overlaps lease + embed + layer 0.
+        if (f.store == null and f.lanes.count() <= 1) if (e.ple_pipe) |pipe| {
+            const n0 = pipe.firstRows(prompt.len, e.o.chunk);
+            if (n0 > 0) pipe.prefetch(slot, 0, .{ e.eos, e.eos }, prompt[0..n0]) catch {};
+        };
         const caches = try e.lease(slot);
         errdefer e.unlease(caches);
-        var head: ?cache.Caches = if (m.taps.n == 0) if (m.mtp) |*h| try head_mod.caches(
-            f.gpa,
-            &e.driver,
-            h,
-            total,
-            e.act,
-            e.eos,
-        ) else null else null;
+        if (caches.paged) |pg| try pg.admit(total, prompt.len); // LaneMemory: the request waits for pages
+        // a stream that never drafts (or uses an external drafter) keeps no MTP head
+        const drafts = s.drafts and f.drafts > 0 and m.taps.n == 0;
+        var head: ?cache.Caches = if (m.mtp) |*h| (if (drafts) try head_mod.cachesPolicy(f.gpa, &e.driver, h, total, e.act, e.eos, e.o.policy) else null) else null;
         errdefer if (head) |*h| h.deinit(f.gpa);
+        var vreq: ?vision.Request = if (s.images.len > 0) try vision.Request.initCancelable(e.vision orelse return error.VisionDisabled, s.images, prompt, s.cancel_check) else null;
+        errdefer if (vreq) |*v| v.deinit();
         var streams = try hip.DeviceBuffer.alloc(&e.driver, cache.max_window * m.dims.wide() * m.act.size());
         errdefer streams.free();
         const lane = try f.gpa.create(Lane);
-        lane.* = .{ .caches = caches, .head = head, .streams = streams, .fill = .{ .at = 0 }, .id = f.next_id };
+        lane.* = .{ .caches = caches, .head = head, .streams = streams, .fill = .{ .at = 0 }, .id = f.next_id, .vision = vreq };
         f.next_id += 1;
         gop.value_ptr.* = lane;
         if (f.link != null) try f.send(&.{ @backingInt(worker.Op.begin), lane.id, slot });
         const fill = &lane.fill.?;
-        fill.count = @min(s.reuse.marks.len, fill.stops.len);
-        for (s.reuse.marks[0..fill.count], 0..) |mk, i| fill.stops[i] = mk;
-        if (s.reuse.saved) |saved| {
-            const kept: *snapshot.Saved = @ptrCast(@alignCast(saved));
-            if (kept.at != s.reuse.at or kept.at == 0 or kept.at >= prompt.len) {
-                s.reuse_failed = true;
-            } else {
-                states.restore(f, s, saved) catch |err| switch (err) {
-                    error.RestoreRefused, error.SnapshotTooLong, error.UnknownSnapshot => {
-                        s.reuse_failed = true;
-                        s.reuse_error = err;
-                    },
-                    else => return err,
-                };
-                if (!s.reuse_failed) fill.at = kept.at;
+        if (s.images.len == 0) {
+            if (f.store) |*st| {
+                var arena: std.heap.ArenaAllocator = .init(f.gpa);
+                defer arena.deinit();
+                const previous_salt = st.salt;
+                st.salt = s.cache_salt;
+                defer st.salt = previous_salt;
+                fill.kept0 = st.counts.kept;
+                const plan = st.begin(arena.allocator(), if (s.key.len != 0) s.key else prompt, s.history_len, s.shared_prefixes, &.{}, lane, &.{}) catch pc.Plan{};
+                fill.at = plan.from;
+                fill.from = plan.from;
+                fill.count = @min(plan.marks.len, fill.stops.len);
+                for (plan.marks[0..fill.count], 0..) |mk, i| fill.stops[i] = mk;
             }
         }
-        lane.tapped_from = fill.at;
-        lane.tapped_end = fill.at;
+        // Disk/mmap fallback: when prompt cache ran, start prefetching the first uncached chunk before layer 0.
+        if (f.store != null and fill.at < prompt.len) if (e.ple_pipe) |pipe| {
+            const n0 = pipe.firstRows(prompt.len - fill.at, e.o.chunk);
+            if (n0 > 0) pipe.prefetch(lane.caches.id, fill.at, lane.caches.history, prompt[fill.at..][0..n0]) catch {};
+        };
         s.cached = @intCast(fill.at);
+        lane.tapped_from = fill.at;
         return lane;
     }
 
@@ -308,7 +348,7 @@ pub const Fx = struct {
         const at = fill.at;
         const stop: usize = if (fill.next < fill.count) fill.stops[fill.next] else prompt.len;
         // the idle chunk alone, the shorter one while other streams decode between chunks (both on the 64-row grid)
-        const chunk: usize = if (f.decoding(lane)) e.o.policy.fill_rows else e.o.chunk;
+        const chunk: usize = if (f.decoding(lane)) @min(e.o.policy.fill_rows, e.o.chunk) else if (e.ple_pipe != null and at == fill.from) e.ple_pipe.?.firstRows(prompt.len - at, e.o.chunk) else e.o.chunk;
         var to = @min(stop, at + chunk);
         // the chunk goes on through each kept row its side buffers hold, writing the row's state aside (the same bytes)
         var marks: [cache.max_window]forward.Mark = undefined;
@@ -337,29 +377,50 @@ pub const Fx = struct {
             try f.msg.appendSlice(f.gpa, prompt[at..to]);
             try f.send(f.msg.items);
         }
-        const out = try e.promptMarked(&lane.caches, prompt[at..to], marks[0..n_marks]);
-        lane.tapped_end = to;
+        var next_hint: ?forward.Prefetch = null;
+        if (!last) {
+            const next_stop: usize = if (taken < fill.count) fill.stops[taken] else prompt.len;
+            const next_to = @min(next_stop, to + chunk);
+            if (next_to > to) next_hint = .{ .stream_id = lane.caches.id, .pos = to, .history = ngram.after(lane.caches.history, prompt[at..to]), .tokens = prompt[to..next_to] };
+        }
+        const media: ?vision.MediaView = if (lane.vision) |*v| v.view() else null;
+        // prompt logprobs score every row: the head reads them all
+        const mix_mode: forward.MixMode = if (s.prompt_logprobs != null) .all else if (last) .last_row else .none;
+        const out = try e.promptMarkedWithPrefetch(&lane.caches, prompt[at..to], marks[0..n_marks], next_hint, media, mix_mode);
         const rows = to - at;
-        const row_bytes = m.dims.wide() * m.act.size();
-        if (lane.head) |*hc| {
-            // the head's keys for every prompt row with a next token (the last waits for the first draw)
+        // each row with a next prompt token scores it (one rank: the head's logits are gathered on every rank)
+        if (s.prompt_logprobs) |k| {
+            if (f.link != null) return error.PromptLogprobsOneRank;
             const n = if (last) rows - 1 else rows;
-            if (n > 0) {
-                const seg = [_]forward.Seg{.{ .c = hc, .tokens = prompt[at + 1 ..][0..n], .pos = at }};
-                _ = try head_mod.run(e.ops(&e.arena), true, m, &e.host, &seg, out.streams, f.ones);
+            try logrows.promptRows(e, out.mixed, prompt[at + 1 ..][0..n], k, f.gpa, &s.prompt_rows);
+        }
+        if (lane.head) |*hc| {
+            if (draft_batch.headIdle(f)) {
+                lane.head_stale = true;
+            } else if (!lane.head_stale) {
+                // the head's keys for every prompt row with a next token (the last waits for the first draw)
+                const n = if (last) rows - 1 else rows;
+                if (n > 0) {
+                    try head_mod.runPrompt(e.ops(&e.arena), m, &e.host, hc, prompt[at + 1 ..][0..n], at, media, out, 0, f.ones);
+                }
             }
         }
         fill.at = to;
+        s.fill_at.store(@intCast(to), .monotonic);
         fill.next = taken;
         const live = fill.next < fill.count and to == fill.stops[fill.next];
         if (live) fill.next += 1;
-        f.keeps = .{ .lane = lane, .s = s, .marks = held, .n = n_marks, .live = if (live) to else null };
+        f.keeps = .{ .lane = lane, .s = s, .marks = held, .n = n_marks, .live = if (live) to else null, .last = last, .from = fill.from, .kept0 = fill.kept0 };
         if (!last or f.link != null) states.settle(f); // the other ranks take each keep in step order
+        if (!last and s.settle_step) try e.stream.synchronize(); // the host bills this step to decoders: end it on the device
         if (!last) return false;
-        try hip.raw.copy(lane.streams, 0, out.streams.ptr + (rows - 1) * row_bytes, row_bytes, e.stream.handle);
-        if (s.grammar != null and lane.first_row == null) lane.first_row = try f.gpa.alloc(u16, e.cfg.vocab);
+        if (!lane.head_stale) try out.copyRow(m.dims, lane.streams, rows - 1, e.stream.handle);
+        try f.signalDraftReady();
+        const whole = s.grammar != null or s.logprobs != null;
+        if (whole and lane.first_row == null) lane.first_row = try f.gpa.alloc(u16, e.cfg.vocab);
         const o = e.ops(&e.arena);
-        const logits = try e.logits(o, forward.at(out.mixed, (rows - 1) * m.dims.hidden), 1);
+        const final = if (mix_mode == .all) forward.at(out.mixed, (rows - 1) * m.dims.hidden) else out.mixed;
+        const logits = try e.logits(o, final, 1);
         var token: [1]u32 = undefined;
         try e.drawer.draw(
             o,
@@ -373,15 +434,26 @@ pub const Fx = struct {
             &token,
             false,
         );
+        e.markHostSynced();
         _ = f.take(token[0]);
+        lane.first_token = token[0];
+        if (s.logprobs != null) try logrows.download(e, logits, 0, lane.first_row.?);
         lane.fill = null;
         return true;
+    }
+
+    /// The prompt's last row as a logprob row for its first token.
+    fn firstRowFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!lanes.LogprobRow {
+        const f = of(ptr);
+        const lane = f.lanes.get(s) orelse return error.UnknownStream;
+        const row = lane.first_row orelse return error.NoFirstRow;
+        return logrows.rowOf(row, logrows.dtypeOf(f.e), lane.first_token, s.logprobs orelse 0);
     }
 
     fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
         const f = of(ptr);
         if (position != s.prompt_len) return error.PositionMismatch;
-        return f.next - 1;
+        return f.take((f.lanes.get(s) orelse return error.UnknownStream).first_token); // a pass's streams' each own
     }
 
     fn firstMaskedFn(ptr: *anyopaque, s: *lanes.Stream, position: u64, bits: []const u32) anyerror!u64 {
@@ -420,99 +492,64 @@ pub const Fx = struct {
         var tokens: [forward.max_segs][cache.max_window]u32 = undefined;
         var segs: [forward.max_segs]forward.Seg = undefined;
         var total: usize = 0;
-        var any_tree = false;
         if (f.link != null) {
             f.msg.clearRetainingCapacity();
             try f.msg.appendSlice(f.gpa, &.{ @backingInt(worker.Op.verify), @intCast(windows.len), 0 });
         }
         for (windows, 0..) |w, i| {
-            if (w.parents != null) {
-                if (f.link != null) return error.TreesNotBuilt;
-                any_tree = true;
-            }
+            if (w.parents != null) return error.TreesNotBuilt;
             const lane = f.lanes.get(w.stream) orelse return error.UnknownStream;
-            if (lane.pending) |p| {
-                if (p.is_tree) {
-                    var lin: [cache.max_window]u32 = undefined;
-                    for (0..p.rows) |r| {
-                        if (p.parents[r] != @as(i32, @intCast(r)) - 1) return error.BadKeep;
-                        lin[r] = @intCast(r);
-                    }
-                    if (f.e.tail) |*t| t.clear();
-                    try tree.keepTree(f.e, &lane.caches, p.tokens[0..p.rows], lin[0..p.rows], true);
-                    lane.pending = null;
-                } else try f.mark(lane, p.rows);
-            }
+            if (lane.pending) |p| try f.mark(lane, p.rows);
             const n = w.rows();
             if (n > cache.max_window) return error.WindowTooWide;
             if (w.held > lane.held_n or (w.held > 0 and w.tokens.len > 0)) return error.NoHeldDrafts;
             tokens[i][0] = w.pending;
             if (w.held > 0) @memcpy(tokens[i][1..n], lane.held[0..w.held]) else @memcpy(tokens[i][1..n], w.tokens);
             const len = lane.caches.len;
-            if (w.parents) |ps| {
-                var tab: [cache.max_window][tree.stride]i32 = undefined;
-                try tree.buildTable(ps, n, &tab);
-                if (w.positions.len != n) return error.PositionMismatch;
-                for (w.positions, 0..) |p, r| if (p != len + 1 + @as(usize, @intCast(tab[r][1]))) return error.PositionMismatch;
-            } else {
-                for (w.positions, 0..) |p, r| if (p != len + 1 + r) return error.PositionMismatch;
-            }
-            segs[i] = .{ .c = &lane.caches, .tokens = tokens[i][0..n], .pos = len, .parents = w.parents };
+            for (w.positions, 0..) |p, r| if (p != len + 1 + r) return error.PositionMismatch;
+            const media = if (lane.vision) |*v| v.view() else null;
+            segs[i] = .{ .c = &lane.caches, .tokens = tokens[i][0..n], .pos = len, .media = media };
             total += n;
             if (f.link != null) {
                 try f.msg.appendSlice(f.gpa, &.{ lane.id, @intCast(n) });
                 try f.msg.appendSlice(f.gpa, tokens[i][0..n]);
             }
         }
-        const pick = try e.choose(segs[0..windows.len]);
-        if (f.link != null) {
-            f.msg.items[2] = @backingInt(pick);
-            try f.send(f.msg.items);
-        }
-        const done = try e.round(segs[0..windows.len], pick);
-        if (e.tail == null) {
-            const fw = done.out;
-            const row_bytes = m.dims.wide() * m.act.size();
-            var copy_off: usize = 0;
-            for (windows) |w| {
-                const lane = f.lanes.get(w.stream).?;
-                try hip.raw.copy(lane.streams, 0, fw.streams.ptr + copy_off * row_bytes, w.rows() * row_bytes, e.stream.handle);
-                copy_off += w.rows();
-            }
-        }
-        const o = e.ops(&e.arena);
-        const logits = done.logits;
         var reqs: [forward.max_segs * cache.max_window]draw.Request = undefined;
         var drawn: [forward.max_segs * cache.max_window]u32 = undefined;
         var off: usize = 0;
         for (windows) |w| {
             const n = w.rows();
             const words = if (w.masks.len > 0) w.masks.len / n else 0;
-            for (w.positions, 0..) |p, r| reqs[off + r] = .{
-                .sampling = sampling(w.stream),
-                .position = p,
-                .mask = w.masks[r * words ..][0..words],
-            };
+            for (w.positions, 0..) |p, r| reqs[off + r] = .{ .sampling = sampling(w.stream), .position = p, .mask = w.masks[r * words ..][0..words] };
             off += n;
         }
         if (total > e.drawer.rows) return error.WindowTooWide;
-        const argmaxed = e.tail != null and draw.needsArgmax(reqs[0..total]);
-        if (e.tail != null) try @import("tail.zig").verify(f, windows, done, argmaxed);
-        try e.drawer.draw(o, e.stream, logits, reqs[0..total], drawn[0..total], argmaxed);
-        @import("tail.zig").afterRead(e);
+        @import("head_screen.zig").stageK(e, reqs[0..total]);
+        const pick = try e.choose(segs[0..windows.len]);
+        if (f.link != null) {
+            f.msg.items[2] = @backingInt(pick);
+            try f.send(f.msg.items);
+        }
+        const done = try e.round(segs[0..windows.len], pick);
+        const fw = done.out;
+        if (m.mtp != null and f.drafts > 0 and m.taps.n == 0) try draft_batch.copyStreams(f, windows, fw.streams.ptr);
+        const o = e.ops(&e.arena);
+        var argmax_copied = m.tp == null and total <= e.drawer.rows;
+        const logits = try @import("head_screen.zig").resolveFull(e, o, fw.mixed, done.logits, reqs[0..total], out, &argmax_copied);
+        try e.drawer.drawReady(o, e.stream, logits, reqs[0..total], drawn[0..total], argmax_copied);
+        e.markHostSynced();
+        const skip_taps = m.taps.n > 0 and !@import("taps.zig").capturePass(&m.taps, windows.len, total, true);
         off = 0;
         for (windows, out, 0..) |w, *v, i| {
             const n = w.rows();
             const lane = f.lanes.get(w.stream).?;
+            if (skip_taps) lane.tapped_from = lane.caches.len + n;
             @memcpy(v.sampled[0..n], drawn[off..][0..n]);
+            if (v.rows.len > 0) try logrows.windowRows(f.e, logits, off, v.sampled[0..n], w.stream.logprobs orelse 0, f.gpa, v.rows);
             @memcpy(v.drafts, if (w.held > 0) lane.held[0..w.held] else w.tokens);
             lane.held_n = 0;
-            var ps: [cache.max_window]i32 = @splat(-1);
-            if (w.parents) |wp| {
-                @memcpy(ps[0..n], wp);
-            } else for (0..n) |r| ps[r] = @as(i32, @intCast(r)) - 1;
-            lane.pending = .{ .tokens = tokens[i], .parents = ps, .rows = n, .is_tree = any_tree };
-            lane.tapped_end = lane.caches.len + n;
+            lane.pending = .{ .tokens = tokens[i], .rows = n };
             off += n;
         }
     }
@@ -520,19 +557,21 @@ pub const Fx = struct {
     fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
         const f = of(ptr);
         states.settle(f);
+        if (windows.len > forward.max_segs) return error.WindowTooWide;
+        var items: [forward.max_segs]engine_mod.KeepItem = undefined;
+        var kept_lanes: [forward.max_segs]*Lane = undefined;
+        var n: usize = 0;
         for (windows, paths) |w, path| {
             const lane = f.lanes.get(w.stream) orelse return error.UnknownStream;
-            const p = lane.pending orelse continue;
-            const is_prefix = try tree.validatePath(if (p.is_tree) p.parents[0..p.rows] else null, p.rows, path);
-            if (p.is_tree or !is_prefix) {
-                if (f.link != null) return error.TreesNotBuilt;
-                if (f.e.tail) |*t| t.clear();
-                try tree.keepTree(f.e, &lane.caches, p.tokens[0..p.rows], path, is_prefix);
-                lane.pending = null;
-            } else {
-                try f.mark(lane, path.len);
-            }
+            for (path, 0..) |r, j| if (r != j) return error.TreesNotBuilt;
+            const p = &(lane.pending orelse continue);
+            if (f.link != null) try f.send(&.{ @backingInt(worker.Op.keep), lane.id, @intCast(path.len), @intCast(p.rows) });
+            items[n] = .{ .caches = &lane.caches, .tokens = p.tokens[0..p.rows], .kept = path.len };
+            kept_lanes[n] = lane;
+            n += 1;
         }
+        if (n > 0) try f.e.keepWindows(items[0..n]);
+        for (kept_lanes[0..n]) |lane| lane.pending = null;
     }
 
     /// The head absorbs each stream's kept rows (residual streams and the token after each), then chains its drafts.
@@ -554,26 +593,4 @@ pub const Fx = struct {
         if (f.link != null) f.send(&.{ @backingInt(worker.Op.release), kv.value.id }) catch {};
         f.free(kv.value);
     }
-
-    fn prepareFeaturesFn(ptr: *anyopaque, taps: []const u32) anyerror!void {
-        try lanes_taps.prepareFeatures(of(ptr), taps);
-    }
-
-    fn featuresFn(ptr: *anyopaque, s: *lanes.Stream, taps: []const u32, start: u64, count: u32) anyerror!be.Features {
-        const f = of(ptr);
-        const lane = f.lanes.get(s) orelse return error.UnknownStream;
-        return lanes_taps.features(f, lane, taps, start, count);
-    }
 };
-
-test "Flash Next HIP offers its real prompt store to LaneHost only when reuse is enabled" {
-    var f: Fx = .{ .gpa = std.testing.allocator, .e = undefined, .streams = 1, .ones = undefined, .draft_ids = &.{}, .drafts = 0 };
-    try std.testing.expect(f.promptCache() == null);
-    f.store = pc.Store.init(f.gpa, .{ .ptr = &f, .vtable = &.{ .bytes = states.bytes, .save = states.save, .restore = states.restore, .drop = states.drop } }, .{ .lookahead = 1, .planned = true, .grid = 64 }, 1 << 20);
-    defer if (f.store) |*st| st.deinit();
-    const offered = f.promptCache().?;
-    if (f.store) |*st| try std.testing.expectEqual(st, offered) else return error.ExpectedPromptStore;
-    var saved: u8 = 0;
-    try std.testing.expectError(error.NoStream, states.save(&f, null, 64));
-    try std.testing.expectError(error.NoStream, states.restore(&f, null, &saved));
-}

@@ -35,6 +35,7 @@ Diagnostics quote and escape the supplied text so it cannot create another termi
 | `TENSORFOLD_PRESSURE_CACHE_PERCENT` | Whole percentage 0 through 100; default 50 |
 | `TENSORFOLD_PREFIX_WAIT_MS` | Whole milliseconds 0 through 4294967295; zero disables waiting; default 60000 |
 | `TENSORFOLD_PRIORITY_AGE_MS` | Whole milliseconds 0 through 4294967295; default 0. Above 0, a background request queued for at least this long may be admitted before foreground requests. Eligibility, memory and lane limits still apply; 0 keeps foreground-first FIFO |
+| `TENSORFOLD_ADMIT_WINDOW_MS` | Whole milliseconds 0 through 4294967295; default 0. Above 0, an idle engine whose backend batches prompts (`prefill_many`) waits up to this long after the oldest queued arrival, or until the free lanes are full, so a burst of requests shares one prompt pass |
 | `TENSORFOLD_PULL_CONNECT_SECONDS` | Whole seconds 1 through 4294967295; how long `pull` waits for a connection to the hub, the storage host or the proxy; default 30 |
 | `TENSORFOLD_PULL_STALL_SECONDS` | Whole seconds 1 through 4294967295; how long `pull` waits for the next byte before it resumes the file with a range request (at most 3 times); default 60 |
 | `TENSORFOLD_RESTORE_PREFETCH` | Whole unsigned 64-bit count, capped at 65536; zero disables reading ahead; default 2 |
@@ -460,7 +461,8 @@ stops the start with the variable, the supplied text and the accepted forms.
 | `TF_FLASHNEXT_TOP_K` | Whole top-k count 0 through 4294967295; default 20 |
 | `TF_FLASHNEXT_REPEAT` | Whole decode repeat count; default 1 |
 | `TF_FLASHNEXT_SEED` | Whole unsigned 64-bit sampling seed; unset keeps sampling off |
-| `TF_FLASHNEXT_PLE_IO` | Exactly `mmap` or `pread`; unset picks by platform |
+| `TF_FLASHNEXT_PLE_IO` | Exactly `mmap`, `pread` or `direct` (rows read past the page cache into a bounded block cache); unset picks by platform |
+| `TF_FLASHNEXT_PLE_CACHE_MIB` | Whole MiB from 1 to 1048576 for `direct`'s block cache; default 1024 |
 | `TENSORFOLD_CHECKPOINT_SHA256` | 64 hex digits of the checkpoint digest; unset hashes the checkpoint |
 | `TENSORFOLD_PREFILL_SHARE` | Finite share greater than 0 and at most 1 (the lane host takes 0.01 to 1); presence selects decode sharing |
 | `TF_FLASHNEXT_MTP_WEIGHTS` | Exactly `checkpoint` or `mxfp8`; unset or blank is `checkpoint`, the MTP drafter's rows as the checkpoint stores them. `mxfp8` re-codes the drafter's BF16 linears to MXFP8 as they load, leaving its two fusion projections and its shared expert as stored, on CUDA only: on Metal, HIP or XPU, or where a drafter linear is stored as anything but BF16, it stops the start naming the setting |

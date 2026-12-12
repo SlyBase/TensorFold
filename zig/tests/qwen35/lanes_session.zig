@@ -198,7 +198,7 @@ pub const Session = struct {
 fn openDraft(gpa: std.mem.Allocator, io: std.Io, e: *qwen35.engine.Engine, dir: []const u8, streams: usize) !*Draft {
     const c = try qwen35.draft_config.Config.read(gpa, io, dir, qwen35.draft_config.Target.of(e.model().spec));
     try e.setTaps(c.tapLayers());
-    const d = try Draft.init(gpa, io, e, dir, @min(@max(streams, 1), qwen35.draft.max_streams));
+    const d = try Draft.init(gpa, io, qwen35.draft_target.of(e), dir, @min(@max(streams, 1), qwen35.draft.max_streams));
     errdefer d.deinit();
     try d.reserve(streams);
     return d;

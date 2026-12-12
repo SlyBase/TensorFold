@@ -34,6 +34,8 @@ pub const Weights = struct {
     hidden_norm: u64 = 0,
     final_norm: u64 = 0,
     selector: Projection = undefined, // hidden_projection: hidden -> rank
+    kv: Projection = undefined, // every layer's k then v rows, stacked: the layers' k and v are views of it
+    k_norms: u64 = 0, // every layer's k norm, head_dim fp32 apart
     predecessor: []u16 = &.{}, // codebooks (vocab, rank) bf16, on the host
     successor: []u16 = &.{},
     layers: []Layer = &.{},
@@ -186,6 +188,41 @@ const Loader = struct {
         return (try l.up.uploader().tensor(wide)).ptr;
     }
 
+    /// Every layer's k_proj then v_proj, quantized as `linear` does, uploaded as one stacked product.
+    fn stackedKv(l: Loader, s: Shape) !Projection {
+        const n = 2 * s.layers * s.kv_width;
+        var all: Quantized = .{ .n = n, .k = s.hidden, .words = try l.gpa.alloc(u32, n * s.hidden / 8), .scales = &.{}, .biases = &.{} };
+        defer l.gpa.free(all.words);
+        all.scales = try l.gpa.alloc(u16, n * s.hidden / 64);
+        defer l.gpa.free(all.scales);
+        all.biases = try l.gpa.alloc(u16, n * s.hidden / 64);
+        defer l.gpa.free(all.biases);
+        var buf: [96]u8 = undefined;
+        for (0..2 * s.layers) |j| {
+            const name = try std.fmt.bufPrint(&buf, "layers.{d}.self_attn.{s}_proj.weight", .{ j / 2, if (j % 2 == 0) "k" else "v" });
+            const t = try l.ck.expect(name, .bf16, &.{ s.kv_width, s.hidden });
+            var q = try quantize(l.gpa, std.mem.bytesAsSlice(u16, t.bytes), s.kv_width, s.hidden);
+            defer q.deinit(l.gpa);
+            @memcpy(all.words[j * q.words.len ..][0..q.words.len], q.words);
+            @memcpy(all.scales[j * q.scales.len ..][0..q.scales.len], q.scales);
+            @memcpy(all.biases[j * q.biases.len ..][0..q.biases.len], q.biases);
+        }
+        return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .mlx = all.host() }), false);
+    }
+
+    /// Every layer's k norm widened to fp32, in layer order in one buffer.
+    fn stackedNorms(l: Loader, s: Shape) !u64 {
+        const all = try l.gpa.alloc(f32, s.layers * s.head_dim);
+        defer l.gpa.free(all);
+        var buf: [96]u8 = undefined;
+        for (0..s.layers) |i| {
+            const t = try l.ck.expect(try std.fmt.bufPrint(&buf, "layers.{d}.self_attn.k_norm.weight", .{i}), .bf16, &.{s.head_dim});
+            for (all[i * s.head_dim ..][0..s.head_dim], std.mem.bytesAsSlice(u16, t.bytes)) |*o, h| o.* = bf16(h);
+        }
+        const bytes = std.mem.sliceAsBytes(all);
+        return (try l.up.uploader().tensor(.{ .dtype = .f32, .rank = 1, .shape = .{ all.len, 1, 1, 1, 1 }, .bytes = bytes })).ptr;
+    }
+
     fn hostBf16(l: Loader, name: []const u8, shape: []const usize) ![]u16 {
         const t = try l.ck.expect(name, .bf16, shape);
         const out = try l.gpa.alloc(u16, t.bytes.len / 2);
@@ -193,6 +230,18 @@ const Loader = struct {
         return out;
     }
 };
+
+/// Rows `first` .. `first + n` of an MLX projection, at its own addresses.
+pub fn rowsOf(p: Projection, first: usize, n: usize) Projection {
+    var v = p;
+    var m = p.handle.?.mlx;
+    m.words += first * p.k / 2;
+    m.scale += first * (p.k / 64) * 2;
+    m.bias += first * (p.k / 64) * 2;
+    v.n = @intCast(n);
+    v.handle = .{ .mlx = m };
+    return v;
+}
 
 /// The drafter checkpoint in `dir` (model.safetensors) on the device `d`, shaped as `s`.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape) !Weights {
@@ -208,6 +257,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []co
     w.predecessor = try l.hostBf16("candidate_selector.predecessor_codebook", &.{ s.vocab, s.rank });
     w.successor = try l.hostBf16("candidate_selector.successor_codebook", &.{ s.vocab, s.rank });
     w.layers = try gpa.alloc(Layer, s.layers);
+    w.kv = try l.stackedKv(s);
+    w.k_norms = try l.stackedNorms(s);
     for (w.layers, 0..) |*layer, i| {
         var buf: [96]u8 = undefined;
         const Name = struct {
@@ -222,11 +273,11 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []co
             .input_norm = try l.vector(try nm.of("input_layernorm.weight"), &.{s.hidden}),
             .post_norm = try l.vector(try nm.of("post_attention_layernorm.weight"), &.{s.hidden}),
             .q = try l.linear(try nm.of("self_attn.q_proj.weight"), s.q_width, s.hidden),
-            .k = try l.linear(try nm.of("self_attn.k_proj.weight"), s.kv_width, s.hidden),
-            .v = try l.linear(try nm.of("self_attn.v_proj.weight"), s.kv_width, s.hidden),
+            .k = rowsOf(w.kv, 2 * i * s.kv_width, s.kv_width),
+            .v = rowsOf(w.kv, (2 * i + 1) * s.kv_width, s.kv_width),
             .o = try l.linear(try nm.of("self_attn.o_proj.weight"), s.hidden, s.q_width),
             .q_norm = try l.vector(try nm.of("self_attn.q_norm.weight"), &.{s.head_dim}),
-            .k_norm = try l.vector(try nm.of("self_attn.k_norm.weight"), &.{s.head_dim}),
+            .k_norm = w.k_norms + 4 * i * s.head_dim,
             .gate = try l.linear(try nm.of("mlp.gate_proj.weight"), s.intermediate, s.hidden),
             .up = try l.linear(try nm.of("mlp.up_proj.weight"), s.intermediate, s.hidden),
             .down = try l.linear(try nm.of("mlp.down_proj.weight"), s.hidden, s.intermediate),

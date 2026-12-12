@@ -9,18 +9,25 @@ const c = contract.spec;
 const g = contract.gates;
 const fmt = core.exl3_format;
 const exl3 = hip.launches.exl3;
+const pre = hip.launches.exl3_prefill;
+const ptw1 = hip.launches.exl3_w4a8_ptw1;
+const fus = hip.launches.exl3_fused;
+const mrows = hip.launches.exl3_rows;
 
 /// What a registration launches; a control runs its kind's kernel with one planted fault and must go red at gate 3.
-pub const Reg = struct { rot: bool = false, halves: u32 = 8, bf16_out: bool = false, control: bool = false };
+pub const Reg = struct { rot: bool = false, halves: u32 = 8, bf16_out: bool = false, wide: bool = false, fused: bool = false, rows: bool = false, control: bool = false };
 
 /// rot_in, the linear at every width with fp32 out (the head's) and at 4 bits with bf16 out, then a control of each.
 pub const registrations = blk: {
-    var list: [exl3.widths.len + 4]Reg = undefined;
+    var list: [exl3.widths.len + 7]Reg = undefined;
     list[0] = .{ .rot = true };
     for (exl3.widths, 1..) |h, i| list[i] = .{ .halves = h };
     list[exl3.widths.len + 1] = .{ .bf16_out = true };
     list[exl3.widths.len + 2] = .{ .rot = true, .control = true };
     list[exl3.widths.len + 3] = .{ .control = true };
+    list[exl3.widths.len + 4] = .{ .halves = 16, .bf16_out = true, .wide = true };
+    list[exl3.widths.len + 5] = .{ .halves = 16, .wide = true, .fused = true };
+    list[exl3.widths.len + 6] = .{ .halves = 16, .bf16_out = true, .rows = true };
     break :blk list;
 };
 
@@ -38,6 +45,15 @@ const linear_shapes = [_]c.Shape{
 };
 // the head, 5120 to 129,280 at one row, registered at 8 bits: N sets only the grid
 const head_shapes = linear_shapes ++ [_]c.Shape{sh(1, 129280, 5120)};
+// decode rounds of 1..128 rows (mm16 to 16, one mm_rows pass above), split K by 2 and 4 and unsplit, a partial tile
+const rows_shapes = [_]c.Shape{
+    sh(1, 1024, 2048),   sh(2, 1024, 2048),  sh(3, 1024, 2048),  sh(4, 1024, 2048),  sh(7, 1024, 2048),
+    sh(8, 1024, 2048),   sh(16, 1024, 2048), sh(17, 384, 2048),  sh(32, 1024, 2048), sh(64, 1024, 2048),
+    sh(128, 1024, 2048), sh(40, 384, 512),   sh(128, 256, 4096),
+};
+const wide_shapes = [_]c.Shape{ sh(257, 384, 2048), sh(2048, 8192, 2048) };
+// the QSA o_proj (K 4096 to N 2048) the HC-write epilogue serves, and a partial row tile
+const fused_shapes = [_]c.Shape{ sh(257, 384, 4096), sh(2048, 2048, 4096) };
 // rot_in: n is a row's width (each output sums 128 terms); the same calls' inputs
 const rot_shapes = [_]c.Shape{ sh(64, 512, 128), sh(16, 6144, 128), sh(2, 5120, 128) };
 
@@ -55,6 +71,9 @@ const rot_why = "128-term rotations of bf16 inputs: fp32 is not exact on them, s
 const bf16_why = "bf16 outputs hide a bf16 sum's miss on these inputs; the fp32-output registrations prove fp32 sums";
 
 fn name(r: Reg) []const u8 {
+    if (r.fused) return "hip exl3 tf_exl3_dense_fused_wide (residual add on a zero residual, fp32 out)";
+    if (r.rows) return "hip exl3 decode rows: tf_exl3_mm16_k16_w4 to 16 rows, tf_exl3_mm_rows_k16_w4_t* above";
+    if (r.wide) return "hip exl3 tf_exl3_f16_dense_group_wide";
     if (r.control and r.rot) return "control: tf_exl3_rot_in reads the next block's suh";
     if (r.control) return "control: tf_exl3_linear reads its input rows one row late";
     if (r.rot) return "hip exl3 tf_exl3_rot_in (bf16 rows to fp16)";
@@ -83,8 +102,9 @@ pub fn spec(r: Reg) c.Spec {
         .depth = depth,
         .ops = 3,
         .out = if (r.bf16_out) .bf16 else .f32,
-        .tiles = .{ .{ .size = 16 }, blocks, blocks },
-        .served = if (r.halves == 16 and !r.bf16_out and !r.control) &head_shapes else &linear_shapes,
+        .tiles = .{ .{ .size = if (r.wide) 256 else 16 }, blocks, blocks },
+        .served = if (r.rows) &rows_shapes else if (r.fused) &fused_shapes else if (r.wide) &wide_shapes else if (r.halves == 16 and !r.bf16_out and !r.control) &head_shapes else &linear_shapes,
+        .replaces = if (r.rows) "tf_exl3_mm16_k16_w4 one row at a time" else if (r.fused) "tf_exl3_dense_fused_k16" else if (r.wide) "tf_exl3_dense_group_k16" else null,
         .sums = if (r.bf16_out) .{ .bf16 = 0, .why = bf16_why } else .{},
     };
 }
@@ -102,6 +122,9 @@ pub const Case = struct {
     dscale: u64 = 0,
     dt: u64 = 0,
     out: u64 = 0,
+    packed_b: u64 = 0,
+    baseline: u64 = 0,
+    zeros: u64 = 0,
 
     pub fn init(a: std.mem.Allocator, rt: *const hip.Runtime, s: hip.Stream, l: *const hip.Launcher, reg: Reg) Case {
         return .{ .rig = .{ .a = a, .r = rt, .s = s }, .l = l, .reg = reg };
@@ -176,6 +199,22 @@ pub const Case = struct {
         self.dx = try self.rig.input(std.mem.sliceAsBytes(self.x));
         self.dscale = try self.rig.input(std.mem.sliceAsBytes(self.scale));
         self.out = try self.rig.output(self.count() * (if (self.reg.rot or self.reg.bf16_out) @as(usize, 2) else 4));
+        if (self.reg.rows) {
+            // usize first: @min with the comptime 128 narrows to u8, where 4 x 64 wraps to 0
+            const z_rows: usize = @min(shape.rows, mrows.most_rows);
+            self.packed_b = try self.rig.scratch(exl3.mm16.partialBytes(4, z_rows, shape.n / 128));
+            self.baseline = try self.rig.scratch(self.count() * 2);
+        }
+        if (self.reg.wide) {
+            self.packed_b = try self.rig.scratch(k * shape.n * 2);
+            self.baseline = try self.rig.scratch(self.count() * @as(usize, if (self.reg.bf16_out) 2 else 4));
+        }
+        if (self.reg.fused) {
+            const zero = try a.alloc(u8, self.count() * 4);
+            defer a.free(zero);
+            @memset(zero, 0);
+            self.zeros = try self.rig.input(zero);
+        }
         return true;
     }
 
@@ -189,6 +228,23 @@ pub const Case = struct {
         const fault: u64 = if (self.reg.control) 1 else 0;
         if (self.reg.rot) {
             try exl3.rotIn(self.l, self.dx, 2, self.dscale + fault * 128 * 2, self.out, rows, self.shape.n, s);
+        } else if (self.reg.rows) {
+            var r0: usize = 0;
+            while (r0 < rows) : (r0 += mrows.most_rows) try self.rowsRun(self.out, r0, @min(mrows.most_rows, rows - r0));
+        } else if (self.reg.wide) {
+            var args = self.wideArgs(self.out);
+            try ptw1.prepackF16NbGroup(self.l, self.reg.halves, .{
+                .t = .{ self.dt, 0, 0, 0 },
+                .b = .{ self.packed_b, 0, 0, 0 },
+                .stride_k = .{ args.mats[0].stride_k, 0, 0, 0 },
+                .n_nb = .{ @intCast(self.shape.n / 128), 0, 0, 0 },
+                .n_k16 = @intCast(self.shape.k / 16),
+                .count = 1,
+            }, s);
+            args.mats[0].t = self.packed_b;
+            if (self.reg.fused) {
+                _ = try ptw1.denseFusedWideSubMs(self.l, self.fusedArgs(self.out, self.packed_b), s);
+            } else _ = try ptw1.f16DenseGroupWideSubMs(self.l, self.reg.halves, args, s);
         } else {
             const k = self.shape.k;
             const w = fmt.Width{ .halves = @intCast(self.reg.halves) };
@@ -203,6 +259,82 @@ pub const Case = struct {
             try exl3.linear(self.l, self.dx + fault * k * 2, t, self.dscale, self.out, kind, rows, k, self.shape.n, s);
         }
         try self.rig.s.synchronize();
+    }
+
+    /// Rows [r0, r0 + rows) as a decode round runs them: mm16 to 16 rows, else one mm_rows launch.
+    fn rowsRun(self: *Case, out: u64, r0: usize, rows: usize) !void {
+        const k = self.shape.k;
+        const n = self.shape.n;
+        const st = exl3.stored(self.dt, self.reg.halves, n);
+        const one = [_]exl3.mm16.Member{.{ .suh = 0, .t = st, .svh = self.dscale, .y = out + r0 * n * 2, .n = n }};
+        const sk = exl3.mm16.splitK(k);
+        const xh = self.dx + r0 * k * 2;
+        const flags = self.l.exl3.flags;
+        const s = self.rig.s.handle;
+        if (rows <= 16) return exl3.mm16.project(self.l, xh, 1, false, &one, 2, rows, k, sk, self.packed_b, flags, s);
+        try mrows.project(self.l, &.{xh}, &one, 2, rows, k, sk, self.packed_b, flags, s);
+    }
+
+    fn wideArgs(self: *const Case, out: u64) pre.DenseGroupArgs {
+        const st = exl3.stored(self.dt, self.reg.halves, self.shape.n);
+        var args: pre.DenseGroupArgs = std.mem.zeroes(pre.DenseGroupArgs);
+        args.mats[0] = .{
+            .xh = self.dx,
+            .t = st.words,
+            .stride_k = @intCast(st.stride_k),
+            .stride_nb = @intCast(st.stride_nb),
+            .svh = self.dscale,
+            .y = out,
+            .y_kind = 2,
+            .n = @intCast(self.shape.n),
+        };
+        args.count = 1;
+        args.m = @intCast(self.shape.rows);
+        args.k = @intCast(self.shape.k);
+        args.m_count = args.m;
+        return args;
+    }
+
+    /// Mode 0 at fp32 on a zero residual: each output is the GEMM's own fp32 value through the shared epilogue.
+    fn fusedArgs(self: *const Case, out: u64, t: u64) fus.DenseFusedArgs {
+        const st = exl3.stored(self.dt, self.reg.halves, self.shape.n);
+        return .{
+            .xh = self.dx,
+            .t = t,
+            .stride_k = @intCast(st.stride_k),
+            .stride_nb = @intCast(st.stride_nb),
+            .svh = self.dscale,
+            .rinv = 0,
+            .out = out,
+            .aux = self.zeros,
+            .row_gate = 0,
+            .part_sq = 0,
+            .kind = 0,
+            .epi_mode = @backingInt(fus.EpiMode.residual_add),
+            .streams = 1,
+            .gate_stride = 1,
+            .gate_off = 0,
+            .m = @intCast(self.shape.rows),
+            .k = @intCast(self.shape.k),
+            .n = @intCast(self.shape.n),
+            .m0 = 0,
+            .m_count = @intCast(self.shape.rows),
+            .nb0 = 0,
+        };
+    }
+
+    pub fn replaced(self: *Case) ![]const u8 {
+        if (self.reg.rows) {
+            for (0..self.shape.rows) |r| try self.rowsRun(self.baseline, r, 1);
+            return self.rig.bytes(self.baseline, self.count() * 2);
+        }
+        if (self.reg.fused) {
+            const st = exl3.stored(self.dt, self.reg.halves, self.shape.n);
+            _ = try fus.denseFusedSubMs(self.l, self.reg.halves, self.fusedArgs(self.baseline, st.words), self.rig.s.handle);
+            return self.rig.bytes(self.baseline, self.count() * 4);
+        }
+        _ = try pre.denseGroupSubMs(self.l, self.reg.halves, self.wideArgs(self.baseline), self.rig.s.handle);
+        return self.rig.bytes(self.baseline, self.count() * 2);
     }
 
     /// Float64 outputs and their terms' magnitude; with `acc`, each output's sums in that accumulator and order.

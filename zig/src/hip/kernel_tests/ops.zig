@@ -7,6 +7,7 @@ const at = rig.at;
 const ops = @import("../ops/ops.zig");
 const Tensor = ops.Tensor;
 const Kind = ops.Kind;
+const Launcher = @import("../launches.zig").Launcher;
 
 fn act(t: *const Rig) Kind {
     return if (t.bf16) .bf16 else .f16;
@@ -305,6 +306,44 @@ test "topkMergeTail merges tail logits with exact (value desc, id asc) parity ag
         try std.testing.expectEqual(all[i].id, gi64[i]);
         try std.testing.expectEqual(all[i].bits, gv64[i]);
     }
+}
+
+test "a wide row's top-k in parts writes what the one-block top-k writes, in its order, ties included" {
+    const t = try Rig.open(1 << 20);
+    defer t.close();
+    var rng: rig.Rng = .{ .state = 0x70C };
+    const rows = 4;
+    const n = 248320;
+    const hl = try gpa.alloc(u16, rows * n);
+    defer gpa.free(hl);
+    // a coarse grid of values: the k-th key ties across many ids and parts
+    for (hl) |*x| x.* = t.bits(@floor(rng.unit() * 64.0) / 8.0);
+    var logits = try t.upload(hl);
+    defer logits.free();
+    const ks = [_]i32{ 16, 1, 0, 7 };
+    const stride = 16;
+    var dev_ks = try t.upload(&ks);
+    defer dev_ks.free();
+    var got: [2][]i32 = undefined;
+    var vals: [2][]u16 = undefined;
+    for ([_]*const Launcher{ &t.on, &t.off }, 0..) |l, w| {
+        var ids = try t.alloc(rows * stride * 4);
+        defer ids.free();
+        var v = try t.alloc(rows * stride * 2);
+        defer v.free();
+        try ids.fill8(0xff);
+        try v.fill8(0xff);
+        try t.ops(l).topkRows(tensor(logits, act(t)), rows, n, at(dev_ks), stride, at(ids), at(v));
+        try t.stream.synchronize();
+        got[w] = try rig.download(i32, ids);
+        vals[w] = try rig.download(u16, v);
+    }
+    defer for (got, vals) |g, v| {
+        gpa.free(g);
+        gpa.free(v);
+    };
+    try std.testing.expectEqualSlices(i32, got[1], got[0]);
+    try std.testing.expectEqualSlices(u16, vals[1], vals[0]);
 }
 
 fn silu(x: f64) f64 {

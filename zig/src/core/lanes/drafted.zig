@@ -27,6 +27,8 @@ const Lane = struct {
     owed_follow: [dr.owed_max]u32 = undefined, // the token after each owed row, as its round gave it
     prompt_from: ?u64 = null, // a lazy drafter's prompt chunks from here wait in the target, absorbed at the last
     warmed_last: bool = false, // true when prefill take() already absorbed prompt_len - 1
+    no_prompt_taps: bool = false, // true when high-C batched prefill skipped prompt tap capture
+    stale: bool = false, // true when high-C plain fallback skipped decode absorb/taps
 };
 
 pub const Drafted = struct {
@@ -46,6 +48,7 @@ pub const Drafted = struct {
     /// The target reads held drafts from the drafter itself (Window.held), so windows without fillers pass as they are.
     held_on_target: bool = false,
     first_rows: bool = false,
+    vtable: be.Backend.VTable = legacy_vtable,
 
     /// The wrapper, with the target told the drafter's taps before any forward.
     pub fn init(gpa: Allocator, target: be.Backend, drafter: dr.Drafter) !Drafted {
@@ -65,10 +68,15 @@ pub const Drafted = struct {
         x.firsts.deinit(x.gpa);
     }
 
-    const legacy_vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .held = held, .probabilities = probabilities, .tree = tree, .release = release };
+    const legacy_vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .draft_capacity = draftCapacity, .held = held, .probabilities = probabilities, .tree = tree, .release = release };
     pub fn backend(x: *Drafted) be.Backend {
         const planned = if (x.drafter.proposal_head) |service| service.mode != .legacy and x.drafter.vtable.hold_planned != null and x.drafter.vtable.clear_proposals != null else false;
-        return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft or x.drafter.lazy, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows, x.target.vtable.first_masked != null) };
+        x.vtable = vtableFor(planned, x.target.vtable.prefill_step != null and x.target.vtable.reports_fill and x.target.vtable.features != null, x.target.vtable.cancel_prefill != null, x.first_rows, x.target.vtable.first_masked != null).*;
+        if (x.target.vtable.prefill_many != null and x.target.vtable.features != null) {
+            x.vtable.prefill_many = prefillMany;
+            x.vtable.many_rows = x.target.vtable.many_rows;
+        }
+        return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft or x.drafter.lazy, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = &x.vtable };
     }
 
     /// One target shape's vtable; first_masked only where the target has one (null stays null: no false grammar offer).
@@ -139,6 +147,9 @@ pub const Drafted = struct {
             if (d.shared_cap > 0) m.shared_mtp_cap = if (m.shared_mtp_cap > 0) @min(m.shared_mtp_cap, d.shared_cap) else d.shared_cap;
             m.draft_probabilities = x.drafter.vtable.chances != null;
             m.head_trees = false;
+        } else {
+            // A chain drafter replaces the target's MTP head and uses its own shared cap (0: uncapped by target MTP).
+            m.shared_mtp_cap = d.shared_cap;
         }
         m.limit_shared_drafts = (target.limit_shared_drafts or d.limit_shared_drafts) and
             !m.draft_probabilities and m.draft_confidence == null;
@@ -213,6 +224,63 @@ pub const Drafted = struct {
         const reach = x.drafter.facts().prompt_reach;
         const from = if (reach > 0) @max(kept, (s.prompt().len - 1) -| reach) else kept;
         if (to > from) try take(x, s, try x.target.features(s, x.drafter.taps(), from, @intCast(to - from)), from);
+    }
+
+    /// Batched prompt pass: high-C/long batches skip prompt tap absorb to match plain TTFT; others pack to 2048 rows.
+    fn prefillMany(ptr: *anyopaque, ss: []const *Stream) anyerror!bool {
+        const x = self(ptr);
+        const target_many = x.target.vtable.prefill_many orelse return false;
+        var any_drafts = false;
+        var total_rows: usize = 0;
+        for (ss) |s| {
+            total_rows += s.prompt().len;
+            if (s.drafts) any_drafts = true;
+        }
+        if (!any_drafts) return target_many(x.target.ptr, ss);
+        if (ss.len >= 8 or (ss.len >= 3 and total_rows > 1024)) {
+            if (!try target_many(x.target.ptr, ss)) return false;
+            for (ss) |s| {
+                if (!s.drafts) continue;
+                try x.lanes.ensureUnusedCapacity(x.gpa, 1);
+                try x.drafter.open(s);
+                x.lanes.putAssumeCapacity(s, .{ .no_prompt_taps = true });
+            }
+            return true;
+        }
+        for (ss) |s| if (s.prompt().len > 2048) return false;
+        var i: usize = 0;
+        while (i < ss.len) {
+            var j = i;
+            var rows: usize = 0;
+            while (j < ss.len and rows + ss[j].prompt().len <= 2048) : (j += 1) rows += ss[j].prompt().len;
+            if (j - i < 2) {
+                if (i == 0) return false;
+                try prefill(ptr, ss[i]);
+                i += 1;
+                continue;
+            }
+            if (!try target_many(x.target.ptr, ss[i..j])) {
+                if (i == 0) return false;
+                for (ss[i..]) |s| try prefill(ptr, s);
+                return true;
+            }
+            x.absorbs.clearRetainingCapacity();
+            for (ss[i..j]) |s| {
+                if (!s.drafts) continue;
+                try x.lanes.ensureUnusedCapacity(x.gpa, 1);
+                try x.drafter.open(s);
+                x.lanes.putAssumeCapacity(s, .{});
+                const ids = s.prompt();
+                const from: usize = s.cached;
+                if (ids.len < from + 2) continue;
+                const n: u32 = @intCast(ids.len - 1 - from);
+                const f = try x.target.features(s, x.drafter.taps(), from, n);
+                try x.absorbs.append(x.gpa, .{ .stream = s, .features = f, .start = from, .follow = ids[from + 1 ..], .prompt = true });
+            }
+            if (x.absorbs.items.len > 0) try x.drafter.absorb(x.absorbs.items);
+            i = j;
+        }
+        return true;
     }
 
     /// A step of the target's prompt pass, then the drafter absorbs its rows (as `take`); it opens at the first step.
@@ -387,6 +455,26 @@ pub const Drafted = struct {
     /// One absorb for every request's kept rows, then one hold for every request that wants drafts and can draft.
     fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
         const x = self(ptr);
+        var any_draft = false;
+        for (requests) |r| if (r.depth > 0) {
+            any_draft = true;
+            break;
+        };
+        const df = x.drafter.facts();
+        if (!any_draft and requests.len > @import("shared_drafts.zig").hold_streams_most and df.plain_guard and df.hold_costs.len > 0 and !df.chances) {
+            for (requests) |r| {
+                if (r.rows == null) if (r.first) |feed| if (feed == .handle) {
+                    _ = try x.target.read(feed.handle);
+                };
+                if (x.lanes.getPtr(r.stream)) |lane| {
+                    lane.filler = 0;
+                    lane.offered = 0;
+                    lane.rows = false;
+                    lane.stale = true;
+                }
+            }
+            return;
+        }
         x.absorbs.clearRetainingCapacity();
         x.holds.clearRetainingCapacity();
         try x.firsts.resize(x.gpa, requests.len);
@@ -418,7 +506,15 @@ pub const Drafted = struct {
                     continue;
                 }
                 const n: u32 = @intCast(if (prefix) rows.len else rows[rows.len - 1] + 1);
-                const f = try x.target.features(r.stream, x.drafter.taps(), r.start, n);
+                const f = x.target.features(r.stream, x.drafter.taps(), r.start, n) catch |err| switch (err) {
+                    error.RowsNotHeld => {
+                        lane.rows = false;
+                        lane.stale = true;
+                        lane.offered = 0;
+                        continue;
+                    },
+                    else => return err,
+                };
                 try x.absorbs.append(x.gpa, .{ .stream = r.stream, .features = f, .start = r.start, .follow = r.follow[0..rows.len], .rows = if (prefix) null else rows, .prompt = false, .propose = r.depth > 0, .offered = lane.offered });
                 lane.offered = 0;
                 pending = r.follow[rows.len - 1];
@@ -439,7 +535,7 @@ pub const Drafted = struct {
                     lane.owed_follow[0] = tok.*;
                     lane.owed_n = 1;
                     lane.rows = true;
-                } else if (r.stream.cached <= last) {
+                } else if (r.stream.cached <= last and !lane.no_prompt_taps) {
                     const f = try x.target.features(r.stream, x.drafter.taps(), last, 1);
                     try x.absorbs.append(x.gpa, .{ .stream = r.stream, .features = f, .start = last, .follow = @as(*const [1]u32, tok), .propose = r.depth > 0 });
                     lane.rows = true;
@@ -498,6 +594,13 @@ pub const Drafted = struct {
         const f = try x.target.features(s, x.drafter.taps(), lane.owed_from, lane.owed_n);
         try x.absorbs.append(x.gpa, .{ .stream = s, .features = f, .start = lane.owed_from, .follow = lane.owed_follow[0..lane.owed_n], .prompt = false, .propose = true });
         lane.owed_n = 0; // the slice above stays valid: no other request of this round names this stream
+    }
+
+    fn draftCapacity(ptr: *anyopaque, s: *Stream) u32 {
+        const x = self(ptr);
+        if (x.lanes.getPtr(s)) |lane| if (lane.stale or (lane.no_prompt_taps and !lane.rows)) return 0;
+        const base = if (x.target.vtable.draft_capacity) |f| f(x.target.ptr, s) else std.math.maxInt(u32);
+        return @min(base, x.drafter.facts().depth);
     }
 
     /// A drafter-grown tree's node chances (false: none, so the rule's per-depth rates price it).

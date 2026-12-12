@@ -10,13 +10,16 @@ const pc = @import("engine_api").prompt_cache;
 const Fx = lanes.Fx;
 const Lane = lanes.Lane;
 
-/// A prompt chunk's kept rows not saved yet: its marks and the row at its end.
+/// A prompt chunk's kept rows not saved yet: its marks, the row at its end, and the prompt's report after the last.
 pub const Keeps = struct {
     lane: *Lane,
     s: *Stream,
     marks: [cache.max_window]lanes.Marked,
     n: usize,
     live: ?usize,
+    last: bool,
+    from: usize,
+    kept0: u64,
 };
 
 /// The keeps a prompt chunk left (Fx.keeps) saved, before any step that writes a stream's caches or window.
@@ -24,13 +27,19 @@ pub fn settle(f: *Fx) void {
     const k = f.keeps orelse return;
     f.keeps = null;
     if (f.lanes.get(k.s) != k.lane) return; // its stream gone without a release: nothing to save from
-    const hook = k.s.reuse.hook orelse return;
+    const st = if (f.store) |*st| st else return;
+    const prompt = k.s.prompt();
+    const key = if (k.s.key.len != 0) k.s.key else prompt;
+    const previous_salt = st.salt;
+    st.salt = k.s.cache_salt;
+    defer st.salt = previous_salt;
     for (k.marks[0..k.n]) |mk| {
         f.marked = mk;
-        hook.at(hook.ptr, k.s, @intCast(mk.at));
+        _ = st.keep(key, @intCast(mk.at), k.lane, &.{}, &.{});
     }
     f.marked = null; // a kept row at the chunk's end saves the live caches
-    if (k.live) |at| hook.at(hook.ptr, k.s, @intCast(at));
+    if (k.live) |at| _ = st.keep(key, @intCast(at), k.lane, &.{}, &.{});
+    if (k.last) st.report(prompt.len, @intCast(k.from), st.counts.kept - k.kept0, std.Io.Timestamp.now(f.e.io, .awake).nanoseconds);
 }
 
 pub fn bytes(ptr: *anyopaque, at: u32) u64 {
@@ -38,25 +47,22 @@ pub fn bytes(ptr: *anyopaque, at: u32) u64 {
     var buf: [64]bool = undefined;
     const kinds = f.e.kinds(&buf) catch return std.math.maxInt(u64);
     const main = cache.Layout.of(f.e.weights.model.dims, kinds, 64, f.e.act).stateBytes(at);
-    const head = if (f.e.weights.model.taps.n == 0) if (f.e.weights.model.mtp) |h|
+    const head = if (f.e.weights.model.mtp) |h|
         cache.Layout.of(h.dims, &.{false}, 64, f.e.act).stateBytes(at)
     else
-        0 else 0;
+        0;
     return main + head;
 }
 
 pub fn save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!pc.Saved {
-    const stream: *Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
     const f = Fx.of(ptr);
-    const lane = f.lanes.get(stream) orelse return error.UnknownStream;
+    const lane: *Lane = @ptrCast(@alignCast(owner orelse return error.NoOwner));
     const head = if (lane.head) |*h| h else null;
+    if (f.marked == null) try f.e.flushPending(&lane.caches);
     const saved = if (f.marked) |mk| if (mk.at == at)
         try snapshot.saveMarked(f.gpa, f.copy(), f.e.stream, &lane.caches, head, at, f.e.cfg.index_ratio, mk.side, mk.history)
     else
-        return error.SnapshotNotAtMark else if ((if (lane.fill) |fill| fill.at else stream.prompt_len) != at)
-        return error.NotAtMark
-    else
-        try snapshot.save(f.gpa, f.copy(), f.e.stream, &lane.caches, head, at, f.e.cfg.index_ratio);
+        return error.SnapshotNotAtMark else try snapshot.save(f.gpa, f.copy(), f.e.stream, &lane.caches, head, at, f.e.cfg.index_ratio);
     saved.slot = f.next_slot;
     f.next_slot += 1;
     if (f.link != null) try f.send(&.{ @backingInt(worker.Op.snap), lane.id, saved.slot, at });
@@ -65,15 +71,15 @@ pub fn save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!pc.Saved {
 
 /// Every rank resumes from the state, or every rank starts the prompt over; a group that cannot do either stops.
 pub fn restore(ptr: *anyopaque, owner: ?*anyopaque, saved: pc.Saved) anyerror!void {
-    const stream: *Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
     const f = Fx.of(ptr);
-    const lane = f.lanes.get(stream) orelse return error.UnknownStream;
+    const lane: *Lane = @ptrCast(@alignCast(owner orelse return error.NoOwner));
     const s: *snapshot.Saved = @ptrCast(@alignCast(saved));
     // a follower that got the step waits for every rank's word on it: a rank 0 that cannot send stops too
     if (f.link != null) f.send(&.{ @backingInt(worker.Op.restore), lane.id, s.slot }) catch |err| {
         f.e.stopped = true;
         return err;
     };
+    if (f.e.anchor) |st| st.resetSlot(lane.caches.id);
     snapshot.restoreAgreed(
         f.gpa,
         f.copy(),

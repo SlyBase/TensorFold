@@ -1,5 +1,6 @@
 // Qwen3.5 vision with BF16 operation boundaries and FP32 matrix, normalization and attention accumulators.
 #include "ops/common.hpp"
+#include "qwen_vision_wmma.hpp"
 #include <math.h>
 
 __device__ __forceinline__ float qvh_rnd(float x) { return bf16_to_float(float_to_bf16(x)); }
@@ -11,6 +12,21 @@ extern "C" __global__ __launch_bounds__(32) void tf_qvh_linear(
     for (int d = lane; d < k; d += 32) sum += bf16_to_float(x[(long long)row * k + d]) * w[(long long)col * k + d];
     for (int mask = 16; mask; mask >>= 1) sum += __shfl_down(sum, mask, 32);
     if (lane == 0) out[(long long)row * n + col] = sum;
+}
+
+extern "C" __global__ __launch_bounds__(128) void tf_qvh_linear_w12_small(
+    const uint16_t* x, const float* w, float* out, int rows, int n, int k) {
+    qvh_wmma12_linear<QvhW12Small>(x, w, out, rows, n, k);
+}
+
+extern "C" __global__ __launch_bounds__(128) void tf_qvh_linear_w12_mid(
+    const uint16_t* x, const float* w, float* out, int rows, int n, int k) {
+    qvh_wmma12_linear<QvhW12Mid>(x, w, out, rows, n, k);
+}
+
+extern "C" __global__ __launch_bounds__(256) void tf_qvh_linear_w12_big(
+    const uint16_t* x, const float* w, float* out, int rows, int n, int k) {
+    qvh_wmma12_linear<QvhW12Big>(x, w, out, rows, n, k);
 }
 
 extern "C" __global__ __launch_bounds__(256) void tf_qvh_embed(
@@ -194,3 +210,92 @@ QVH_TEXT(tf_qvh_text_rope, true, true)
 QVH_TEXT(tf_ctl_qvh_text_trig_unrounded, false, true)
 QVH_TEXT(tf_ctl_qvh_text_products_unrounded, true, false)
 #undef QVH_TEXT
+
+extern "C" __global__ __launch_bounds__(128) void tf_qvh_qkv_rope72(
+    const float* acc, const float* bias, const int* hw, const float* inv,
+    uint16_t* q, uint16_t* k, uint16_t* v, int rows, int heads) {
+    const int d = threadIdx.x;
+    if (d >= 72) return;
+    const int row = blockIdx.x, head = blockIdx.y;
+    const int width = heads * 72, half = 36, quarter = 18;
+    const int partner = d < half ? d + half : d - half;
+    const int j = d % half;
+    const float angle = (float)hw[row * 2 + (j >= quarter)] * inv[j % quarter];
+    const float cs = cosf(angle), sn = sinf(angle), sign = d < half ? -1.0f : 1.0f;
+    const long long src = (long long)row * 3 * width;
+    const int c = head * 72 + d, p = head * 72 + partner;
+    const long long dst = ((long long)head * rows + row) * 72 + d;
+    q[dst] = float_to_bf16(qvh_rnd(acc[src + c] + bias[c]) * cs + sign * qvh_rnd(acc[src + p] + bias[p]) * sn);
+    k[dst] = float_to_bf16(qvh_rnd(acc[src + width + c] + bias[width + c]) * cs +
+                           sign * qvh_rnd(acc[src + width + p] + bias[width + p]) * sn);
+    v[dst] = float_to_bf16(acc[src + 2 * width + c] + bias[2 * width + c]);
+}
+
+extern "C" __global__ __launch_bounds__(64) void tf_qvh_attention72(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+    int rows, int heads, int start, int count, float scale) {
+    __shared__ uint16_t keys[64][72];
+    __shared__ uint16_t values[64][72];
+    const int head = blockIdx.y, qi = blockIdx.x * 64 + threadIdx.x;
+    const bool live = qi < count;
+    const long long base = (long long)head * rows + start;
+    uint32_t qp[36];
+    float acc[72];
+    if (live) {
+        const long long qoff = (base + qi) * 72;
+        for (int j = 0; j < 36; ++j)
+            qp[j] = (uint32_t)q[qoff + 2 * j] | ((uint32_t)q[qoff + 2 * j + 1] << 16);
+        for (int d = 0; d < 72; ++d) acc[d] = 0.0f;
+    }
+    float maximum = -INFINITY, total = 0.0f;
+    bool bad = false;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int at = 0; at < count; at += 64) {
+            const int n = min(64, count - at);
+            __syncthreads();
+            for (int i = threadIdx.x; i < n * 72; i += 64) {
+                const int rr = i / 72, dd = i % 72;
+                keys[rr][dd] = k[(base + at + rr) * 72 + dd];
+                if (pass == 1) values[rr][dd] = v[(base + at + rr) * 72 + dd];
+            }
+            __syncthreads();
+            if (!live) continue;
+            for (int r = 0; r < n; ++r) {
+                float sum = 0.0f;
+                for (int j = 0; j < 36; ++j) {
+                    const uint32_t p2 = qp[j];
+                    sum += bf16_to_float((uint16_t)(p2 & 0xffffu)) * bf16_to_float(keys[r][2 * j]);
+                    sum += bf16_to_float((uint16_t)(p2 >> 16)) * bf16_to_float(keys[r][2 * j + 1]);
+                }
+                const float score = qvh_rnd(qvh_rnd(sum) * scale);
+                bad |= !isfinite(score);
+                if (pass == 0) {
+                    const float next = fmaxf(maximum, score);
+                    total = total * expf(maximum - next) + expf(score - next);
+                    maximum = next;
+                } else {
+                    const float p = qvh_rnd(expf(score - maximum) / total);
+                    for (int d = 0; d < 72; ++d) acc[d] += p * bf16_to_float(values[r][d]);
+                }
+            }
+        }
+    }
+    if (live) for (int d = 0; d < 72; ++d)
+        out[((long long)(start + qi) * heads + head) * 72 + d] = float_to_bf16(bad ? NAN : acc[d]);
+}
+
+extern "C" __global__ __launch_bounds__(128) void tf_qvh_attention72_w12(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+    int rows, int heads, int start, int count, float scale) {
+    qvh_wmma12_attention72(q, k, v, out, rows, heads, start, count, scale);
+}
+
+extern "C" __global__ __launch_bounds__(256) void tf_qvh_splice(
+    const uint16_t* features, const int* src, uint16_t* out,
+    int at, int n, int width, int copies) {
+    const int row = blockIdx.x, logical = at + row, col = blockIdx.y * blockDim.x + threadIdx.x;
+    if (logical >= n || col >= width * copies) return;
+    const int from = src[logical];
+    if (from >= 0) out[(long long)row * width * copies + col] =
+        features[(long long)from * width + col % width];
+}

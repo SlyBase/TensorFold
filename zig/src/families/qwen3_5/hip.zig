@@ -35,6 +35,8 @@ pub const draft_config = @import("hip_serve").draft_config;
 pub const draft_weights = @import("hip_serve").draft_weights;
 /// The DFlash2 drafter behind core/lanes/drafter.zig, on the HIP target's tap ring.
 pub const draft = @import("hip_serve").draft;
+/// The HIP engine as the drafter's target.
+pub const draft_target = @import("backend/hip/engine/draft_target.zig");
 /// The tokenizer, for the drafter check's prompts.
 pub const tokenizer = @import("core").tokenizer;
 /// The registry entries of the native server: the dense and the sparse checkpoints.

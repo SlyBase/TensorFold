@@ -144,6 +144,8 @@ pub const Kernels = struct {
     tiled: Function,
     reference: Function,
     fill: Function,
+    /// gfx12: the WMMA tile of 16 to 64 rows outside a lane round (null elsewhere and with matrix cores off).
+    wmma12: ?@import("affine_wmma12.zig").Functions,
     reg: Registry,
 
     /// `tiles` holds dot2_tiles.hip's kernels, `dot2` dot2.hip's; bf16 on the WMMA build, fp16 on RDNA2.
@@ -160,6 +162,7 @@ pub const Kernels = struct {
         k.stream_on = choices.stream;
         k.stream_interleave = true;
         k.reg = Registry.init(tableFor(caps), &mlx_entries.all);
+        k.wmma12 = if (wmma and caps.matrix == .wmma12 and choices.matrix != .off) try @import("affine_wmma12.zig").Functions.load(tiles_obj) else null;
         k.reg.verify(k.env(), .mlx) catch return error.Invalid;
         if (caps.generation == .cdna3) @import("../tuning/gfx942_coverage.zig").require(&k.reg) catch return error.Invalid;
         // the GEMM tile's rows of x a lane keeps (tiles/gemm.hpp GemmShape): 8 for BF16, 16 for FP16

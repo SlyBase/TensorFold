@@ -14,6 +14,9 @@ pub const GraphExec = ?*opaque {};
 
 pub const host_malloc_portable: c_uint = 1;
 pub const host_malloc_mapped: c_uint = 2;
+pub const host_register_portable: c_uint = 1;
+pub const host_register_mapped: c_uint = 2;
+pub const host_register_read_only: c_uint = 8;
 
 pub const CaptureMode = enum(c_int) { global = 0, thread_local = 1, relaxed = 2 };
 pub const CaptureStatus = enum(c_int) { none = 0, active = 1, invalidated = 2, _ };
@@ -32,6 +35,7 @@ pub const DeviceAttribute = enum(c_int) {
     max_shared_memory_per_block = 74,
     shared_mem_per_block_optin = 75,
     warp_size = 87,
+    virtual_memory = 89,
     max_shared_memory_per_multiprocessor = 10002,
 };
 
@@ -113,6 +117,8 @@ pub const Api = struct {
     hipDeviceGetName: *const fn ([*]u8, c_int, Device) callconv(.c) Result,
     hipDeviceGetAttribute: *const fn (*c_int, DeviceAttribute, c_int) callconv(.c) Result,
     hipHostGetDevicePointer: *const fn (*DevicePtr, ?*anyopaque, c_uint) callconv(.c) Result,
+    hipHostRegister: *const fn (?*anyopaque, usize, c_uint) callconv(.c) Result,
+    hipHostUnregister: *const fn (?*anyopaque) callconv(.c) Result,
     hipMemcpyDtoD: *const fn (DevicePtr, DevicePtr, usize) callconv(.c) Result,
     hipMemcpyDtoDAsync: *const fn (DevicePtr, DevicePtr, usize, Stream) callconv(.c) Result,
     hipMemsetD32: *const fn (DevicePtr, c_int, usize) callconv(.c) Result,

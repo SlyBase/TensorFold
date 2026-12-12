@@ -85,6 +85,9 @@ pub const Plan = struct {
     samples: hip.DeviceBuffer,
     /// Rows the window last ran.
     rows: usize = 0,
+    /// Engine sync generation when `host` was last queued for HtoD (avoids inter-stream syncs in keepFn).
+    dirty_gen: u64 = 0,
+    state_f16: bool = false,
 
     pub fn init(d: *const hip.Runtime, dims: model.Dims) !Plan {
         if (!supported(dims, dims.layers)) return error.UnsupportedPlan;
@@ -145,10 +148,8 @@ pub const Plan = struct {
         return p.dev.base() + 4 * (Layout.start(p.layers) + slot * Layout.desc(p.layers));
     }
 
-    pub const Kept = struct { k: u64, v: u64, gate: u64, beta: u64 };
-
     /// Linear layer `layer`'s section-major k, v, gate and beta over the window's row `at`.
-    pub fn keptOf(p: *const Plan, layer: usize, at: usize) Kept {
+    pub fn keptOf(p: *const Plan, layer: usize, at: usize) struct { k: u64, v: u64, gate: u64, beta: u64 } {
         const kw = p.key_heads * p.key_dim;
         const vw = p.value_heads * p.value_dim;
         const rows = p.rows;
@@ -157,17 +158,6 @@ pub const Plan = struct {
         const v = base + 4 * rows * kw + 4 * at * vw;
         const gate = base + 4 * rows * (kw + vw) + 4 * at * p.value_heads;
         return .{ .k = k, .v = v, .gate = gate, .beta = gate + 4 * rows * p.value_heads };
-    }
-
-    /// Linear layer slot `slot`'s fixed-room section-major k, v, gate and beta (graph-invariant offsets for tree keep).
-    pub fn keptTreeOf(p: *const Plan, slot: usize) Kept {
-        const kw = p.key_heads * p.key_dim;
-        const vw = p.value_heads * p.value_dim;
-        const base = p.kept.base() + slot * p.kept_stride;
-        const k = base;
-        const v = base + 4 * p.room * kw;
-        const gate = v + 4 * p.room * vw;
-        return .{ .k = k, .v = v, .gate = gate, .beta = gate + 4 * p.room * p.value_heads };
     }
 
     /// The conv samples of layer `layer` (the window's `channels` a row).
@@ -228,7 +218,10 @@ pub const Plan = struct {
             .taps = p.conv - 1,
             .layers = p.layers,
         });
-        try pops.gdnReplay(o, p.keepWords(), p.ref(), p.key_heads, p.value_heads, p.key_dim, p.value_dim, p.layers);
+        if (p.state_f16)
+            try pops.gdnReplayF16(o, p.keepWords(), p.ref(), p.key_heads, p.value_heads, p.value_dim, p.layers)
+        else
+            try pops.gdnReplay(o, p.keepWords(), p.ref(), p.key_heads, p.value_heads, p.key_dim, p.value_dim, p.layers);
     }
 
     /// The words as launches take them: the window's rows from its first.
@@ -248,10 +241,114 @@ pub const Plan = struct {
     }
 };
 
+/// Whether every segment in a decode round is a single token (eligible for batched 1-launch conv + GDN).
+pub fn allSingle(segs: []const forward.Seg) bool {
+    if (segs.len == 0 or segs.len > forward.max_segs) return false;
+    for (segs) |g| if (g.tokens.len != 1) return false;
+    return true;
+}
+
+/// Multi-stream single-token decode round plan: batches up to `forward.max_segs` streams into 1 conv + 1 GDN launch.
+pub const RoundPlan = struct {
+    layers: usize,
+    host: hip.HostBuffer,
+    dev: hip.DeviceBuffer,
+    ready: usize = 0,
+
+    const cap = forward.max_segs;
+
+    fn wordsHeader() usize {
+        // first[cap] + count[cap] + aligned ptr[cap] (2 u32s each)
+        const ptr = std.mem.alignForward(usize, 2 * cap, 2);
+        return ptr + 2 * cap;
+    }
+
+    fn ptrOff() usize {
+        return std.mem.alignForward(usize, 2 * cap, 2);
+    }
+
+    fn descStart() usize {
+        return std.mem.alignForward(usize, wordsHeader(), 2);
+    }
+
+    fn totalWords(layers: usize) usize {
+        return descStart() + cap * Layout.desc(layers);
+    }
+
+    pub fn bytes(layers: usize) usize {
+        return 4 * totalWords(layers);
+    }
+
+    pub fn init(d: *const hip.Runtime, layers: usize) !RoundPlan {
+        const size = bytes(layers);
+        var host = try hip.HostBuffer.alloc(d, size);
+        errdefer host.free();
+        var dev = try hip.DeviceBuffer.alloc(d, size);
+        errdefer dev.free();
+        @memset(host.bytes, 0);
+        return .{ .layers = layers, .host = host, .dev = dev };
+    }
+
+    pub fn deinit(p: *RoundPlan) void {
+        p.dev.free();
+        p.host.free();
+    }
+
+    fn descriptor(p: *RoundPlan, slot: usize) []u64 {
+        const at = descStart() + slot * Layout.desc(p.layers);
+        return p.host.slice(u64)[at / 2 ..][0 .. Layout.desc(p.layers) / 2];
+    }
+
+    fn descAt(p: *const RoundPlan, slot: usize) u64 {
+        return p.dev.base() + 4 * (descStart() + slot * Layout.desc(p.layers));
+    }
+
+    pub fn fill(p: *RoundPlan, segs: []const forward.Seg) !void {
+        if (!allSingle(segs)) {
+            p.ready = 0;
+            return;
+        }
+        const w = p.host.slice(u32);
+        const ptr = p.host.slice(u64);
+        const po = ptrOff() / 2;
+        for (segs, 0..) |g, slot| {
+            const desc = p.descriptor(slot);
+            desc[0] = 0;
+            desc[1] = 0;
+            for (0..p.layers) |i| {
+                desc[2 + 2 * i ..][0..2].* = if (g.c.linear[i]) .{ g.c.linearAt(i).conv, g.c.linearAt(i).state } else .{ 0, 0 };
+            }
+            w[slot] = @intCast(slot);
+            w[cap + slot] = 1;
+            ptr[po + slot] = p.descAt(slot);
+        }
+        p.ready = segs.len;
+    }
+
+    pub fn send(p: *RoundPlan, s: hip.abi.Stream) !void {
+        try hip.raw.upload(p.dev, 0, p.host.bytes, s);
+    }
+
+    pub fn ref(p: *const RoundPlan, n_slots: usize) pops.Plan {
+        const at = p.dev.base();
+        return .{
+            .args = .{
+                .first = at,
+                .count = at + 4 * cap,
+                .desc = at + 4 * ptrOff(),
+                .snaps = 0,
+            },
+            .rows = n_slots,
+            .slots = n_slots,
+        };
+    }
+};
+
 /// Every cache slot's window plan: a slot's keep reads its own rows, which the next round over it has not yet written.
 pub const Slots = struct {
     gpa: std.mem.Allocator,
     plans: []Plan,
+    round: RoundPlan,
 
     pub fn init(gpa: std.mem.Allocator, d: *const hip.Runtime, dims: model.Dims, streams: usize) !Slots {
         const plans = try gpa.alloc(Plan, @max(streams, 1));
@@ -264,10 +361,13 @@ pub const Slots = struct {
             p.* = try Plan.init(d, dims);
             made += 1;
         }
-        return .{ .gpa = gpa, .plans = plans };
+        var round = try RoundPlan.init(d, dims.layers);
+        errdefer round.deinit();
+        return .{ .gpa = gpa, .plans = plans, .round = round };
     }
 
     pub fn deinit(s: *Slots) void {
+        s.round.deinit();
         for (s.plans) |*p| p.deinit();
         s.gpa.free(s.plans);
     }
@@ -280,11 +380,11 @@ pub const Slots = struct {
 
     /// Device bytes the slots take.
     pub fn bytes(dims: model.Dims, streams: usize) usize {
-        return Plan.bytes(dims) * @max(streams, 1);
+        return Plan.bytes(dims) * @max(streams, 1) + RoundPlan.bytes(dims.layers);
     }
 };
 
-/// A window's rows through the linear attention from its plan: a stream one conv split and delta rule, the norm after.
+/// A window's rows through the linear attention from its plan: batched for single-token decode, per-stream for verify.
 pub fn linear(
     o: Ops,
     m: *const model.Model,
@@ -302,6 +402,76 @@ pub fn linear(
     const ch = d.convWidth();
     const kw = d.key_heads * d.key_dim;
     const vw = d.value_heads * d.value_dim;
+    if (allSingle(segs) and s.round.ready == segs.len and d.key_dim == 128) {
+        const rp = s.round.ref(segs.len);
+        const out = try take(o, m.act, rows * vw);
+        if (o.l.fuse and d.value_dim == 128 and d.conv == 4 and (d.value_heads == 2 * d.key_heads or d.value_heads == 3 * d.key_heads) and m.act != .f32) {
+            try pops.gatedDeltaDecodeStep(
+                o,
+                m.gdn_state_f16,
+                qkv,
+                l.conv,
+                .{ .q = m.qk.q, .k = m.qk.k, .eps = m.qk.eps },
+                .{
+                    .a = a,
+                    .b = b,
+                    .a_log = l.a_log,
+                    .dt_bias = l.dt_bias,
+                    .gate = 0,
+                    .beta = 0,
+                    .count = rows * d.value_heads,
+                    .heads = d.value_heads,
+                },
+                l.norm,
+                z,
+                out,
+                d.eps,
+                d.gate == .sigmoid,
+                rp,
+                index,
+                d.key_heads,
+                d.value_heads,
+            );
+            return o.project(out, l.out, rows, l.out.partial);
+        }
+        const y = try o.arena.of(f32, rows * vw);
+        const qn = try o.arena.of(f32, rows * kw);
+        const kn = try o.arena.of(f32, rows * kw);
+        const vn = try o.arena.of(f32, rows * vw);
+        const gn = try o.arena.of(f32, rows * d.value_heads);
+        const bn = try o.arena.of(f32, rows * d.value_heads);
+        try pops.convSplit(
+            o,
+            qkv,
+            l.conv,
+            qn,
+            kn,
+            vn,
+            rp,
+            index,
+            ch,
+            d.conv,
+            kw,
+            vw,
+            .{ .q = m.qk.q, .k = m.qk.k, .eps = m.qk.eps },
+            .{
+                .a = a,
+                .b = b,
+                .a_log = l.a_log,
+                .dt_bias = l.dt_bias,
+                .gate = gn,
+                .beta = bn,
+                .count = rows * d.value_heads,
+                .heads = d.value_heads,
+            },
+        );
+        if (m.gdn_state_f16)
+            try pops.gatedDeltaSingleF16(o, qn, kn, vn, gn, bn, y, rp, index, d.key_heads, d.value_heads, d.value_dim)
+        else
+            try pops.gatedDeltaSingle(o, qn, kn, vn, gn, bn, y, rp, index, d.key_heads, d.value_heads, d.value_dim);
+        try o.gnormOut(y, l.norm, z, out, rows * d.value_heads, d.value_dim, d.eps, d.gate);
+        return o.project(out, l.out, rows, l.out.partial);
+    }
     const y = try o.arena.of(f32, rows * vw);
     var off: usize = 0;
     for (segs) |g| {
@@ -334,21 +504,10 @@ pub fn linear(
                 .heads = d.value_heads,
             },
         );
-        try pops.gatedDelta(
-            o,
-            qn,
-            kept.k,
-            kept.v,
-            kept.gate,
-            kept.beta,
-            y + off * vw * 4,
-            p.ref(),
-            index,
-            d.key_heads,
-            d.value_heads,
-            d.key_dim,
-            d.value_dim,
-        );
+        if (m.gdn_state_f16)
+            try pops.gatedDeltaF16(o, qn, kept.k, kept.v, kept.gate, kept.beta, y + off * vw * 4, p.ref(), index, d.key_heads, d.value_heads, d.value_dim)
+        else
+            try pops.gatedDelta(o, qn, kept.k, kept.v, kept.gate, kept.beta, y + off * vw * 4, p.ref(), index, d.key_heads, d.value_heads, d.key_dim, d.value_dim);
         off += n;
     }
     const out = try take(o, m.act, rows * vw);

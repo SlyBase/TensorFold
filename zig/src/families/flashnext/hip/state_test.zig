@@ -34,6 +34,12 @@ const Host = struct {
         @memset(@as([*]u8, @ptrCast(dst.?))[0..n], @intCast(value));
         return 0;
     }
+    fn set32(dst: abi.DevicePtr, value: c_int, count: usize) callconv(.c) abi.Result {
+        if (fail_fill) return 1;
+        const words: [*]u32 = @ptrCast(@alignCast(dst.?));
+        @memset(words[0..count], @bitCast(value));
+        return 0;
+    }
     fn sync(_: abi.Stream) callconv(.c) abi.Result {
         return @intFromBool(fail_sync);
     }
@@ -52,6 +58,7 @@ const Host = struct {
         r.api.hipMemcpyHtoD = htod;
         r.api.hipMemcpyDtoH = dtoh;
         r.api.hipMemset = set;
+        r.api.hipMemsetD32 = set32;
         r.api.hipStreamSynchronize = sync;
         r.api.hipMalloc = malloc;
         r.api.hipFree = free;
@@ -131,9 +138,11 @@ const Saved = struct {
     }
 };
 
-/// Caches are a new stream's: every byte zero, no positions, eos before any row.
+/// Caches are a new stream's: linear + n-gram tail bytes zero, no positions, eos before any row.
 fn expectFresh(c: *const cache.Caches) !void {
-    for (bytes(c)) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    const l = c.layout;
+    const tail = l.sparse * (2 * l.kv_bytes + l.raw_bytes + l.pooled_bytes);
+    for (bytes(c)[tail..]) |b| try std.testing.expectEqual(@as(u8, 0), b);
     try std.testing.expectEqual(@as(usize, 0), c.len);
     try std.testing.expectEqual(@as(usize, 0), c.pooled);
     try std.testing.expectEqual([2]i64{ eos, eos }, c.history);
@@ -293,7 +302,7 @@ test "a pooled slot whose reset fails keeps its buffers: the graphs that name th
     var maker: Maker = .{ .r = &r };
     var c = try pool.lease(std.testing.allocator, 0, s, eos, cap, &maker);
     const first = c.mem.ptr;
-    bytes(&c)[3] = 1;
+    bytes(&c)[bytes(&c).len - 1] = 1;
     c.len = 9;
     pool.unlease(c);
     const freed = Host.frees;
@@ -320,10 +329,10 @@ test "a round's graph is chosen for the pool's caches only: caches made elsewher
     var r = Host.runtime();
     const s: hip.Stream = .{ .r = &r, .handle = null };
     var e: engine.Engine = undefined;
-    e.tail = null;
     e.o.capacity = cap;
     e.graphed = true;
     e.chosen = null;
+    e.anchor = null;
     e.graphs = engine.Graphs.init(std.testing.allocator);
     defer e.graphs.deinit();
     e.pool = .{};
@@ -360,4 +369,173 @@ test "a state copied through a bounce buffer smaller than its spans is the direc
     try snapshot.restoreAgreed(std.testing.allocator, through, s, copy, &main, &head, ratio, eos, null);
     try expectRestored(&main, &src.main);
     try expectRestored(&head, &src.head);
+}
+
+test "anchor keepWindows records pending chain/tree paths, toggles ping-pong, and clears on 1-row rounds" {
+    const anchor = @import("anchor.zig");
+    const forward = @import("forward.zig");
+    const t = std.testing;
+    var slots = [_]anchor.StreamBuf{.{
+        .kept = .{
+            .{ .r = undefined, .ptr = @ptrFromInt(0x1000), .len = 0 },
+            .{ .r = undefined, .ptr = @ptrFromInt(0x2000), .len = 0 },
+        },
+        .samples = .{ .r = undefined, .ptr = @ptrFromInt(0x3000), .len = 0 },
+    }};
+    var host_mem: [8192]u8 align(16) = @splat(0);
+    var st: anchor.State = undefined;
+    st.slots = &slots;
+    st.host = .{ .r = undefined, .bytes = &host_mem };
+    st.dev = .{ .r = undefined, .ptr = @ptrFromInt(0x9000), .len = host_mem.len };
+    st.linear_layers = 1;
+    st.lin_to_layer = @splat(0);
+    st.layer_to_lin = @splat(0xffff);
+    st.layer_to_lin[0] = 0;
+    st.kept_stride = 64;
+    st.samples_stride = 32;
+
+    var lin_flag = [_]bool{true};
+    var slot_idx = [_]usize{0};
+    var c: cache.Caches = undefined;
+    c.id = 0;
+    c.len = 10;
+    c.pooled = 3;
+    c.history = .{ 1, 2 };
+    c.linear = &lin_flag;
+    c.slot = &slot_idx;
+    c.mem = .{ .r = undefined, .ptr = @ptrFromInt(0x4000), .len = 0 };
+    c.layout = .{
+        .sparse = 0,
+        .linear = 1,
+        .act = 2,
+        .cap = 64,
+        .raw_cap = 12,
+        .kv_bytes = 0,
+        .raw_bytes = 0,
+        .pooled_bytes = 0,
+        .conv_bytes = 128,
+        .state_bytes = 256,
+        .tail_rows = 9,
+        .tail_bytes = 144,
+        .kv_heads = 2,
+        .head_dim = 256,
+        .index_dim = 128,
+        .ratio = 4,
+    };
+
+    const toks4 = [_]u32{ 10, 20, 30, 40 };
+    const seg4 = [_]forward.Seg{.{ .c = &c, .tokens = &toks4, .pos = 10 }};
+    try st.fillRound(&seg4);
+    st.afterRound(&seg4);
+    try t.expectEqual(@as(usize, 4), slots[0].last_rows);
+
+    const path = [_]u32{ 0, 2 };
+    try st.keepWindows(&.{.{ .caches = &c, .tokens = &toks4, .kept = 2, .path = &path }}, 4);
+    try t.expectEqual(@as(usize, 2), slots[0].pending_kept);
+    try t.expectEqual(@as(u1, 1), slots[0].write_buf);
+    try t.expectEqualSlices(u32, &path, slots[0].pending_idx[0..2]);
+    try t.expectEqual(@as(usize, 12), c.len);
+    try t.expectEqual([2]i64{ 10, 30 }, c.history);
+    try t.expect(st.anyPending(&seg4));
+
+    const toks1 = [_]u32{50};
+    const seg1 = [_]forward.Seg{.{ .c = &c, .tokens = &toks1, .pos = 12 }};
+    try st.fillRound(&seg1);
+    st.afterRound(&seg1);
+    try st.keepWindows(&.{.{ .caches = &c, .tokens = &toks1, .kept = 1 }}, 4);
+    try t.expectEqual(@as(usize, 0), slots[0].pending_kept);
+    try t.expect(!st.anyPending(&seg1));
+    try t.expectEqual(@as(usize, 13), c.len);
+    try t.expectEqual([2]i64{ 30, 50 }, c.history);
+    try t.expectError(error.BadKeep, st.keepWindows(&.{.{ .caches = &c, .tokens = &toks1, .kept = 2 }}, 4));
+}
+
+test "anchor keepFallback re-reads sync_gen after syncHost and anchor launchers validate bounds" {
+    const anchor = @import("anchor.zig");
+    const gdn = @import("gdn_replay.zig");
+    const t = std.testing;
+
+    // 1. keepFallback must store the post-sync generation into plan.dirty_gen after syncHost().
+    var plan_host: [512]u8 align(16) = @splat(0);
+    var plans = [_]gdn.Plan{undefined};
+    plans[0].rows = 4;
+    plans[0].layers = 1;
+    plans[0].channels = 16;
+    plans[0].conv = 4;
+    plans[0].key_heads = 1;
+    plans[0].value_heads = 1;
+    plans[0].key_dim = 128;
+    plans[0].value_dim = 8;
+    plans[0].host = .{ .r = undefined, .bytes = &plan_host };
+    plans[0].dev = .{ .r = undefined, .ptr = @ptrFromInt(0x1000), .len = plan_host.len };
+    plans[0].dirty_gen = 5;
+    var gs: gdn.Slots = .{ .gpa = t.allocator, .plans = &plans, .round = undefined };
+
+    var c: cache.Caches = undefined;
+    c.id = 0;
+    c.len = 0;
+    c.pooled = 0;
+    c.history = .{ 0, 0 };
+    c.mem = .{ .r = undefined, .ptr = @ptrFromInt(0x2000), .len = 0 };
+    c.cin = .{ .r = undefined, .ptr = @ptrFromInt(0x3000), .len = 0 };
+    c.layout = .{
+        .sparse = 0,
+        .linear = 0,
+        .act = 2,
+        .cap = 64,
+        .raw_cap = 12,
+        .kv_bytes = 0,
+        .raw_bytes = 0,
+        .pooled_bytes = 0,
+        .conv_bytes = 0,
+        .state_bytes = 0,
+        .tail_rows = 2,
+        .tail_bytes = 16,
+        .kv_heads = 1,
+        .head_dim = 4,
+        .index_dim = 4,
+        .ratio = 4,
+    };
+    const SyncStub = struct {
+        gen: u64 = 5,
+        syncs: usize = 0,
+        pub fn syncHost(self: *@This()) !void {
+            self.syncs += 1;
+            self.gen += 1;
+        }
+    };
+    var stub: SyncStub = .{};
+    var dirty = false;
+    var r = Host.runtime();
+    r.api.hipMemcpyHtoDAsync = struct {
+        fn f(_: abi.DevicePtr, _: [*]const u8, _: usize, _: abi.Stream) callconv(.c) abi.Result {
+            return 0;
+        }
+    }.f;
+    r.api.hipMemcpyDtoDAsync = struct {
+        fn f(_: abi.DevicePtr, _: abi.DevicePtr, _: usize, _: abi.Stream) callconv(.c) abi.Result {
+            return 0;
+        }
+    }.f;
+    var lib: hip.Launcher = undefined;
+    const o: hip.ops.Ops = .{ .l = &lib, .bf16 = true, .stream = hip.counting, .arena = undefined };
+    const toks = [_]u32{ 1, 2, 3, 4 };
+    try anchor.keepFallback(&r, o, &gs, &c, &toks, 2, 4, &stub.gen, &dirty, &stub);
+    try t.expectEqual(@as(usize, 1), stub.syncs);
+    try t.expectEqual(@as(u64, 6), plans[0].dirty_gen);
+    try t.expect(dirty);
+
+    // 2. Launcher bounds checks reject invalid kind, max_window, dv, and value_heads.
+    const la = hip.launches.anchor;
+    try t.expect(!la.validConvSplitRing(.{ .kind = 3, .channels = 128, .kernel = 4, .slots = 1, .max_window = 8 }));
+    try t.expect(!la.validConvSplitRing(.{ .kind = 2, .channels = 128, .kernel = 4, .slots = 1, .max_window = 0 }));
+    try t.expect(la.validConvSplitRing(.{ .kind = 2, .channels = 128, .kernel = 4, .slots = 1, .max_window = 8 }));
+    try t.expect(!la.validPlanGdnAnchor(16, 32, 0, 1, 8));
+    try t.expect(!la.validPlanGdnAnchor(16, 32, 128, 1, 17));
+    try t.expect(!la.validPlanGdnAnchor(1, 65536, 128, 1, 8));
+    try t.expect(la.validPlanGdnAnchor(16, 32, 128, 16, 8));
+    try t.expect(!la.validPlanGdnAnchorFlush(16, 32, 0, 1, 30, 8));
+    try t.expect(!la.validPlanGdnAnchorFlush(16, 32, 128, 1, 30, 17));
+    try t.expect(!la.validPlanGdnAnchorFlush(1, 65536, 128, 1, 30, 8));
+    try t.expect(la.validPlanGdnAnchorFlush(16, 32, 128, 16, 30, 8));
 }

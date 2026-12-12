@@ -44,6 +44,18 @@ pub const Pool = struct {
         p.gpa.destroy(p);
     }
 
+    /// Pre-spawns up to `count` parked workers at load so the first large gather pays no thread-spawn latency.
+    pub fn prewarm(p: *Pool, count: usize) !void {
+        const want = @min(count, max_parts - 1);
+        p.mutex.lockUncancelable(p.io);
+        defer p.mutex.unlock(p.io);
+        while (p.spawned < want) {
+            p.go[p.spawned] = .init(0);
+            p.threads[p.spawned] = try (Spawn{}).start(p, p.spawned);
+            p.spawned += 1;
+        }
+    }
+
     /// Runs parts 0..parts-1 of `task` and returns when all are done: the first failed part's error, in part order.
     pub fn run(p: *Pool, parts: usize, task: Task) !void {
         return p.runWith(parts, task, Spawn{});
@@ -72,6 +84,11 @@ pub const Pool = struct {
         p.waking.store(0, .monotonic);
         const gen = (p.state.load(.monotonic) >> 32) +% 1;
         p.state.store(gen << 32 | @as(u64, parts) << 16, .release);
+        // Kick an initial wave of workers in parallel for large gathers instead of waking one by one.
+        if (parts >= 16) {
+            const kick = @min(parts - 1, 16);
+            for (0..kick) |_| p.wakeOne(@intCast(parts - 1));
+        }
         p.drain();
         while (true) {
             const done = p.done.load(.acquire);

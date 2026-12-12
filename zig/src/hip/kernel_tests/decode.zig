@@ -379,3 +379,63 @@ test "the routed gate and up with its activation in one launch is no further fro
     try pair(t, &rng, 1, 768, 2048, 6, 64);
     try pair(t, &rng, 1, 512, 2048, 4, 128);
 }
+
+test "moeRouterRows writes identical logits for a one-row and an 87-row window across fused and reference paths" {
+    const t = try Rig.open(1 << 20);
+    defer t.close();
+    var rng: rig.Rng = .{ .state = 0x517cc1b727220a95 };
+    const rows: usize = 87;
+    const d: usize = 2048;
+    const experts: usize = 257;
+    const hx = try gpa.alloc(u16, rows * d);
+    defer gpa.free(hx);
+    for (hx) |*v| v.* = t.bits(rng.unit());
+    const hw16 = try gpa.alloc(u16, experts * d);
+    defer gpa.free(hw16);
+    for (hw16) |*v| v.* = rig.bf16Bits(rng.unit() / 8.0);
+    const hw32 = try gpa.alloc(f32, experts * d);
+    defer gpa.free(hw32);
+    for (hw16, hw32) |b, *v| v.* = @as(f32, @bitCast(@as(u32, b) << 16));
+    var dx = try t.upload(hx);
+    defer dx.free();
+    var dw16 = try t.upload(hw16);
+    defer dw16.free();
+    var dw32 = try t.upload(hw32);
+    defer dw32.free();
+    var pre_out = try t.alloc(rows * experts * 4);
+    defer pre_out.free();
+    var dec_out = try t.alloc(experts * 4);
+    defer dec_out.free();
+
+    const kind: @import("../ops/types.zig").Kind = if (t.bf16) .bf16 else .f16;
+    const probe_rows = [_]usize{ 0, 15, 31, 63, 86 };
+    for ([2]*const Launcher{ &t.on, &t.off }) |l| {
+        for ([2]u64{ 0, at(dw16) }) |r16| {
+            var o_pre = t.ops(l);
+            o_pre.window = true;
+            try o_pre.moeRouterRows(.{ .ptr = at(dx), .kind = kind }, at(dw32), r16, at(pre_out), rows, d, experts);
+            try t.stream.synchronize();
+            const pre = try rig.download(u8, pre_out);
+            defer gpa.free(pre);
+            for (probe_rows) |r| {
+                var o_dec = t.ops(l);
+                o_dec.window = true;
+                try o_dec.moeRouterRows(
+                    .{ .ptr = at(dx) + r * d * 2, .kind = kind },
+                    at(dw32),
+                    r16,
+                    at(dec_out),
+                    1,
+                    d,
+                    experts,
+                );
+                try t.stream.synchronize();
+                const dec = try rig.download(u8, dec_out);
+                defer gpa.free(dec);
+                const want = pre[r * experts * 4 ..][0 .. experts * 4];
+                try std.testing.expectEqual(std.hash.Fnv1a_64.hash(want), std.hash.Fnv1a_64.hash(dec));
+                try std.testing.expectEqualSlices(u8, want, dec);
+            }
+        }
+    }
+}

@@ -142,3 +142,11 @@ test "is_causal defaults to false, accepts booleans, and refuses non-boolean val
     try refused(error.BadDraftConfig, "\"vocab_size\": 248320}", "\"is_causal\": \"true\", \"vocab_size\": 248320}");
     try refused(error.BadDraftConfig, "\"vocab_size\": 248320}", "\"is_causal\": null, \"vocab_size\": 248320}");
 }
+
+test "is_causal parses as the drafter's block mask; a non-boolean is refused" {
+    try std.testing.expect(!(try Config.parse(gpa, stock, q27)).causal);
+    const causal = try edited("\"head_dim\"", "\"is_causal\": true, \"head_dim\"");
+    defer gpa.free(causal);
+    try std.testing.expect((try Config.parse(gpa, causal, q27)).causal);
+    try refused(error.BadDraftConfig, "\"head_dim\"", "\"is_causal\": 1, \"head_dim\"");
+}

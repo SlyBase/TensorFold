@@ -196,3 +196,37 @@ test "fixed_draft_block prices full block head cost in lone roundCost" {
     try rule.observeCost(1, 29.0, false, null);
     try std.testing.expectApproxEqAbs(@as(f64, 37.0), (try rule.roundCost(7, null)).?, 1e-9);
 }
+
+test "lone roundCost prices drafter holds from measured hold_costs when present" {
+    const gpa = std.testing.allocator;
+    var family: Table = .{};
+    defer family.deinit(gpa);
+    try family.put(gpa, 1, 7.0);
+    try family.put(gpa, 2, 8.7);
+    try family.put(gpa, 4, 10.1);
+    try family.put(gpa, 8, 12.7);
+    var shared: Table = .{};
+    defer shared.deinit(gpa);
+    const holds = [_]HoldCost{
+        .{ .streams = 1, .depth = 1, .ms = 1.25 },
+        .{ .streams = 1, .depth = 3, .ms = 1.45 },
+        .{ .streams = 1, .depth = 7, .ms = 1.80 },
+    };
+    var rule: Rule = .{
+        .gpa = gpa,
+        .k = .{ .hold_costs = &holds },
+        .prior = &.{ 0.86, 0.84, 0.83, 0.82, 0.81, 0.80, 0.79 },
+        .most_drafts = 7,
+        .family_costs = &family,
+        .shared_costs = &shared,
+        .mtp_step_ms = 0.1,
+        .plain_guard = true,
+        .node_probabilities = false,
+        .batch_rows = 16,
+    };
+    defer rule.deinit();
+    try std.testing.expectApproxEqAbs(@as(f64, 7.0), (try rule.roundCost(0, null)).?, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 9.95), (try rule.roundCost(1, null)).?, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 11.55), (try rule.roundCost(3, null)).?, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 14.50), (try rule.roundCost(7, null)).?, 1e-9);
+}

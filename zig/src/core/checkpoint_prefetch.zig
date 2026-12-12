@@ -37,6 +37,8 @@ pub const Keep = struct {
 const Work = struct {
     gpa: std.mem.Allocator,
     spans: []Span,
+    /// Whether each descriptor reads only the pages asked of it, with the kernel's readahead off.
+    exact: bool,
     next: std.atomic.Value(usize) = .init(0),
     read: std.atomic.Value(u64) = .init(0),
 };
@@ -63,17 +65,49 @@ pub const Ahead = struct {
 
 /// `readers` threads over every tensor named `prefix`..., 8 MiB at a time in each file's order; none off Linux.
 pub fn start(ck: *const Checkpoint, prefix: []const u8, readers: usize) Ahead {
+    if (builtin.os.tag != .linux or readers == 0) return .{};
+    return spawn(ck.gpa, cut(ck, prefix, null) catch return .{}, readers, false);
+}
+
+/// Prefetches mapped `slices` into the page cache with `readers` threads (8 MiB single-page reads, Linux only).
+pub fn startBytes(ck: *const Checkpoint, slices: []const []const u8, readers: usize) Ahead {
+    if (builtin.os.tag != .linux or readers == 0) return .{};
+    return spawn(ck.gpa, cutBytes(ck, slices) catch return .{}, readers, true);
+}
+
+/// The readers over `spans`, which their work owns from here.
+fn spawn(gpa: std.mem.Allocator, spans: []Span, readers: usize, exact: bool) Ahead {
     var a: Ahead = .{};
-    if (builtin.os.tag != .linux or readers == 0) return a;
-    const spans = cut(ck, prefix, null) catch return a;
-    const w = ck.gpa.create(Work) catch {
-        ck.gpa.free(spans);
+    const w = gpa.create(Work) catch {
+        gpa.free(spans);
         return a;
     };
-    w.* = .{ .gpa = ck.gpa, .spans = spans };
+    w.* = .{ .gpa = gpa, .spans = spans, .exact = exact };
     a.work = w;
     for (a.threads[0..@min(readers, max_readers, spans.len)]) |*t| t.* = std.Thread.spawn(.{}, run, .{w}) catch null;
     return a;
+}
+
+/// The file ranges of `slices` cut into `chunk` pieces, in the order given; bytes outside the mapped files are skipped.
+pub fn cutBytes(ck: *const Checkpoint, slices: []const []const u8) ![]Span {
+    const gpa = ck.gpa;
+    var out: std.ArrayList(Span) = .empty;
+    errdefer out.deinit(gpa);
+    for (slices) |s| {
+        const p = @intFromPtr(s.ptr);
+        for (ck.files.items) |*f| {
+            if (f.map.section == null) continue; // a heap copy (no mmap) holds its bytes already
+            const base = @intFromPtr(f.map.memory.ptr);
+            if (p < base or p + s.len > base + f.map.memory.len) continue;
+            var lo: u64 = p - base;
+            const hi: u64 = lo + s.len;
+            while (lo < hi) : (lo = @min(lo + chunk, hi)) try out.append(gpa, .{ .path = f.path, .lo = lo, .hi = @min(lo + chunk, hi) });
+            break;
+        }
+    }
+    const owned = try gpa.dupe(Span, out.items);
+    out.clearAndFree(gpa);
+    return owned;
 }
 
 /// The byte ranges of `prefix`'s tensors in each mapped file, joined where they touch and cut into `chunk` pieces.
@@ -141,6 +175,7 @@ fn run(w: *Work) void {
             if (fd >= 0) close(fd);
             fd = platform.c.open(s.path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
             if (fd < 0) return;
+            if (builtin.os.tag == .linux and w.exact) _ = std.os.linux.fadvise(fd, 0, 0, std.os.linux.POSIX_FADV.RANDOM);
             path = s.path;
         }
         var at = s.lo;
@@ -204,6 +239,20 @@ test "readers read every byte named under a prefix, a piece at a time, and none 
         try std.testing.expectEqual(c[2], ahead.join());
     }
     try std.testing.expectEqualSlices(u8, big, (try ck.get("layers.1.c")).bytes); // the loader's own bytes
+    // named by their bytes: the pieces come in the order given, and bytes of no mapped file are read by no one
+    const c_bytes = (try ck.get("layers.1.c")).bytes;
+    const a_bytes = (try ck.get("layers.1.a")).bytes;
+    const by_bytes = try cutBytes(&ck, &.{ c_bytes, &small, a_bytes });
+    defer gpa.free(by_bytes);
+    try std.testing.expectEqual(@as(usize, 3), by_bytes.len);
+    try std.testing.expectEqual(@as(u64, chunk), by_bytes[0].hi - by_bytes[0].lo);
+    try std.testing.expectEqual(by_bytes[0].hi, by_bytes[1].lo);
+    try std.testing.expectEqual(@as(u64, 100), by_bytes[2].hi - by_bytes[2].lo);
+    try std.testing.expect(by_bytes[2].lo < by_bytes[0].lo);
+    var named = startBytes(&ck, &.{ c_bytes, &small, a_bytes }, 2);
+    try std.testing.expectEqual(@as(u64, chunk + 3 + 100), named.join());
+    var idle = startBytes(&ck, &.{c_bytes}, 0);
+    try std.testing.expectEqual(@as(u64, 0), idle.join());
 }
 
 test "a map that fell back to reads (no mmap) is not read again" {

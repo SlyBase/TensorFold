@@ -26,7 +26,7 @@ __device__ __forceinline__ float4 widen4(uint2 v) {
 }
 
 constexpr int kRouterWaves = 4;
-constexpr int kRouterSteps = 16;  // float4 loads a lane keeps in flight
+constexpr int kRouterDecodeWaves = 2;  // 2 experts/WG (64T): 129 WGs on 257 experts, low VGPRs, tiny tail
 constexpr int kRouterRows = 16;
 constexpr int kRouterGroups = 8;  // bf16 weight groups a lane keeps in flight
 
@@ -120,50 +120,102 @@ __device__ void router_bf16(const void* x, const void* rows, float* logits, int 
     else router_bf16_rows<KIND, kRouterRows>(xb, wb, logits, live, d, e, expert, lane);
 }
 
-// logits[r, e] = x[r] . rows[e], 16 rows a block, a wave an expert; d is a multiple of 4, weight rows 16-byte aligned.
+// logits[r, e] = x[r] . rows[e] (64T, 2 waves/WG): 1-row streaming or 256-elem LDS chunks, bit-exact ascending sums.
 template <int KIND>
 __device__ void router_decode(const void* x, const float* rows, float* logits, int r, int d, int e) {
-    const int lane = threadIdx.x & 31;
-    const int expert = blockIdx.x * kRouterWaves + (threadIdx.x >> 5);
-    if (expert >= e) return;
-    // blockIdx.y picks a block of 16 rows: a row's sums are the same whichever block it is in
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int expert = blockIdx.x * kRouterDecodeWaves + wave;
     const int first = blockIdx.y * kRouterRows;
-    x = static_cast<const uint16_t*>(x) + static_cast<long long>(first) * d;
+    const uint16_t* xb = static_cast<const uint16_t*>(x) + static_cast<long long>(first) * d;
     logits += static_cast<long long>(first) * e;
-    r = r - first < kRouterRows ? r - first : kRouterRows;
-    const float* w = rows + static_cast<long long>(expert) * d;
+    const int live = r - first < kRouterRows ? r - first : kRouterRows;
+    const float* w = rows + static_cast<long long>(expert < e ? expert : 0) * d;
+    typedef float f32x4 __attribute__((ext_vector_type(4)));
+    const __attribute__((address_space(1))) f32x4* wg =
+        (const __attribute__((address_space(1))) f32x4*)w;
+
+    if (live == 1) {
+        if (expert >= e) return;
+        float acc = 0.f;
+        f32x4 pf[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) pf[s] = (lane + 32 * s) * 4 < d ? __builtin_nontemporal_load(wg + lane + 32 * s) : f32x4{0.f, 0.f, 0.f, 0.f};
+        for (int base = 0; base < d; base += 512) {
+            f32x4 wv[4];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) wv[s] = pf[s];
+            if (base + 512 < d) {
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const int at = base + 512 + (lane + 32 * s) * 4;
+                    pf[s] = at < d ? __builtin_nontemporal_load(wg + (at >> 2)) : f32x4{0.f, 0.f, 0.f, 0.f};
+                }
+            }
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int at = base + (lane + 32 * s) * 4;
+                if (at >= d) continue;
+                const float4 xv = widen4<KIND>(*reinterpret_cast<const uint2*>(xb + at));
+                acc = fmaf(xv.w, wv[s][3], fmaf(xv.z, wv[s][2], fmaf(xv.y, wv[s][1], fmaf(xv.x, wv[s][0], acc))));
+            }
+        }
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) acc += __shfl_xor(acc, mask, 32);
+        if (lane == 0) logits[expert] = acc;
+        return;
+    }
+
+    __shared__ __attribute__((aligned(16))) uint2 sh_x[kRouterRows][128];
     float acc[kRouterRows];
 #pragma unroll
     for (int k = 0; k < kRouterRows; ++k) acc[k] = 0.f;
-    for (int base = 0; base < d; base += kRouterSteps * 128) {
-        float4 wv[kRouterSteps];
+    f32x4 pf[4];
+    if (expert < e) {
 #pragma unroll
-        for (int s = 0; s < kRouterSteps; ++s) {
-            const int at = base + (lane + 32 * s) * 4;
-            wv[s] = at < d ? *reinterpret_cast<const float4*>(w + at) : make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int s = 0; s < 4; ++s) pf[s] = (lane + 32 * s) * 4 < d ? __builtin_nontemporal_load(wg + lane + 32 * s) : f32x4{0.f, 0.f, 0.f, 0.f};
+    }
+    for (int base = 0; base < d; base += 512) {
+        const int col0 = base + tid * 4, col1 = base + (tid + 64) * 4;
+        for (int k = 0; k < live; ++k) {
+            const uint16_t* xr = xb + static_cast<long long>(k) * d;
+            sh_x[k][tid] = col0 < d ? *reinterpret_cast<const uint2*>(xr + col0) : make_uint2(0u, 0u);
+            sh_x[k][tid + 64] = col1 < d ? *reinterpret_cast<const uint2*>(xr + col1) : make_uint2(0u, 0u);
         }
+        __syncthreads();
+        if (expert < e) {
+            f32x4 wv[4];
 #pragma unroll
-        for (int k = 0; k < kRouterRows; ++k) {
-            if (k >= r) continue;
-            const uint16_t* xr = static_cast<const uint16_t*>(x) + static_cast<long long>(k) * d;
+            for (int s = 0; s < 4; ++s) wv[s] = pf[s];
+            if (base + 512 < d) {
 #pragma unroll
-            for (int s = 0; s < kRouterSteps; ++s) {
-                const int at = base + (lane + 32 * s) * 4;
-                if (at >= d) continue;
-                const float4 xv = widen4<KIND>(*reinterpret_cast<const uint2*>(xr + at));
-                acc[k] = fmaf(xv.x, wv[s].x, acc[k]);
-                acc[k] = fmaf(xv.y, wv[s].y, acc[k]);
-                acc[k] = fmaf(xv.z, wv[s].z, acc[k]);
-                acc[k] = fmaf(xv.w, wv[s].w, acc[k]);
+                for (int s = 0; s < 4; ++s) {
+                    const int at = base + 512 + (lane + 32 * s) * 4;
+                    pf[s] = at < d ? __builtin_nontemporal_load(wg + (at >> 2)) : f32x4{0.f, 0.f, 0.f, 0.f};
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < kRouterRows; ++k) {
+                if (k >= live) continue;
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    if (base + (lane + 32 * s) * 4 < d) {
+                        const float4 xv = widen4<KIND>(sh_x[k][lane + 32 * s]);
+                        acc[k] = fmaf(xv.w, wv[s][3], fmaf(xv.z, wv[s][2], fmaf(xv.y, wv[s][1], fmaf(xv.x, wv[s][0], acc[k]))));
+                    }
+                }
             }
         }
+        __syncthreads();
     }
+    if (expert >= e) return;
 #pragma unroll
     for (int k = 0; k < kRouterRows; ++k) {
         float v = acc[k];
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) v += __shfl_xor(v, mask, 32);
-        if (lane == 0 && k < r) logits[static_cast<long long>(k) * e + expert] = v;
+        if (lane == 0 && k < live) logits[static_cast<long long>(k) * e + expert] = v;
     }
 }
 
@@ -370,7 +422,7 @@ __device__ void conv_split_body(const ConvArgs& launch) {
             for (int tap = 0; tap < kept; ++tap) acc += history[tap] * taps[tap];
             sample = load_kind(c.x, c.kind, static_cast<long long>(r) * c.channels + channel);
             acc += sample * taps[kept];
-            y = acc * (1.f / (1.f + expf(-acc)));
+            y = acc / (1.f + expf(-acc)); // silu as tf_gdn_prompt_prep rounds it, so a window's rows equal a prompt's
         }
         if (head) {
             // the norm of the head's 128 values, then the scale by its weight
@@ -536,12 +588,12 @@ __device__ void select_body(const float* logits, int* pick, float* wts, int* ite
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(32 * kRouterWaves)
+extern "C" __global__ void __launch_bounds__(32 * kRouterDecodeWaves)
     tf_router_decode_f16(const void* x, const float* rows, float* logits, int r, int d, int e) {
     router_decode<1>(x, rows, logits, r, d, e);
 }
 
-extern "C" __global__ void __launch_bounds__(32 * kRouterWaves)
+extern "C" __global__ void __launch_bounds__(32 * kRouterDecodeWaves)
     tf_router_decode_bf16(const void* x, const float* rows, float* logits, int r, int d, int e) {
     router_decode<2>(x, rows, logits, r, d, e);
 }
@@ -582,3 +634,5 @@ extern "C" __global__ void __launch_bounds__(kSelectThreads)
                      int top_k) {
     select_body(logits, pick, wts, items, members, capacity, experts, top_k);
 }
+
+#include "decode/conv_ring.hpp"

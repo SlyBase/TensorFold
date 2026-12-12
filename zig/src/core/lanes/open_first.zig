@@ -11,6 +11,10 @@ const str = trail.str;
 const int = trail.int;
 
 pub fn opened(e: *Engine, s: *Stream, reach: open.Reach, hook: ?be.Committed) !void {
+    return openedFor(e, s, reach, hook, 1);
+}
+
+pub fn openedFor(e: *Engine, s: *Stream, reach: open.Reach, hook: ?be.Committed, joining: usize) !void {
     if (s.isCancelled()) {
         e.backend.release(s);
         return error.Cancelled;
@@ -24,7 +28,8 @@ pub fn opened(e: *Engine, s: *Stream, reach: open.Reach, hook: ?be.Committed) !v
     const drawn = try e.drawFirst(s, position);
     var feed: be.Feed = .{ .handle = drawn };
     if (try e.forcedNext(s)) |t| feed = .{ .value = t };
-    const depth = try open.firstDepth(e, s, reach);
+    const total_live = e.activeCount() + joining;
+    const depth = try open.firstDepthFor(e, s, reach, total_live);
     const value = try e.readFeed(feed);
     if (e.log != null) {
         const actual = if (feed == .handle) value else try e.backend.read(drawn);
@@ -51,13 +56,17 @@ pub fn opened(e: *Engine, s: *Stream, reach: open.Reach, hook: ?be.Committed) !v
         return error.Cancelled;
     }
     const requests = try @import("root_copy.zig").prepare(e, &.{.{ .stream = s, .follow = &.{}, .first = .{ .value = value }, .rows = null, .start = s.prompt_len, .position = position + 1, .depth = depth }});
-    e.backend.draftIn(e.arena.allocator(), requests) catch |err| {
-        if (err == error.Cancelled) e.release(s);
-        return err;
-    };
+    const skip_plain = requests[0].depth == 0 and total_live >= 4;
+    if (!skip_plain) {
+        e.backend.draftIn(e.arena.allocator(), requests) catch |err| {
+            if (err == error.Cancelled) e.release(s);
+            return err;
+        };
+    }
     s.dropHeld(e.gpa);
-    s.next = .{ .count = requests[0].heldDepth(e.backend) };
-    if (requests[0].heldDepth(e.backend) > 0) if (e.backend.vtable.tree) |tree| if (try tree(e.backend.ptr, s, e.gpa)) |held| {
+    const held_d = if (skip_plain) 0 else requests[0].heldDepth(e.backend);
+    s.next = .{ .count = held_d };
+    if (held_d > 0) if (e.backend.vtable.tree) |tree| if (try tree(e.backend.ptr, s, e.gpa)) |held| {
         s.next = held;
     };
     try trail.event(e, &.{ f("ev", str("draft")), f("stream", str(s.id)), f("depth", int(requests[0].depth)), f("position", int(position + 1)), f("follow", .{ .u32s = &.{value} }), f("rows", .null) });

@@ -8,6 +8,8 @@ pub const Inst3Mul: u32 = 89226354;
 pub const Inst3Add: u32 = 64248484;
 pub const McgMul: u32 = 0xCBAC1FED;
 pub const Mul1Mul: u32 = 0x83DCD12D;
+pub const Mul24Mul: u32 = 0x00DCD12D;
+pub const Mul24GridStep: f64 = 4.0 * 887.0 / 131072.0;
 pub const Mask: u32 = 0x8FFF8FFF;
 pub const Flip: u32 = 0x3B603B60;
 pub const Mul1ScaleBits: u16 = 0x1EEE; // fp16 bit pattern
@@ -98,6 +100,44 @@ pub fn tilePlacement(placement: *[256]Placement) void {
             .row = @intCast(2 * (lane % 4) + (j & 1) + 8 * ((j >> 1) & 1)),
             .col = @intCast(lane / 4 + 8 * (j >> 2)),
         };
+    }
+}
+
+/// EXL3-INT8 (mul24 = 0x00DCD12D) signed int8 codebook value: q = (bytesum(s * 0x00DCD12D) - 509) >> 2.
+pub fn mul24Int8(state: u16) i8 {
+    const x: u32 = @as(u32, state) *% Mul24Mul;
+    const b: i32 = @intCast((x & 255) + ((x >> 8) & 255) + ((x >> 16) & 255) + ((x >> 24) & 255));
+    return @intCast(@divFloor(b - 509, 4));
+}
+
+/// EXL3-INT8 (mul24) tile placement: lane = p / 8, j = p % 8 -> row = 8 * (lane / 16) + j, col = lane % 16.
+pub fn tilePlacementMul24(placement: *[256]Placement) void {
+    for (0..256) |p| {
+        const lane = p / 8;
+        const j = p % 8;
+        placement[p] = .{
+            .row = @intCast(8 * (lane >> 4) + j),
+            .col = @intCast(lane & 15),
+        };
+    }
+}
+
+/// W_q [K, N] fp16 in the rotated domain for EXL3-INT8 (mul24 = 0x00DCD12D, RDNA4 WMMA B-fragment layout).
+pub fn unpackMul24(w: Width, trellis: []const i16, tiles_k: usize, tiles_n: usize, out: []f16) void {
+    var placement: [256]Placement = undefined;
+    tilePlacementMul24(&placement);
+    const n = tiles_n * 16;
+    const words = w.tileWords();
+    for (0..tiles_k) |tk| {
+        for (0..tiles_n) |tn| {
+            const tile = trellis[(tk * tiles_n + tn) * words ..][0..words];
+            var states: [256]u32 = undefined;
+            tileStates(w, tile, &states);
+            for (0..256) |p| {
+                const q: f64 = @floatFromInt(mul24Int8(@intCast(states[p])));
+                out[(tk * 16 + placement[p].row) * n + tn * 16 + placement[p].col] = @floatCast(q * Mul24GridStep);
+            }
+        }
     }
 }
 

@@ -41,3 +41,8 @@ pub fn gdnGate(o: Ops, a: Tensor, b: Tensor, a_log: u64, dt_bias: u64, gate: u64
 pub fn gatedDelta(o: Ops, q: u64, k: u64, v: u64, gate: u64, beta: u64, state: u64, y: u64, length: usize, key_heads: usize, value_heads: usize, dk: usize, dv: usize, states: ?u64) Error!void {
     try o.l.tf_gated_delta(f(q), f(k), f(v), f(gate), f(beta), f(state), f(y), 1, int(length), int(key_heads), int(value_heads), int(dk), int(dv), o.stream, if (states) |s| f(s) else null);
 }
+
+/// The DeltaNet recurrence with fp16 state (DK = 128), per-step fp16 state rounding.
+pub fn gatedDeltaF16(o: Ops, q: u64, k: u64, v: u64, gate: u64, beta: u64, state: u64, y: u64, length: usize, key_heads: usize, value_heads: usize, dv: usize, states: ?u64) Error!void {
+    try @import("../launches/gdn_f16.zig").gatedDeltaTile(o.l, q, k, v, gate, beta, state, y, 1, length, key_heads, value_heads, dv, states orelse 0, o.stream);
+}

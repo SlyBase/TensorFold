@@ -54,12 +54,15 @@ fn regions(c: *const cache.Caches, at: usize, ratio: usize, out: *std.ArrayList(
     const di_bytes = l.index_dim * l.act;
     var base: usize = 0;
     for (0..l.sparse) |_| {
-        for (0..2) |kv| for (0..kv_heads) |h| {
-            try out.append(gpa, .{ .offset = base + kv * l.kv_bytes + h * l.cap * hd_bytes, .len = at * hd_bytes });
-        };
-        try out.append(gpa, .{ .offset = base + 2 * l.kv_bytes, .len = at * di_bytes });
-        try out.append(gpa, .{ .offset = base + 2 * l.kv_bytes + l.raw_bytes, .len = at / ratio * di_bytes });
-        base += 2 * l.kv_bytes + l.raw_bytes + l.pooled_bytes;
+        if (!l.tiered) {
+            for (0..2) |kv| for (0..kv_heads) |h| {
+                try out.append(gpa, .{ .offset = base + kv * l.kv_bytes + h * l.cap * hd_bytes, .len = at * hd_bytes });
+            };
+        }
+        const raw_off = if (l.tiered) base else base + 2 * l.kv_bytes;
+        try out.append(gpa, .{ .offset = raw_off, .len = l.raw_bytes });
+        try out.append(gpa, .{ .offset = raw_off + l.raw_bytes, .len = at / ratio * di_bytes });
+        base += l.sparseBytes();
     }
     try out.append(gpa, .{ .offset = base, .len = l.bytes() - base });
 }
@@ -85,13 +88,21 @@ fn copyOut(x: Copy, c: *const cache.Caches, at: usize, ratio: usize, side: ?u64,
     try regions(c, at, ratio, &list, gpa);
     var n: usize = 0;
     for (list.items) |r| n += r.len;
-    const out = try take(n, gpa);
+    const blks: usize = if (c.tier != null) (at + ratio - 1) / ratio else 0;
+    const tier_bytes: usize = if (c.tier) |t| t.sparse_layers * blks * t.block_bytes else 0;
+    const out = try take(n + tier_bytes, gpa);
     errdefer give(out, gpa);
     var off: usize = 0;
     for (list.items, 0..) |r, i| {
         const src = if (side != null and i + 1 == list.items.len) side.? else c.mem.base() + r.offset;
         if (r.len > 0) try down(x, out[off..][0..r.len], src);
         off += r.len;
+    }
+    if (c.tier) |t| {
+        for (0..t.sparse_layers) |sl| for (0..blks) |b| {
+            try t.readBlockHost(sl, b, out[off..][0..t.block_bytes]);
+            off += t.block_bytes;
+        };
     }
     return out;
 }
@@ -112,6 +123,15 @@ fn copyIn(
         if (off + r.len > bytes.len) return error.SnapshotMismatch;
         if (r.len > 0) try up(x, c.mem.base() + r.offset, bytes[off..][0..r.len]);
         off += r.len;
+    }
+    if (c.tier) |t| {
+        try t.reset();
+        const blks = (at + ratio - 1) / ratio;
+        for (0..t.sparse_layers) |sl| for (0..blks) |b| {
+            if (off + t.block_bytes > bytes.len) return error.SnapshotMismatch;
+            try t.writeBlockHost(sl, b, bytes[off..][0..t.block_bytes], blks);
+            off += t.block_bytes;
+        };
     }
     if (off != bytes.len) return error.SnapshotMismatch;
 }
@@ -180,6 +200,7 @@ fn restore(
 ) !void {
     try s.synchronize();
     if (saved.at + 1 > c.layout.cap) return error.SnapshotTooLong;
+    if (head != null and saved.head.len == 0) return error.SnapshotMismatch; // saved by a stream with no head
     try copyIn(x, c, saved.at, ratio, saved.main, gpa);
     if (head) |h| try copyIn(x, h, saved.at, ratio, saved.head, gpa);
     c.len = saved.at;

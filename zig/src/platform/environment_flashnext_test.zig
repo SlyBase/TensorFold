@@ -33,13 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
 }
 
-test "Flash Next strict env: the table holds all 67 settings: 45 switches, 12 integers, 3 reals, 7 structured" {
+test "Flash Next strict env: the table holds all 68 settings: 45 switches, 13 integers, 3 reals, 7 structured" {
     var counts: [4]usize = @splat(0);
     for (e.rules) |r| if (r.scope == .flashnext) {
         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.startsWith(u8, r.name, "FZ_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256"));
         counts[@backingInt(group(r))] += 1;
     };
-    try t.expectEqual([4]usize{ 45, 12, 3, 7 }, counts);
+    try t.expectEqual([4]usize{ 45, 13, 3, 7 }, counts);
 }
 
 test "Flash Next strict env: FACT_ROWS takes exactly 0, 64 or 128 and refuses any other row count by name" {
@@ -234,7 +234,8 @@ const moved = [_]Moved{
     .{ .name = "TF_FLASHNEXT_REPEAT", .good = "2", .bad = "abc" },
     .{ .name = "TF_FLASHNEXT_SEED", .good = "7", .bad = "x" },
     .{ .name = "TF_FLASHNEXT_DRAFT_HEAD", .good = "affine4", .bad = "fp8" },
-    .{ .name = "TF_FLASHNEXT_PLE_IO", .good = "pread", .bad = "direct" },
+    .{ .name = "TF_FLASHNEXT_PLE_IO", .good = "direct", .bad = "o_direct" },
+    .{ .name = "TF_FLASHNEXT_PLE_CACHE_MIB", .good = "256", .bad = "0" },
     .{ .name = "TENSORFOLD_CHECKPOINT_SHA256", .good = "abababababababababababababababababababababababababababababababab", .bad = "ab\nab" },
     .{ .name = "TENSORFOLD_PREFILL_SHARE", .good = "0.5", .bad = "1.5" },
 };

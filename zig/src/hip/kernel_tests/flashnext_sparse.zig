@@ -110,3 +110,170 @@ fn same(t: *Rig, s: Shape, kind: c_int, seed: u64) !void {
         );
     }
 }
+
+test "sparse attention and indexer produce bit-identical decode (1-row graphed) and prefill (multi-row) outputs" {
+    const t = try Rig.open(1 << 24);
+    defer t.close();
+    var rng: rig.Rng = .{ .state = 0xD3C0DE57 };
+    const heads: usize = 16;
+    const kvh: usize = 2;
+    const dims: usize = 256;
+    const iheads: usize = 4;
+    const idims: usize = 128;
+    const top: usize = 512;
+    const ratio: usize = 4;
+    const parts: usize = 16;
+    const cap: usize = 2600;
+    const bound: usize = cap / ratio; // 650 blocks (> 512)
+    const key_stride: usize = top * ratio + ratio;
+    const kind: c_int = 2; // bf16
+    const scale: f32 = 1.0 / 16.0;
+    const st = t.stream.handle;
+
+    const kv_n = kvh * cap * dims;
+    const hk = try gpa.alloc(u16, kv_n);
+    defer gpa.free(hk);
+    const hv = try gpa.alloc(u16, kv_n);
+    defer gpa.free(hv);
+    for (hk) |*x| x.* = rig.bf16Bits(rng.unit() * 0.5);
+    for (hv) |*x| x.* = rig.bf16Bits(rng.unit() * 0.5);
+    const hp = try gpa.alloc(u16, bound * idims);
+    defer gpa.free(hp);
+    for (hp) |*x| x.* = rig.bf16Bits(rng.unit() * 0.5);
+    var dk = try t.upload(hk);
+    defer dk.free();
+    var dv = try t.upload(hv);
+    defer dv.free();
+    var dp = try t.upload(hp);
+    defer dp.free();
+
+    // Test both dense (pos0=23..86, end<=2048, listed=false) and sparse (pos0=2484..2499, end>2048, listed=true).
+    const cases = [_]struct { pos0: usize, rows: usize }{
+        .{ .pos0 = 23, .rows = 64 },
+        .{ .pos0 = 2484, .rows = 16 },
+    };
+    for (cases) |c| {
+        const hq = try gpa.alloc(f32, c.rows * heads * dims);
+        defer gpa.free(hq);
+        for (hq) |*x| x.* = rng.unit() * 0.25;
+        const hiq = try gpa.alloc(f32, c.rows * iheads * idims);
+        defer gpa.free(hiq);
+        for (hiq) |*x| x.* = rng.unit() * 0.25;
+        var dq = try t.upload(hq);
+        defer dq.free();
+        var diq = try t.upload(hiq);
+        defer diq.free();
+
+        const ends_h = try gpa.alloc(i32, c.rows);
+        defer gpa.free(ends_h);
+        const comp_h = try gpa.alloc(i32, c.rows);
+        defer gpa.free(comp_h);
+        var any_sparse = false;
+        for (0..c.rows) |r| {
+            ends_h[r] = @intCast(c.pos0 + r + 1);
+            comp_h[r] = @divFloor(ends_h[r], @as(i32, ratio));
+            any_sparse = any_sparse or comp_h[r] > @as(i32, top);
+        }
+        var d_ends = try t.upload(ends_h);
+        defer d_ends.free();
+        var d_comp = try t.upload(comp_h);
+        defer d_comp.free();
+
+        // Prefill path (multi-row, graphed=false, nb=complete[rows-1]).
+        const nb_pre: usize = @intCast(comp_h[c.rows - 1]);
+        var pre_ids = try t.alloc(c.rows * key_stride * 4);
+        defer pre_ids.free();
+        var pre_cnt = try t.alloc(c.rows * 4);
+        defer pre_cnt.free();
+        var pre_flg = try t.alloc(c.rows * 4);
+        defer pre_flg.free();
+        if (any_sparse) {
+            var sc = try t.alloc(c.rows * nb_pre * 4);
+            defer sc.free();
+            try t.on.fn_idx_scores(ptr(?[*]const f32, diq), ptr(?*const anyopaque, dp), ptr(?[*]const i32, d_comp), ptr(?[*]f32, sc), kind, @intCast(c.rows), iheads, idims, @intCast(nb_pre), @intCast(nb_pre), top, st);
+            try t.on.fn_idx_select_work(ptr(?[*]const f32, sc), @intCast(nb_pre), ptr(?[*]const i32, d_comp), ptr(?[*]const i32, d_ends), ptr(?[*]i32, pre_ids), key_stride, ptr(?[*]i32, pre_cnt), ptr(?[*]i32, pre_flg), @intCast(c.rows), top, ratio, null, @intCast(nb_pre), st);
+        }
+        var pre_po = try t.alloc(c.rows * heads * parts * dims * 4);
+        defer pre_po.free();
+        var pre_pm = try t.alloc(c.rows * heads * parts * 2 * 4);
+        defer pre_pm.free();
+        var pre_out = try t.alloc(c.rows * heads * dims * 4);
+        defer pre_out.free();
+        try t.on.fn_sparse_attention(
+            ptr(?[*]const f32, dq),
+            ptr(?*const anyopaque, dk),
+            ptr(?*const anyopaque, dv),
+            kind,
+            if (any_sparse) ptr(?[*]const i32, pre_ids) else null,
+            key_stride,
+            if (any_sparse) ptr(?[*]const i32, pre_cnt) else ptr(?[*]const i32, d_ends),
+            if (any_sparse) ptr(?[*]const i32, pre_flg) else null,
+            ptr(?[*]f32, pre_po),
+            ptr(?[*]f32, pre_pm),
+            ptr(?[*]f32, pre_out),
+            @intCast(c.rows),
+            heads,
+            kvh,
+            dims,
+            cap,
+            scale,
+            parts,
+            st,
+        );
+        try t.stream.synchronize();
+        const pre_bytes = try rig.download(u8, pre_out);
+        defer gpa.free(pre_bytes);
+
+        // Decode path (1-row graphed=true, always runs indexer over `bound` blocks) on first, mid, last rows.
+        var dec_sc = try t.alloc(bound * 4);
+        defer dec_sc.free();
+        var dec_ids = try t.alloc(key_stride * 4);
+        defer dec_ids.free();
+        var dec_cnt = try t.alloc(4);
+        defer dec_cnt.free();
+        var dec_flg = try t.alloc(4);
+        defer dec_flg.free();
+        var dec_po = try t.alloc(heads * parts * dims * 4);
+        defer dec_po.free();
+        var dec_pm = try t.alloc(heads * parts * 2 * 4);
+        defer dec_pm.free();
+        var dec_out = try t.alloc(heads * dims * 4);
+        defer dec_out.free();
+        const row_bytes = heads * dims * 4;
+        for ([_]usize{ 0, c.rows / 2, c.rows - 1 }) |r| {
+            const iq_r: ?[*]const f32 = @ptrFromInt(rig.at(diq) + r * iheads * idims * 4);
+            const q_r: ?[*]const f32 = @ptrFromInt(rig.at(dq) + r * heads * dims * 4);
+            const comp_r: ?[*]const i32 = @ptrFromInt(rig.at(d_comp) + r * 4);
+            const ends_r: ?[*]const i32 = @ptrFromInt(rig.at(d_ends) + r * 4);
+            try t.on.fn_idx_scores(iq_r, ptr(?*const anyopaque, dp), comp_r, ptr(?[*]f32, dec_sc), kind, 1, iheads, idims, bound, bound, top, st);
+            try t.on.fn_idx_select_work(ptr(?[*]const f32, dec_sc), bound, comp_r, ends_r, ptr(?[*]i32, dec_ids), key_stride, ptr(?[*]i32, dec_cnt), ptr(?[*]i32, dec_flg), 1, top, ratio, null, bound, st);
+            try t.on.fn_sparse_attention(
+                q_r,
+                ptr(?*const anyopaque, dk),
+                ptr(?*const anyopaque, dv),
+                kind,
+                ptr(?[*]const i32, dec_ids),
+                key_stride,
+                ptr(?[*]const i32, dec_cnt),
+                ptr(?[*]const i32, dec_flg),
+                ptr(?[*]f32, dec_po),
+                ptr(?[*]f32, dec_pm),
+                ptr(?[*]f32, dec_out),
+                1,
+                heads,
+                kvh,
+                dims,
+                cap,
+                scale,
+                parts,
+                st,
+            );
+            try t.stream.synchronize();
+            const dec_bytes = try rig.download(u8, dec_out);
+            defer gpa.free(dec_bytes);
+            const want = pre_bytes[r * row_bytes ..][0..row_bytes];
+            try std.testing.expectEqual(std.hash.Fnv1a_64.hash(want), std.hash.Fnv1a_64.hash(dec_bytes));
+            try std.testing.expectEqualSlices(u8, want, dec_bytes);
+        }
+    }
+}

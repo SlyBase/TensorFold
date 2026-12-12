@@ -54,7 +54,6 @@ pub fn follow(gpa: std.mem.Allocator, e: *Engine, link: hip.collective.Link) !vo
         saved.deinit(gpa);
     }
     const ratio = e.cfg.index_ratio;
-    const d = e.weights.model.dims;
     while (true) {
         msg.clearRetainingCapacity();
         try link.recv(gpa, &msg);
@@ -76,10 +75,12 @@ pub fn follow(gpa: std.mem.Allocator, e: *Engine, link: hip.collective.Link) !vo
             .fill => {
                 const lane = lanes.get(w[1]) orelse return error.UnknownStream;
                 const n = w[3];
+                const last = w[2] != 0;
                 // a zero-row chunk is legal (a cache mark at the resume point); only the last chunk needs a row
-                if (n > w.len - 4 or (n == 0 and w[2] != 0)) return error.ShortMessage;
-                const out = try e.prompt(&lane.caches, w[4..][0..n]);
-                if (w[2] != 0) _ = try e.logits(e.ops(&e.arena), forward.at(out.mixed, (n - 1) * d.hidden), 1);
+                if (n > w.len - 4 or (n == 0 and last)) return error.ShortMessage;
+                const mix_mode: forward.MixMode = if (last) .last_row else .none;
+                const out = try e.promptMarkedWithPrefetch(&lane.caches, w[4..][0..n], &.{}, null, null, mix_mode);
+                if (last) _ = try e.logits(e.ops(&e.arena), out.mixed, 1);
                 try e.stream.synchronize();
             },
             .verify => {
@@ -101,6 +102,7 @@ pub fn follow(gpa: std.mem.Allocator, e: *Engine, link: hip.collective.Link) !vo
                 _ = try e.choose(segs[0..count]);
                 _ = try e.round(segs[0..count], pick);
                 try e.stream.synchronize();
+                e.markHostSynced();
             },
             .keep => {
                 const lane = lanes.get(w[1]) orelse return error.UnknownStream;
@@ -109,12 +111,14 @@ pub fn follow(gpa: std.mem.Allocator, e: *Engine, link: hip.collective.Link) !vo
             },
             .snap => {
                 const lane = lanes.get(w[1]) orelse return error.UnknownStream;
+                e.flushPending(&lane.caches) catch continue;
                 // a copy this rank cannot keep is a restore it refuses later, which every rank then hears
                 const x = snapshot.save(gpa, .{ .d = &e.driver }, e.stream, &lane.caches, null, w[3], ratio) catch continue;
                 saved.put(gpa, w[2], x) catch snapshot.drop(gpa, x);
             },
             .restore => {
                 const lane = lanes.get(w[1]) orelse return error.UnknownStream;
+                if (e.anchor) |st| st.resetSlot(lane.caches.id);
                 // every rank resumes from the state, or every rank starts the prompt over
                 snapshot.restoreAgreed(
                     gpa,

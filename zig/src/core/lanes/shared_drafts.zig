@@ -5,6 +5,7 @@ const alloc = @import("allocate.zig");
 const Engine = @import("engine.zig").Engine;
 const depth = @import("depth.zig");
 const ctx = @import("ctx_bucket.zig");
+const holdMs = @import("hold_price.zig").holdMs;
 
 pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: []i64) !void {
     const a = e.arena.allocator();
@@ -12,7 +13,8 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
     const probs = try a.alloc([]const f64, plans.len);
     const neural = try a.alloc(bool, plans.len);
     const sampled = win.anySampled(plans);
-    const limits = try costLimits(e, plans, heads, sampled, out);
+    const has_holds = !e.cfg.granted_depth and e.rule.k.hold_costs.len > 0 and !e.cfg.shared_costs.empty();
+    const limits = if (has_holds) null else try costLimits(e, plans, heads, sampled, out);
     var live: usize = 0;
     var ctx_sum: u128 = 0;
     for (plans, fixed, probs, neural, 0..) |p, *fx, *pr, *head, i| {
@@ -62,11 +64,42 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
         return;
     }
     const bucket = ctx.of(@intCast(ctx_sum / live));
-    const paired = e.rule.sharedPriceAt(live, bucket, sampled);
-    const counts = if (paired) |p|
-        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, if (e.rule.k.fixed_draft_block) p.plain else p.fixed, e.rule.row_cost.capRowsAt(live, bucket, sampled, @max(live, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (e.rule.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.mtp_step_ms, .extra_step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.draft_step_ms, .batched = e.cfg.draft_streams and alloc.pricedBatched(), .heads = neural, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRowsAt(live, bucket, sampled) })
+    const paired = e.rule.sharedPrice(live, sampled);
+    const plain_over: f64 = if (paired) |p| p.plain else blk2: {
+        const list = if (sampled) e.rule.overhead.items else e.rule.greedy_overhead.items;
+        for (list) |o| if (o.streams == live) break :blk2 o.ms;
+        break :blk2 0.0;
+    };
+    const row_over = if (paired) |p| p.row else e.rule.row_cost.extraMs(live, sampled);
+    const cap_rows = e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows));
+    const least_rows = e.rule.row_cost.leastRows(live, sampled);
+    var neural_count: usize = 0;
+    for (neural) |is_head| neural_count += @intFromBool(is_head);
+    const use_holds = has_holds and neural_count > 0;
+    const counts = if (use_holds) blk: {
+        if (live > 1 and e.cfg.draft_streams) {
+            break :blk try uniformHoldCounts(a, e, plans, fixed, probs, neural, live, neural_count, plain_over, row_over, cap_rows, least_rows);
+        }
+        const base_hold = holdMs(e.rule.k.hold_costs, neural_count, 1);
+        const deep_hold = holdMs(e.rule.k.hold_costs, neural_count, e.cfg.most_drafts);
+        const hold_step = if (e.cfg.most_drafts > 1) @max(0.0, (deep_hold - base_hold) / @as(f64, @floatFromInt(e.cfg.most_drafts - 1))) else 0.0;
+        const hold_block = @max(0.0, base_hold - hold_step);
+        break :blk try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, plain_over, cap_rows, .{
+            .plain_ms = plain_over,
+            .block_ms = hold_block,
+            .step_ms = hold_step,
+            .batched = e.cfg.draft_streams and alloc.pricedBatched(),
+            .heads = neural,
+            .row_ms = row_over,
+            .least_rows = least_rows,
+        });
+    } else if (paired) |p|
+        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, if (e.rule.k.fixed_draft_block) p.plain else p.fixed, cap_rows, .{ .plain_ms = p.plain, .block_ms = if (e.rule.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.mtp_step_ms, .extra_step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.draft_step_ms, .batched = e.cfg.draft_streams and alloc.pricedBatched(), .heads = neural, .row_ms = p.row, .least_rows = least_rows })
     else
-        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, e.rule.overheadMsAt(@intCast(live), bucket, sampled), e.rule.row_cost.capRowsAt(live, bucket, sampled, @max(live, e.cfg.batch_rows)), .{ .row_ms = e.rule.row_cost.extraMsAt(live, bucket, sampled), .least_rows = e.rule.row_cost.leastRowsAt(live, bucket, sampled) });
+        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, e.rule.overheadMs(@intCast(live), sampled), cap_rows, .{ .row_ms = row_over, .least_rows = least_rows });
+    if (!use_holds and e.cfg.measured_shared and least_rows <= live and neural_count > 1 and e.cfg.plain_guard and !e.cfg.shared_costs.empty() and !e.cfg.node_probabilities) {
+        try guardAllPlain(e, plans, fixed, probs, neural, counts, live, plain_over, row_over);
+    }
     for (heads, out) |i, *budget| {
         budget.* = if (neural[i]) counts[i] else 0;
     }
@@ -75,6 +108,258 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
             try payReserved(e, l.who, probs, heads, sampled, bucket, out);
         } else if (e.rule.k.hold_costs.len > 0) try payPass(e, l.who, probs, heads, sampled, out);
     }
+}
+
+/// Extra margin required to re-enter drafting from plain (hysteresis prevents flapping near the break-even line).
+const enter_hysteresis: f64 = 1.05;
+
+/// Most streams a drafter or draft head drafts for; past it every round is plain, so plain rounds may skip its absorb.
+pub const hold_streams_most = 8;
+
+/// Whether `live` concurrent streams under measured shared costs run all-plain (preserves fused single-row decode).
+pub fn forcePlain(e: *const Engine, live: usize) bool {
+    if (!e.cfg.plain_guard or e.cfg.node_probabilities or e.cfg.shared_costs.empty()) return false;
+    if (e.rule.k.hold_costs.len > 0 or e.cfg.measured_shared) return live > hold_streams_most;
+    return false;
+}
+
+/// First draft depth for a stream joining `total_live` concurrent streams; returns 0 when all-plain wins.
+pub fn initialSharedDepth(e: *Engine, s: *const @import("stream.zig").Stream, total_live: usize) !u32 {
+    if (forcePlain(e, total_live)) return 0;
+    const stream: *@import("stream.zig").Stream = @constCast(s);
+    const cap = if (e.backend.vtable.draft_capacity) |f| f(e.backend.ptr, stream) else e.cfg.most_drafts;
+    const shared = if (e.cfg.shared_drafts > 0) e.cfg.shared_drafts else e.cfg.most_drafts;
+    const chain = if (e.cfg.shared_mtp_cap > 0) e.cfg.shared_mtp_cap else e.cfg.most_drafts;
+    const most = @min(cap, shared, chain, e.cfg.most_drafts, @as(u32, @intCast(@max(0, stream.draftRoom() - 1))));
+    if (most == 0) return 0;
+    const costs = &e.cfg.shared_costs;
+    const v0 = costs.get(@intCast(total_live)) orelse return 0;
+    if (v0 <= 0) return 0;
+    const live_f: f64 = @floatFromInt(total_live);
+    const plain_rate = live_f / v0;
+    const rates = try e.rule.rates(win.who(stream));
+    const cap_rows: u64 = @max(total_live, e.cfg.batch_rows);
+    const has_holds = e.rule.k.hold_costs.len > 0;
+    const batched = e.cfg.draft_streams and alloc.pricedBatched();
+    const head_scale = 1.0 + 0.28 * @as(f64, @floatFromInt(total_live -| 1));
+    var expected: f64 = 1.0;
+    var run: f64 = 1.0;
+    var best_d: u32 = 0;
+    var best_rate: f64 = -1.0;
+    for (1..most + 1) |d| {
+        const rows = total_live * (1 + d);
+        if (rows > cap_rows) break;
+        const vd = costs.get(@intCast(rows)) orelse break;
+        run *= rates[@min(d - 1, rates.len - 1)];
+        expected += run;
+        const hd: f64 = if (has_holds)
+            holdMs(e.rule.k.hold_costs, total_live, @intCast(d))
+        else if (batched)
+            e.cfg.mtp_step_ms * head_scale * @as(f64, @floatFromInt(d + @intFromBool(total_live >= 4)))
+        else
+            e.cfg.mtp_step_ms * live_f * @as(f64, @floatFromInt(d));
+        const td = vd + hd;
+        const rate_d = if (td > 0) (live_f * expected) / td else -1.0;
+        if (rate_d > best_rate) {
+            best_rate = rate_d;
+            best_d = @intCast(d);
+        }
+    }
+    const enter_margin = e.rule.k.plain_margin * enter_hysteresis;
+    return if (best_d > 0 and best_rate > plain_rate * enter_margin) best_d else 0;
+}
+
+/// Whether verify-time allocation should preserve a uniform batched-drafter shape (rejects mixed/stale drafts).
+pub fn keepUniform(e: *Engine, plans: []const win.Plan, fixed: []const u32, cap_rows: u64) bool {
+    if (plans.len <= 1 or !e.cfg.allocate_shared_drafts or !e.cfg.draft_streams or e.rule.k.hold_costs.len == 0 or e.cfg.node_probabilities) return false;
+    var total_rows: u64 = 0;
+    var uniform: ?usize = null;
+    for (plans, fixed) |p, fx| {
+        if (p.kind != .head or p.count() == 0) return false;
+        if (uniform) |u| {
+            if (p.count() != u) return false;
+        } else uniform = p.count();
+        total_rows += fx + p.count();
+    }
+    return uniform != null and total_rows <= cap_rows;
+}
+
+fn leadState(e: *Engine, plans: []const win.Plan, neural: []const bool) !?*depth.State {
+    for (plans, neural) |p, is_n| {
+        if (!is_n) continue;
+        if (p.stream.depth == null) _ = try e.rule.rates(win.who(p.stream));
+        if (p.stream.depth) |*st| return st;
+    }
+    return null;
+}
+
+/// Whole-round all-plain vs drafted gate with hysteresis for non-hold_costs shared drafters (e.g. MTP-3).
+fn guardAllPlain(
+    e: *Engine,
+    plans: []const win.Plan,
+    fixed: []const u32,
+    probs: []const []const f64,
+    neural: []const bool,
+    counts: []u32,
+    live: usize,
+    plain_over: f64,
+    row_over: f64,
+) !void {
+    var base_rows: u64 = 0;
+    var base_tok: f64 = 0;
+    var draft_rows: u64 = 0;
+    var draft_tok: f64 = 0;
+    var max_d: u32 = 0;
+    var sum_d: u64 = 0;
+    for (fixed, probs, neural, counts) |fx, pr, is_n, c| {
+        base_rows += fx;
+        base_tok += @floatFromInt(fx);
+        draft_rows += fx + c;
+        draft_tok += @floatFromInt(fx);
+        for (pr[0..@min(c, pr.len)]) |p| draft_tok += p;
+        if (is_n) {
+            max_d = @max(max_d, c);
+            sum_d += c;
+        } else {
+            base_rows += c;
+            for (pr[0..@min(c, pr.len)]) |p| base_tok += p;
+        }
+    }
+    const lead = try leadState(e, plans, neural);
+    if (sum_d == 0 or forcePlain(e, live)) {
+        for (neural, counts) |is_n, *c| if (is_n) {
+            c.* = 0;
+        };
+        if (lead) |st| st.last = 0;
+        return;
+    }
+    const costs = &e.cfg.shared_costs;
+    const head_row: alloc.HeadCost = .{ .row_ms = row_over };
+    const v0 = costs.get(@intCast(base_rows)) orelse return;
+    const vd = costs.get(@intCast(draft_rows)) orelse return;
+    const t0 = v0 + plain_over + alloc.rowTerm(costs, true, head_row, base_rows, live);
+    const batched = e.cfg.draft_streams and alloc.pricedBatched();
+    const head_scale = if (batched) 1.0 + 0.28 * @as(f64, @floatFromInt(live -| 1)) else 1.0;
+    const steps: f64 = if (batched) @floatFromInt(max_d + @intFromBool(live >= 4)) else @floatFromInt(sum_d);
+    const td = vd + plain_over + alloc.rowTerm(costs, true, head_row, draft_rows, live) + e.cfg.mtp_step_ms * head_scale * steps;
+    const plain_rate = if (t0 > 0) base_tok / t0 else -1.0;
+    const draft_rate = if (td > 0) draft_tok / td else -1.0;
+    const was_drafting = if (lead) |st| (st.last orelse 0) > 0 else false;
+    const need_margin = if (was_drafting) e.rule.k.plain_margin else e.rule.k.plain_margin * enter_hysteresis;
+    if (draft_rate > plain_rate * need_margin) {
+        if (lead) |st| st.last = 1;
+        return;
+    }
+    for (neural, counts) |is_n, *c| if (is_n) {
+        c.* = 0;
+    };
+    if (lead) |st| st.last = 0;
+}
+
+/// Uniform neural depth for a batched drafter with measured shared_costs and hold_costs (preserves graph cache hits).
+fn uniformHoldCounts(
+    a: std.mem.Allocator,
+    e: *Engine,
+    plans: []const win.Plan,
+    fixed: []const u32,
+    probs: []const []const f64,
+    neural: []const bool,
+    live: usize,
+    neural_count: usize,
+    plain_over: f64,
+    row_over: f64,
+    cap_rows: u64,
+    least_rows: u64,
+) ![]u32 {
+    const out = try a.alloc(u32, plans.len);
+    @memset(out, 0);
+    if (forcePlain(e, live)) return out;
+    var base_rows: u64 = 0;
+    var base_tok: f64 = 0;
+    var has_copy = false;
+    var max_d: usize = 0;
+    for (fixed, probs, neural) |fx, pr, is_n| {
+        base_rows += fx;
+        base_tok += @floatFromInt(fx);
+        if (is_n) {
+            max_d = @max(max_d, pr.len);
+        } else if (pr.len > 0) {
+            has_copy = true;
+        }
+    }
+    if (has_copy) {
+        const cprobs = try a.alloc([]const f64, plans.len);
+        for (probs, neural, cprobs) |pr, is_n, *cp| cp.* = if (is_n) &.{} else pr;
+        const ccounts = try alloc.allocateDrafts(a, fixed, cprobs, &e.cfg.shared_costs, plain_over, cap_rows, .{
+            .plain_ms = plain_over,
+            .row_ms = row_over,
+            .least_rows = least_rows,
+        });
+        for (cprobs, ccounts) |cp, cc| {
+            base_rows += cc;
+            for (cp[0..cc]) |p| base_tok += p;
+        }
+    }
+    const costs = &e.cfg.shared_costs;
+    const head_row: alloc.HeadCost = .{ .row_ms = row_over };
+    const v0 = costs.get(@intCast(base_rows)) orelse return out;
+    const t0 = v0 + plain_over + alloc.rowTerm(costs, true, head_row, base_rows, live);
+    const plain_rate = if (t0 > 0) base_tok / t0 else -1.0;
+    const lead = try leadState(e, plans, neural);
+    var best_d: usize = 0;
+    var best_rate: f64 = -1.0;
+    var d1_ms: f64 = -1.0;
+    for (1..max_d + 1) |d| {
+        var rows = base_rows;
+        var expected = base_tok;
+        var active: usize = 0;
+        for (probs, neural) |pr, is_n| {
+            if (!is_n) continue;
+            const take = @min(d, pr.len);
+            if (take == 0) continue;
+            active += 1;
+            rows += take;
+            for (pr[0..take]) |p| expected += p;
+        }
+        if (rows > cap_rows) break;
+        if (rows < least_rows) continue;
+        const vd = costs.get(@intCast(rows)) orelse break;
+        const hd = if (active > 0) holdMs(e.rule.k.hold_costs, active, @intCast(d)) else 0.0;
+        const td = vd + plain_over + alloc.rowTerm(costs, true, head_row, rows, live) + hd;
+        if (d == 1) d1_ms = td;
+        const rate_d = if (td > 0) expected / td else -1.0;
+        if (rate_d > best_rate) {
+            best_rate = rate_d;
+            best_d = d;
+        }
+    }
+    const exit_margin = if (e.cfg.plain_guard) e.rule.k.plain_margin else 1.0;
+    const enter_margin = if (e.cfg.plain_guard) exit_margin * enter_hysteresis else 1.0;
+    const was_drafting = if (lead) |st| (st.last orelse 0) > 0 else false;
+    const need_margin = if (was_drafting) exit_margin else enter_margin;
+    var chosen: usize = if (best_d > 0 and best_rate > plain_rate * need_margin) best_d else 0;
+    // Group-synchronized probe backoff on the first neural stream; skip probes at C>4 when even p=0.85 cannot win.
+    if (lead) |st| {
+        st.rounds += 1;
+        const can_probe = live < 4 or (d1_ms > 0 and (base_tok + 0.85 * @as(f64, @floatFromInt(neural_count))) / d1_ms > plain_rate * enter_margin);
+        if (chosen > 0) {
+            st.plain = 0;
+            st.wait = e.rule.k.depth_probe_every;
+        } else if (e.cfg.plain_guard and e.rule.k.depth_probe_every > 0 and can_probe and base_rows + neural_count <= cap_rows) {
+            st.plain = (st.plain orelse 0) + 1;
+            const wait = st.wait orelse e.rule.k.depth_probe_every;
+            if (st.plain.? >= wait) {
+                st.plain = 0;
+                st.wait = @min(2 * wait, e.rule.k.plain_wait_most);
+                chosen = 1;
+            }
+        }
+        st.last = @intCast(chosen);
+    }
+    for (probs, neural, out) |pr, is_n, *c| {
+        c.* = if (is_n) @intCast(@min(chosen, pr.len)) else 0;
+    }
+    return out;
 }
 
 // Copy lookups may advance a proposer's backoff; the reservation loop, not this depth cap, asks it once.
@@ -362,4 +647,94 @@ test "tailRate: unobserved tail scales from last fresh depth without mutating pr
     try r.observeDepth(w, 3, 3);
     const updated = 1.0 - (1.0 - (try r.rates(w))[2]) * (1.0 - prior[3]) / (1.0 - prior[2]);
     try std.testing.expectApproxEqAbs(updated, try tailRate(&r, w, 3), 1e-12);
+}
+
+test "shared draft prices: measured shared_costs and hold_costs taper depth monotonically across batch size" {
+    const a = std.testing.allocator;
+    const Cfg = @import("config.zig");
+    const S = @import("stream.zig").Stream;
+    const shared = [_]Cfg.Cost{
+        .{ .width = 1, .ms = 6.9 },   .{ .width = 2, .ms = 9.0 },     .{ .width = 4, .ms = 12.6 },
+        .{ .width = 8, .ms = 19.0 },  .{ .width = 16, .ms = 28.0 },   .{ .width = 32, .ms = 46.0 },
+        .{ .width = 64, .ms = 82.0 }, .{ .width = 128, .ms = 154.0 },
+    };
+    const holds = [_]depth.HoldCost{
+        .{ .streams = 1, .depth = 1, .ms = 1.4 }, .{ .streams = 1, .depth = 7, .ms = 2.0 },
+        .{ .streams = 4, .depth = 1, .ms = 2.0 }, .{ .streams = 4, .depth = 7, .ms = 3.5 },
+        .{ .streams = 8, .depth = 1, .ms = 2.8 }, .{ .streams = 8, .depth = 7, .ms = 5.5 },
+    };
+    const prior = [_]f64{ 0.86, 0.84, 0.83, 0.82, 0.81, 0.80, 0.79 };
+    var cfg = try Cfg.Config.init(a, .{
+        .exact_width = 16,
+        .mtp = true,
+        .speculate = true,
+        .drafts = 7,
+        .draft_prior = &prior,
+        .draft_streams = true,
+        .plain_guard = true,
+        .allocate_shared_drafts = true,
+        .hidden_rows = true,
+        .batch_rows = 128,
+        .max_streams = 32,
+        .shared_costs = &shared,
+        .hold_costs = &holds,
+    }, 16, 15);
+    defer cfg.deinit(a);
+    var fake: @import("fake.zig").Fake = .{ .gpa = a };
+    defer fake.deinit();
+    var clock: @import("fake.zig").FixedClock = .{};
+    var e = Engine.init(a, &cfg, fake.backend(), clock.clock());
+    defer e.deinit();
+    var streams: [16]S = undefined;
+    for (&streams) |*s| s.* = try S.init(a, .{ .id = "taper", .prompt = &.{ 1, 2, 3 }, .max_new = 128 });
+    defer for (&streams) |*s| s.deinit(a);
+    var prev: i64 = 7;
+    for ([_]usize{ 2, 4, 8, 16 }) |n| {
+        var plans: [16]win.Plan = undefined;
+        var heads: [16]usize = undefined;
+        var out: [16]i64 = undefined;
+        for (0..n) |i| {
+            plans[i] = .{ .stream = &streams[i], .position = 3, .kind = .none };
+            heads[i] = i;
+        }
+        try budgets(&e, plans[0..n], heads[0..n], out[0..n]);
+        for (out[0..n]) |d| try std.testing.expectEqual(out[0], d);
+        if (n <= 2) try std.testing.expect(out[0] > 0);
+        if (n >= 16) try std.testing.expectEqual(@as(i64, 0), out[0]);
+        try std.testing.expect(out[0] <= prev);
+        prev = out[0];
+    }
+    // Depth strictly tapers by C=16 compared to C=2.
+    try std.testing.expect(prev < 7);
+    // High-C joining streams start at depth 0 when all-plain beats drafting.
+    try std.testing.expect(try initialSharedDepth(&e, &streams[0], 2) > 0);
+    try std.testing.expectEqual(@as(u32, 0), try initialSharedDepth(&e, &streams[0], 16));
+}
+
+test "shared draft prices: all-plain guard with hysteresis stops MTP C=16 flapping" {
+    const a = std.testing.allocator;
+    const Cfg = @import("config.zig");
+    const S = @import("stream.zig").Stream;
+    const shared = [_]Cfg.Cost{ .{ .width = 1, .ms = 7.0 }, .{ .width = 4, .ms = 11.0 }, .{ .width = 8, .ms = 15.5 }, .{ .width = 16, .ms = 24.5 }, .{ .width = 32, .ms = 48.0 }, .{ .width = 64, .ms = 76.0 } };
+    const prior = [_]f64{ 0.85, 0.70, 0.55 };
+    var cfg = try Cfg.Config.init(a, .{ .exact_width = 16, .mtp = true, .speculate = true, .drafts = 3, .mtp_step_ms = 0.56, .draft_prior = &prior, .draft_streams = true, .plain_guard = true, .allocate_shared_drafts = true, .hidden_rows = true, .batch_rows = 128, .max_streams = 32, .window_costs_lone = true, .shared_costs = &shared }, 16, 15);
+    defer cfg.deinit(a);
+    var fake: @import("fake.zig").Fake = .{ .gpa = a };
+    defer fake.deinit();
+    var clock: @import("fake.zig").FixedClock = .{};
+    var e = Engine.init(a, &cfg, fake.backend(), clock.clock());
+    defer e.deinit();
+    var streams: [16]S = undefined;
+    for (&streams) |*s| s.* = try S.init(a, .{ .id = "mtp", .prompt = &.{ 1, 2, 3 }, .max_new = 128 });
+    defer for (&streams) |*s| s.deinit(a);
+    try std.testing.expectEqual(@as(u32, 0), try initialSharedDepth(&e, &streams[0], 16));
+    var plans: [16]win.Plan = undefined;
+    var heads: [16]usize = undefined;
+    var out: [16]i64 = undefined;
+    for (0..16) |i| {
+        plans[i] = .{ .stream = &streams[i], .position = 3, .kind = .none };
+        heads[i] = i;
+    }
+    try budgets(&e, &plans, &heads, &out);
+    for (out) |d| try std.testing.expectEqual(@as(i64, 0), d);
 }

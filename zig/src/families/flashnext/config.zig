@@ -5,6 +5,7 @@ const rope_config = @import("rope_config");
 const checkpoint_config = @import("checkpoint_config");
 
 pub const Kind = enum { linear_attention, sparse_attention };
+pub const Format = enum { affine, exl3 };
 pub const Gate = enum { sigmoid, silu };
 /// Checkpoint quantization family: MLX group affine (all backends) or HF ModelOpt NVFP4 (HIP).
 pub const QuantFormat = enum { mlx, modelopt_nvfp4 };
@@ -58,6 +59,8 @@ pub const Config = struct {
     mrope_section: [3]usize,
     eos: [16]u32 = @splat(0),
     eos_count: usize = 0,
+    /// MLX affine (`global_affine` its default width), or EXL3 trellis tensors read as stored (HIP alone).
+    format: Format = .affine,
     global_affine: affine.Spec,
     quant_format: QuantFormat = .mlx,
     /// A widths.Widths set by a tensor reader; widths.quantization reads it, so this file imports no core.
@@ -299,9 +302,9 @@ fn parseWith(gpa: std.mem.Allocator, bytes: []const u8, allow_modelopt: bool) !C
     if (!std.mem.eql(u8, checkpoint_config.canonicalModelType(tag.string), "qwen4_exp")) return error.NotFlashNext;
     const quant = try quantBlock(root, text);
     const modelopt = allow_modelopt and isModeloptNvfp4(quant);
-    if (!modelopt) {
-        if (quant.get("quant_method")) |v| if (v != .null and (v != .string or (!std.mem.eql(u8, v.string, "mlx") and !std.mem.eql(u8, v.string, "affine")))) return error.UnsupportedAffineMode;
-    }
+    const method: std.json.Value = quant.get("quant_method") orelse .null;
+    const exl3 = method == .string and std.mem.eql(u8, method.string, "exl3");
+    if (!modelopt and !exl3 and method != .null and (method != .string or (!std.mem.eql(u8, method.string, "mlx") and !std.mem.eql(u8, method.string, "affine")))) return error.UnsupportedAffineMode;
     const rope = (rope_config.params(text) catch return error.InvalidFlashConfig) orelse std.json.ObjectMap.empty;
     // `--context` sets Metal's YaRN factor, never the config
     if (rope_config.scaled(text, rope)) |key| {
@@ -357,7 +360,9 @@ fn parseWith(gpa: std.mem.Allocator, bytes: []const u8, allow_modelopt: bool) !C
         .mtp = try mtpConfig(text),
         .mrope_interleaved = try boolean(rope, "mrope_interleaved", true),
         .mrope_section = .{ 11, 11, 10 },
-        .global_affine = if (modelopt) .{ .bits = 4, .group = 16 } else try spec(quant, null),
+        .format = if (exl3) .exl3 else .affine,
+        // an EXL3 checkpoint declares bits a tensor in its trellis shapes: no affine width, none read on its path
+        .global_affine = if (modelopt) .{ .bits = 4, .group = 16 } else if (exl3) try affine.Spec.init(4, 32) else try spec(quant, null),
         .quant_format = if (modelopt) .modelopt_nvfp4 else .mlx,
     };
     if (c.max_pos == 0) return error.InvalidFlashShape;
@@ -470,6 +475,24 @@ pub fn pleRef(c: *const Config) !PleRef {
         break :blk 0;
     };
     return .{ .eos = eos, .multipliers = multipliers, .sizes = sizes, .offsets = offsets };
+}
+
+test "an EXL3 checkpoint's fractional bits parse as the exl3 format; another method stays refused" {
+    const a = std.testing.allocator;
+    const fixture = @embedFile("fixtures/config.json");
+    const affine_block = "\"group_size\": 32,\n        \"bits\": 6,\n        \"mode\": \"affine\"";
+    const text = try std.mem.replaceOwned(u8, a, fixture, affine_block, "\"quant_method\": \"exl3\", \"bits\": 4.08, \"codebook\": \"mul1\"");
+    defer a.free(text);
+    try std.testing.expect(!std.mem.eql(u8, text, fixture));
+    var c = try parse(a, text);
+    defer c.deinit();
+    try std.testing.expectEqual(Format.exl3, c.format);
+    var plain = try parse(a, fixture);
+    defer plain.deinit();
+    try std.testing.expectEqual(Format.affine, plain.format);
+    const other = try std.mem.replaceOwned(u8, a, text, "\"exl3\"", "\"awq\"");
+    defer a.free(other);
+    try std.testing.expectError(error.UnsupportedAffineMode, parse(a, other));
 }
 
 test "qwen4_moe: transformers' official name for qwen4_exp parses to the same Config; other names stay refused" {

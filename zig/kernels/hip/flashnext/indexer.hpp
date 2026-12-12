@@ -9,6 +9,44 @@ namespace {
 constexpr int kSelectThreads = 1024;
 constexpr int kSelectWaves = kSelectThreads / 32;
 
+// Block b's rotary position for pair f: its first row, or past an image's M-RoPE rows (rope_pos) those 3D coordinates.
+__device__ __forceinline__ int fn_pool_coord(int logical, int pair, const int* rope_pos, int rope_n, int rope_delta) {
+    if (rope_pos == nullptr) return logical;
+    if (logical >= rope_n) return logical + rope_delta;
+    const int ax = (pair % 3 == 1 && pair < 33) ? 1 : ((pair % 3 == 2 && pair < 30) ? 2 : 0);
+    return rope_pos[static_cast<long long>(logical) * 3 + ax];
+}
+
+// Pool one completed block `b` from `src` rows `row0 .. row0 + ratio - 1` (stride `row_stride`, offset `col_off`).
+__device__ __forceinline__ void fn_idx_pool_block(const void* src, long long row0, long long row_stride, int col_off,
+                                                  void* pooled, long long slot, const float* scale, int kind, int b,
+                                                  int dims, int ratio, int rotary, float theta, float eps,
+                                                  float* scratch, float* normed, const int* rope_pos = nullptr,
+                                                  int rope_n = 0, int rope_delta = 0) {
+    const int d = threadIdx.x;
+    float x = 0.f;
+    if (d < dims) {
+        float m = 0.f;
+        for (int k = 0; k < ratio; ++k) m += load(src, kind, (row0 + k) * row_stride + col_off + d);
+        x = rounded(m / static_cast<float>(ratio), kind);
+    }
+    const float rinv = rsqrtf(fn_block_sum(x * x, scratch) / static_cast<float>(dims) + eps);
+    if (d < dims) normed[d] = rounded(x * rinv * scale[d], kind);
+    __syncthreads();
+    if (d < dims) {
+        const int half = rotary >> 1;
+        float y = normed[d];
+        if (d < rotary) {
+            const int f = d < half ? d : d - half;
+            const float freq = 1.f / powf(theta, static_cast<float>(f) / static_cast<float>(half));
+            const float ang = static_cast<float>(fn_pool_coord(b * ratio, f, rope_pos, rope_n, rope_delta)) * freq;
+            const float c = cosf(ang), s = sinf(ang);
+            y = d < half ? normed[f] * c - normed[f + half] * s : normed[f] * s + normed[f + half] * c;
+        }
+        store(pooled, kind, slot * dims + d, rounded(y, kind));
+    }
+}
+
 // Block b: the mean of its ratio raw keys, RMS-normed with scale and rotated at its first position, as tf_qk_rope.
 extern "C" __global__ void __launch_bounds__(kFnThreads)
 tf_fn_idx_pool(const void* raw, void* pooled, const float* scale, int kind, int first, const int* pos, int dims,
@@ -18,28 +56,50 @@ tf_fn_idx_pool(const void* raw, void* pooled, const float* scale, int kind, int 
     // With `pos`, launch x is a row whose completed block (if any) fills slot b; else block first + x fills slot x.
     const int end = pos ? pos[blockIdx.x] + 1 : 0;
     if (pos && end % ratio != 0) return;
-    const int b = pos ? end / ratio - 1 : first + blockIdx.x, d = threadIdx.x;
+    const int b = pos ? end / ratio - 1 : first + blockIdx.x;
     const long long slot = pos ? b : blockIdx.x;
-    float x = 0.f;
-    if (d < dims) {
-        float m = 0.f;
-        for (int k = 0; k < ratio; ++k) m += load(raw, kind, (static_cast<long long>(b) * ratio + k) * dims + d);
-        x = rounded(m / static_cast<float>(ratio), kind);
+    fn_idx_pool_block(raw, static_cast<long long>(b) * ratio, dims, 0, pooled, slot, scale, kind, b, dims, ratio,
+                      rotary, theta, eps, scratch, normed);
+}
+
+// Pool blocks `first .. first + blocks - 1` directly from strided rows starting at `src_row0` (column `col_off`).
+extern "C" __global__ void __launch_bounds__(kFnThreads)
+tf_fn_idx_pool_strided(const void* src, int row_stride, int col_off, int src_row0, void* pooled, const float* scale,
+                       int kind, int first, int dims, int ratio, int rotary, float theta, float eps) {
+    __shared__ float scratch[kFnWaves];
+    __shared__ float normed[kFnThreads];
+    const int x = blockIdx.x;
+    const int b = first + x;
+    const long long row0 = static_cast<long long>(src_row0) + static_cast<long long>(x) * ratio;
+    fn_idx_pool_block(src, row0, row_stride, col_off, pooled, x, scale, kind, b, dims, ratio, rotary, theta, eps,
+                      scratch, normed);
+}
+
+// One block updates the open-block raw ring from `idx` at device positions `pos`, then pools each completed block.
+extern "C" __global__ void __launch_bounds__(kFnThreads)
+tf_fn_idx_update_at(const void* idx, int row_stride, int col_off, void* raw, int raw_cap, void* pooled,
+                    const float* scale, int kind, const int* pos, int rows, int dims, int ratio, int rotary,
+                    float theta, float eps) {
+    __shared__ float scratch[kFnWaves];
+    __shared__ float normed[kFnThreads];
+    const int total = rows * dims;
+    for (int i = threadIdx.x; i < total; i += kFnThreads) {
+        const int r = i / dims, d = i % dims;
+        const long long src = static_cast<long long>(r) * row_stride + col_off + d;
+        const long long dst = static_cast<long long>(pos[r] % raw_cap) * dims + d;
+        if (kind == 0) static_cast<float*>(raw)[dst] = static_cast<const float*>(idx)[src];
+        else static_cast<uint16_t*>(raw)[dst] = static_cast<const uint16_t*>(idx)[src];
     }
-    const float rinv = rsqrtf(fn_block_sum(x * x, scratch) / static_cast<float>(dims) + eps);
-    if (d < dims) normed[d] = rounded(x * rinv * scale[d], kind);
     __syncthreads();
-    if (d >= dims) return;
-    const int half = rotary >> 1;
-    float y = normed[d];
-    if (d < rotary) {
-        const int f = d < half ? d : d - half;
-        const float freq = 1.f / powf(theta, static_cast<float>(f) / static_cast<float>(half));
-        const float ang = static_cast<float>(b * ratio) * freq;
-        const float c = cosf(ang), s = sinf(ang);
-        y = d < half ? normed[f] * c - normed[f + half] * s : normed[f] * s + normed[f + half] * c;
+    for (int r = 0; r < rows; ++r) {
+        const int end = pos[r] + 1;
+        if (end % ratio != 0) continue;
+        const int b = end / ratio - 1;
+        const long long ring0 = static_cast<long long>((b * ratio) % raw_cap);
+        fn_idx_pool_block(raw, ring0, dims, 0, pooled, b, scale, kind, b, dims, ratio, rotary, theta, eps, scratch,
+                          normed);
+        __syncthreads();
     }
-    store(pooled, kind, slot * dims + d, rounded(y, kind));
 }
 
 // Wave w of block (x, y) scores block 8 x + w for rows 8 y ..: the sum over heads of relu(q . key) / sqrt(dims).
@@ -125,60 +185,12 @@ __device__ int fn_scan(int v, int* waves, int* total) {
     return x - v + (wave > 0 ? waves[wave - 1] : 0);
 }
 
-// Keys a select thread holds in registers (a row's blocks in contiguous runs): wider rows take the global path.
-constexpr int kSelectHeld = 32;
-
-// tf_fn_idx_select's held-key cut: per pass a wave histogram, suffix-scanned over 256 bins; same cut as serial.
-__device__ __forceinline__ void fn_cut_held(const unsigned (&k)[kSelectHeld], int held, int top, int (*whist)[256],
-                                            int* hist, unsigned* cut_s, int* need_s, unsigned& prefix, int& need) {
-    const int t = threadIdx.x, lane = t & 31, wave = t >> 5;
-    unsigned mask = 0;
-    prefix = 0;
-    need = top;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = lane; i < 256; i += 32) whist[wave][i] = 0;
-        __syncthreads();
-#pragma unroll
-        for (int i = 0; i < kSelectHeld; ++i)
-            if (i < held && (k[i] & mask) == prefix) atomicAdd(&whist[wave][(k[i] >> shift) & 255u], 1);
-        __syncthreads();
-        // bins on threads 0..255: the bin's count, then the count of bins above it (a suffix scan over 8 waves)
-        int c = 0, x = 0;
-        if (t < 256) {
-#pragma unroll 4
-            for (int w = 0; w < kSelectWaves; ++w) c += whist[w][255 - t];  // t's rank from the top bin down
-            x = c;
-#pragma unroll
-            for (int off = 1; off < 32; off <<= 1) {
-                const int y = __shfl_up(x, off, 32);
-                if (lane >= off) x += y;
-            }
-            if (lane == 31) hist[wave] = x;  // the 8 waves' totals
-        }
-        __syncthreads();
-        if (t < 256) {
-            int before = 0;
-            for (int w = 0; w < wave; ++w) before += hist[w];
-            const int incl = x + before, above = incl - c;  // blocks in bins above bin 255 - t, and with it
-            if (incl >= need && above < need) {
-                *cut_s = prefix | (static_cast<unsigned>(255 - t) << shift);
-                *need_s = need - above;
-            }
-        }
-        __syncthreads();
-        prefix = *cut_s;
-        need = *need_s;
-        mask |= 255u << shift;
-    }
-}
-
 // Block r: past top complete blocks, the top best (ties: lower id) in block order, then the tail; else keys < ends.
 extern "C" __global__ void __launch_bounds__(kSelectThreads)
 tf_fn_idx_select(const float* scores, long long stride, const int* complete, const int* ends, int* keys,
                  long long key_stride, int* count, int* sparse, int top, int ratio) {
     __shared__ int hist[256];
     __shared__ int waves[kSelectWaves];
-    __shared__ int whist[kSelectWaves][256];
     __shared__ unsigned cut_s;
     __shared__ int need_s;
     const int r = blockIdx.x, t = threadIdx.x;
@@ -191,76 +203,49 @@ tf_fn_idx_select(const float* scores, long long stride, const int* complete, con
         return;
     }
     const float* sc = scores + r * stride;
+    unsigned prefix = 0, mask = 0;
+    int need = top;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = t; i < 256; i += kSelectThreads) hist[i] = 0;
+        __syncthreads();
+        for (int b = t; b < nb; b += kSelectThreads) {
+            const unsigned k = fn_order(sc[b]);
+            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1);
+        }
+        __syncthreads();
+        if (t == 0) {
+            int above = 0, bin = 255;
+            while (above + hist[bin] < need) above += hist[bin--];
+            cut_s = prefix | (static_cast<unsigned>(bin) << shift);
+            need_s = need - above;
+        }
+        __syncthreads();
+        prefix = cut_s;
+        need = need_s;
+        mask |= 255u << shift;
+    }
     const int chunk = (nb + kSelectThreads - 1) / kSelectThreads;
     const int lo = min(nb, t * chunk), hi = min(nb, lo + chunk);
-    unsigned prefix = 0;
-    int need = top;
-    unsigned k[kSelectHeld];
-    const bool held = chunk <= kSelectHeld;
-    if (held) {
-#pragma unroll
-        for (int i = 0; i < kSelectHeld; ++i) k[i] = lo + i < hi ? fn_order(sc[lo + i]) : 0u;
-        fn_cut_held(k, hi - lo, top, whist, hist, &cut_s, &need_s, prefix, need);
-    } else {
-        unsigned mask = 0;
-        for (int shift = 24; shift >= 0; shift -= 8) {
-            for (int i = t; i < 256; i += kSelectThreads) hist[i] = 0;
-            __syncthreads();
-            for (int b = t; b < nb; b += kSelectThreads) {
-                const unsigned kb = fn_order(sc[b]);
-                if ((kb & mask) == prefix) atomicAdd(&hist[(kb >> shift) & 255u], 1);
-            }
-            __syncthreads();
-            if (t == 0) {
-                int above = 0, bin = 255;
-                while (above + hist[bin] < need) above += hist[bin--];
-                cut_s = prefix | (static_cast<unsigned>(bin) << shift);
-                need_s = need - above;
-            }
-            __syncthreads();
-            prefix = cut_s;
-            need = need_s;
-            mask |= 255u << shift;
-        }
-    }
     int above = 0, equal = 0;
-    if (held) {
-#pragma unroll
-        for (int i = 0; i < kSelectHeld; ++i)
-            if (lo + i < hi) { above += k[i] > prefix; equal += k[i] == prefix; }
-    } else {
-        for (int b = lo; b < hi; ++b) {
-            const unsigned kb = fn_order(sc[b]);
-            above += kb > prefix;
-            equal += kb == prefix;
-        }
+    for (int b = lo; b < hi; ++b) {
+        const unsigned k = fn_order(sc[b]);
+        above += k > prefix;
+        equal += k == prefix;
     }
     int above_total = 0, equal_total = 0;
     int pa = fn_scan(above, waves, &above_total);
     int pe = fn_scan(equal, waves, &equal_total);
     int out = pa + min(pe, need);
     int* row = keys + r * key_stride;
-    if (held) {
-#pragma unroll
-        for (int i = 0; i < kSelectHeld; ++i) {
-            if (lo + i >= hi) break;
-            bool take = k[i] > prefix;
-            if (k[i] == prefix) take = pe++ < need;
-            if (!take) continue;
-            for (int j = 0; j < ratio; ++j) row[out * ratio + j] = (lo + i) * ratio + j;
-            ++out;
-        }
-    } else {
-        for (int b = lo; b < hi; ++b) {
-            const unsigned kb = fn_order(sc[b]);
-            bool take = kb > prefix;
-            if (kb == prefix) take = pe++ < need;
-            if (!take) continue;
-            for (int j = 0; j < ratio; ++j) row[out * ratio + j] = b * ratio + j;
-            ++out;
-        }
+    for (int b = lo; b < hi; ++b) {
+        const unsigned k = fn_order(sc[b]);
+        bool take = k > prefix;
+        if (k == prefix) take = pe++ < need;
+        if (!take) continue;
+        for (int j = 0; j < ratio; ++j) row[out * ratio + j] = b * ratio + j;
+        ++out;
     }
-    for (int kk = nb * ratio + t; kk < end; kk += kSelectThreads) row[top * ratio + kk - nb * ratio] = kk;
+    for (int k = nb * ratio + t; k < end; k += kSelectThreads) row[top * ratio + k - nb * ratio] = k;
     if (t == 0) {
         count[r] = top * ratio + end - nb * ratio;
         sparse[r] = 1;

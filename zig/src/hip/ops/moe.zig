@@ -21,7 +21,7 @@ pub fn moeRouter(o: Ops, x: Tensor, rows32: u64, logits: u64, r: usize, d: usize
     return moeRouterRows(o, x, rows32, 0, logits, r, d, e);
 }
 
-/// `rows16`: the router rows as bf16 when the model holds them (0 keeps the fp32 rows).
+/// Router logits over `rows16` (bf16, 0 keeps fp32 `rows32`): a window at any row count in one order; prompts tile.
 pub fn moeRouterRows(o: Ops, x: Tensor, rows32: u64, rows16: u64, logits: u64, r: usize, d: usize, e: usize) Error!void {
     if (o.window and rows16 != 0) if (o.l.routerBf16(p(x.ptr), p(rows16), @backingInt(x.kind), f(logits), int(r), int(d), int(e), o.stream)) |ran| {
         if (ran) return;

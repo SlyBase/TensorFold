@@ -13,6 +13,7 @@ const fill = @import("fill.zig");
 const shape = @import("shape.zig");
 const ev = @import("events.zig");
 const trail = @import("trail.zig");
+const hybrid = @import("hybrid_copy.zig");
 const Engine = @import("engine.zig").Engine;
 const Stream = @import("stream.zig").Stream;
 const Value = ev.Value;
@@ -83,6 +84,7 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
         if (e.cfg.copy_cap) |cap| if (copy.tokens.len > cap) {
             copy.tokens = copy.tokens[0..cap];
         };
+        if (copy.tokens.len > 0 and !try hybrid.agrees(e, s, queued, copy.tokens)) copy = .{};
         const extend = !e.cfg.root_copies and e.alone and e.cfg.context_copies and !copy.recalled and queued != null and queued.?.count > 0;
         if (!extend and lone_copy.enabled(e, s)) {
             const keep = try lone_copy.rows(e, s, copy, true);
@@ -90,6 +92,7 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
         }
         if (copy.tokens.len > 0 and !extend) {
             p.kind = .copy;
+            if (copied == null and !copy.recalled) if (s.proposer) |pr| if (pr.lastEnd()) |at| hybrid.mark(s, at);
             p.recalled = copy.recalled;
             p.tokens = try a.dupe(u32, copy.tokens);
         } else if (s.drafts and queued != null) {
@@ -114,6 +117,7 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
                 try @import("context_copy.zig").extend(e, &p, copy.tokens);
                 if (!p.context_copy and e.cfg.node_probabilities) p.deferred_copy = try a.dupe(u32, copy.tokens);
             }
+            if (p.kind == .head and !extend) try hybrid.tail(e, s, &p);
             if (p.context_copy) p.copy_trusted = trustedCopy(s);
         }
     }
@@ -218,7 +222,8 @@ fn headTrunk(e: *Engine, s: *Stream, p: Plan, levels: usize) !?fill.Trunk {
 /// A copy from the context backed by `enter_match` ids (Python `_copy_proposal`), else Recall's when it should pay.
 pub fn copyProposal(e: *Engine, s: *Stream) !Copy {
     if (e.cfg.max_copy == 0 or s.force.items.len > 0 or (e.cfg.root_copies and s.root_copy_miss)) return .{};
-    const width: u32 = if (e.alone) (s.copy_width orelse e.cfg.first_copy) else e.cfg.first_copy;
+    const lone: u32 = if (e.cfg.whole_copies) e.cfg.max_copy else s.copy_width orelse e.cfg.first_copy;
+    const width: u32 = if (e.alone) lone else e.cfg.first_copy;
     const most = @min(@as(i64, width), s.draftRoom() - 1);
     if (s.proposer) |p| if (!e.alone or e.cfg.lone_copies) {
         // a priced proposer's drafts are as it gives them, its none too: no width, length or match gate, no Recall
@@ -275,6 +280,17 @@ fn sharedCounts(e: *Engine, a: std.mem.Allocator, plans: []Plan, fixed: []const 
     const overhead = if (explicit) 0 else e.rule.overheadMsAt(plans.len, bucket, sampled);
     const paired = if (explicit) null else e.rule.verifyPriceAt(plans.len, bucket, sampled);
     const token_rate = if (e.cfg.priced_windows and plans.len == 1 and plans[0].kind == .head and plans[0].parents == null) @import("window_price.zig").tokenRate(e, plans[0].stream, costs) else null;
+    const cap_rows = if (explicit) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRowsAt(plans.len, bucket, sampled, @max(plans.len, e.cfg.batch_rows));
+    if (!explicit and @import("shared_drafts.zig").forcePlain(e, plans.len)) {
+        const zero = try a.alloc(u32, plans.len);
+        @memset(zero, 0);
+        return zero;
+    }
+    if (!explicit and @import("shared_drafts.zig").keepUniform(e, plans, fixed, cap_rows)) {
+        const keep = try a.alloc(u32, plans.len);
+        for (plans, keep) |p, *c| c.* = if (p.kind == .head) @intCast(p.count()) else 0;
+        return keep;
+    }
     const counts = if (paired) |p|
         try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRowsAt(plans.len, bucket, sampled, @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .token_rate = token_rate, .least_rows = e.rule.row_cost.leastRowsAt(plans.len, bucket, sampled) })
     else

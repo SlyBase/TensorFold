@@ -259,6 +259,11 @@ pub const Checkpoint = struct {
         return prefetching.start(self, self.scoped(&buf, short) catch return .{}, readers);
     }
 
+    /// Reads `slices` of mapped files into the page cache in order using `readers` threads until `join`.
+    pub fn prefetchBytes(self: *const Checkpoint, slices: []const []const u8, readers: usize) Ahead {
+        return prefetching.startBytes(self, slices, readers);
+    }
+
     /// `short`'s bytes marked read in no order (safetensors.File.adviseRandom): a table's rows, not its file.
     pub fn adviseRandom(self: *Checkpoint, short: []const u8) !void {
         var buf: [320]u8 = undefined;

@@ -13,7 +13,7 @@ pub const records = [_]Record{
             .{ .vgprs = 17, .sgprs = 28, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
             .{ .vgprs = 17, .sgprs = 28, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
             .{ .vgprs = 17, .sgprs = 28, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
-            .{ .vgprs = 17, .sgprs = 30, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
+            .{ .vgprs = 17, .sgprs = 32, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
         },
     },
     .{
