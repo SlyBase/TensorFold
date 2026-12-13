@@ -146,6 +146,7 @@ __device__ __forceinline__ void mm_rot_gdn_anchor_body(const Exl3Mm8GdnAnchorArg
 }  // namespace tf_exl3
 
 #define TF_EXL3_MM_GDN_ANCHOR(K2_)     extern "C" __global__ void __launch_bounds__(256, 3)         tf_exl3_mm8_rot_gdn_anchor_k##K2_##_w4(const tf_exl3::Exl3Mm8GdnAnchorArgs a) {         tf_exl3::mm_rot_gdn_anchor_body<K2_, 8>(a);     }     extern "C" __global__ void __launch_bounds__(256, 3)         tf_exl3_mm16_rot_gdn_anchor_k##K2_##_w4(const tf_exl3::Exl3Mm8GdnAnchorArgs a) {         tf_exl3::mm_rot_gdn_anchor_body<K2_, 16>(a);     }
+TF_EXL3_MM_GDN_ANCHOR(10)
 TF_EXL3_MM_GDN_ANCHOR(12)
 TF_EXL3_MM_GDN_ANCHOR(16)
 #undef TF_EXL3_MM_GDN_ANCHOR
