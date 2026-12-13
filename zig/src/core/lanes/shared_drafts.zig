@@ -64,15 +64,12 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
         return;
     }
     const bucket = ctx.of(@intCast(ctx_sum / live));
-    const paired = e.rule.sharedPrice(live, sampled);
-    const plain_over: f64 = if (paired) |p| p.plain else blk2: {
-        const list = if (sampled) e.rule.overhead.items else e.rule.greedy_overhead.items;
-        for (list) |o| if (o.streams == live) break :blk2 o.ms;
-        break :blk2 0.0;
-    };
-    const row_over = if (paired) |p| p.row else e.rule.row_cost.extraMs(live, sampled);
-    const cap_rows = e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows));
-    const least_rows = e.rule.row_cost.leastRows(live, sampled);
+    // upstream prices by context bucket; drafters that report hold costs draft one uniform depth on them
+    const paired = e.rule.sharedPriceAt(live, bucket, sampled);
+    const plain_over: f64 = if (paired) |p| p.plain else e.rule.overheadMsAt(@intCast(live), bucket, sampled);
+    const row_over = if (paired) |p| p.row else e.rule.row_cost.extraMsAt(live, bucket, sampled);
+    const cap_rows = e.rule.row_cost.capRowsAt(live, bucket, sampled, @max(live, e.cfg.batch_rows));
+    const least_rows = e.rule.row_cost.leastRowsAt(live, bucket, sampled);
     var neural_count: usize = 0;
     for (neural) |is_head| neural_count += @intFromBool(is_head);
     const use_holds = has_holds and neural_count > 0;
@@ -96,7 +93,7 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
     } else if (paired) |p|
         try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, if (e.rule.k.fixed_draft_block) p.plain else p.fixed, cap_rows, .{ .plain_ms = p.plain, .block_ms = if (e.rule.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.mtp_step_ms, .extra_step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.draft_step_ms, .batched = e.cfg.draft_streams and alloc.pricedBatched(), .heads = neural, .row_ms = p.row, .least_rows = least_rows })
     else
-        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, e.rule.overheadMs(@intCast(live), sampled), cap_rows, .{ .row_ms = row_over, .least_rows = least_rows });
+        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, plain_over, cap_rows, .{ .row_ms = row_over, .least_rows = least_rows });
     if (!use_holds and e.cfg.measured_shared and least_rows <= live and neural_count > 1 and e.cfg.plain_guard and !e.cfg.shared_costs.empty() and !e.cfg.node_probabilities) {
         try guardAllPlain(e, plans, fixed, probs, neural, counts, live, plain_over, row_over);
     }
@@ -416,7 +413,8 @@ pub fn markTrimmed(who: depth.Who, kept: usize, offered: usize) void {
     const st = &(who.state.* orelse return);
     if (st.depth_rounds == 0) return;
     const end = @min(offered, st.seen.len);
-    for (kept..end) |j| st.seen[j] = st.depth_rounds;
+    // a grant past the tracked depths (`seen` is shorter) marks nothing
+    for (@min(kept, end)..end) |j| st.seen[j] = st.depth_rounds;
 }
 
 /// Price only reserved holds; a historical zero-grant probe survives only if it received fresh rows.
