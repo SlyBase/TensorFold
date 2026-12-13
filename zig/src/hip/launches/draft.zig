@@ -393,9 +393,10 @@ pub fn attentionWith(kernel: enum { auto, scalar }, l: *const Launcher, q: u64, 
     try a.add(p.m);
     try a.add(p.l);
     try a.add(p.o);
-    // a block scores up to `group` query heads of one key head, reading each key and value once for them
-    const groups = std.math.divCeil(usize, at.heads / at.kv_heads, head_group) catch unreachable;
-    try l.go(l.draft.attn_partial, dim(at.rows, at.kv_heads * groups, chunks), dim(128, 1, 1), 0, s, &a);
+    const streams = at.rows / at.block_rows;
+    const gqa = at.heads / at.kv_heads;
+    const q_tiles = cdiv(at.block_rows * gqa, q_tile);
+    try l.go(l.draft.attn_partial, dim(streams * q_tiles, at.kv_heads, chunks), dim(128, 1, 1), 0, s, &a);
     var b: Args = .{};
     try b.add(p.m);
     try b.add(p.l);
