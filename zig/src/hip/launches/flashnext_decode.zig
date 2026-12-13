@@ -96,16 +96,53 @@ pub fn sparseWith(
     const wide: usize = if (group <= 6) 0 else 1;
     const lane_slot: usize = if (group <= 6) 0 else if (group <= 8) 1 else 2;
     const half_cache = cache_kind == 1 or cache_kind == 2;
-    const base2: c_int = 0;
-    if (kernel == .auto and half_cache and @rem(dims, 8) == 0) {
+    var base2: c_int = 0;
+    const row_kv: usize = @as(usize, @intCast(rows)) * @as(usize, @intCast(kv_heads));
+    if (kernel == .auto and l.fuse and gfx12_arch and dims == 256 and group == 8 and half_cache and
+        qg != null and l.exl3.flags != 0 and parts <= 32 and row_kv <= exl3.Fns.flags_cap and
+        ((ad(q) | ad(parts_o) | ad(qg) | ad(out)) & 15) == 0)
+    {
+        var gargs: Args = .{};
+        try gargs.add(FnSparseVreg1GateArgs{
+            .q = ad(q),
+            .k = ad(k),
+            .v = ad(v),
+            .ids = ad(ids),
+            .id_stride = id_stride,
+            .count = ad(count),
+            .sparse = ad(sparse),
+            .parts_o = ad(parts_o),
+            .parts_ms = ad(parts_ms),
+            .qg = ad(qg),
+            .out = ad(out),
+            .flags = l.exl3.flags,
+            .heads = heads,
+            .kv_heads = kv_heads,
+            .cap = cap,
+            .scale = scale,
+            .parts = parts,
+        });
+        const kind: usize = @intCast(cache_kind - 1);
+        try l.go(l.fnx.sparse_vreg1_gate[kind], dim(kv_heads, rows, parts), dim(256, 1, 1), 0, s, &gargs);
+        return;
+    }
+    if (kernel == .auto and l.fuse and gfx12_arch and dims == 256 and group == 8 and half_cache) {
+        var vargs: Args = .{};
+        inline for (.{
+            ad(q), ad(k),    ad(v), ad(ids), id_stride, ad(count), ad(sparse), ad(parts_o), ad(parts_ms),
+            heads, kv_heads, cap,   scale,   parts,
+        }) |x| try vargs.add(x);
+        const kind: usize = @intCast(cache_kind - 1);
+        try l.go(l.fnx.sparse_vreg1[kind], dim(kv_heads, rows, parts), dim(32, 1, 1), 0, s, &vargs);
+        base2 = 1;
+    } else if (kernel == .auto and half_cache and @rem(dims, 8) == 0) {
         var c: Args = .{};
         inline for (.{
             ad(q), ad(k),    ad(v), ad(ids), id_stride, ad(count), ad(sparse), ad(parts_o), ad(parts_ms),
             heads, kv_heads, dims,  cap,     scale,     parts,
         }) |x| try c.add(x);
         const kind: usize = @intCast(cache_kind - 1);
-        const block_threads: u32 = if (lane_slot == 2) 128 else 64;
-        try l.go(l.fnx.sparse_lanes[lane_slot][kind], dim(kv_heads, rows, parts), dim(block_threads, 1, 1), 0, s, &c);
+        try l.go(l.fnx.sparse_lanes[lane_slot][kind], dim(kv_heads, rows, parts), dim(256, 1, 1), 0, s, &c);
     } else {
         var a: Args = .{};
         inline for (.{
