@@ -298,3 +298,65 @@ test "spans: one byte range for each of the three tensors of every shard" {
         });
     }
 }
+
+/// The trellis decode before the codebook table: every state hashed and rounded through f16 per element.
+fn refDecodeRow(k: usize, bias: []const u16, src: []const u8, head: usize, out: []u8) void {
+    const dim = out.len / 2;
+    const words = src.len / 2 - 1;
+    const scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, src[0..2], .little))));
+    const kinv: f32 = @floatCast(@as(f16, @bitCast(@as(u16, 0x1eee))));
+    const kbias: f32 = @floatCast(@as(f16, @bitCast(@as(u16, 0xc931))));
+    var sym: [256]u32 = undefined;
+    const mask: u32 = (@as(u32, 1) << @intCast(k)) - 1;
+    for (0..dim) |i| {
+        const bit = i * k;
+        const w0 = std.mem.readInt(u16, src[2 + 2 * (bit >> 4) ..][0..2], .little);
+        const w1 = std.mem.readInt(u16, src[2 + 2 * (((bit >> 4) + 1) % words) ..][0..2], .little);
+        const window: u32 = @as(u32, w0) | (@as(u32, w1) << 16);
+        sym[i] = (window >> @intCast(bit & 15)) & mask;
+    }
+    const span = (15 + k) / k;
+    for (0..dim) |i| {
+        var state: u32 = 0;
+        for (0..span) |j| state |= sym[(i + dim - j) % dim] << @intCast(j * k);
+        state &= 0xFFFF;
+        const prod: u32 = state *% 0x83DCD12D;
+        const bsum: u32 = (prod & 255) + ((prod >> 8) & 255) + ((prod >> 16) & 255) + (prod >> 24);
+        const cb: f16 = @floatCast(@as(f32, @floatFromInt(1024 + bsum)) * kinv + kbias);
+        const b: f32 = @floatCast(@as(f16, @bitCast(bias[head * dim + i])));
+        const v: f32 = @as(f32, @floatCast(cb)) * scale + b;
+        const bits: u32 = @bitCast(v);
+        const bf: u16 = @intCast((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
+        std.mem.writeInt(u16, out[2 * i ..][0..2], bf, .little);
+    }
+}
+
+test "trellis: the codebook-table decode writes the per-element hash decode's bits for every K and head" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7e11);
+    const rnd = prng.random();
+    const heads = 3;
+    for ([_]usize{ 64, 128, 256 }) |dim| {
+        const bias = try a.alloc(u16, heads * dim);
+        defer a.free(bias);
+        // finite f16 biases (exponent below all-ones)
+        for (bias) |*b| b.* = rnd.int(u16) & 0x7bff | (rnd.int(u16) & 0x8000);
+        for (1..9) |k| {
+            const t: tables.Trellis = .{ .k = k, .src_bytes = (1 + dim * k / 16) * 2, .offsets = &.{ 0, 10, 20 }, .bias = bias };
+            const src = try a.alloc(u8, t.src_bytes);
+            defer a.free(src);
+            const got = try a.alloc(u8, dim * 2);
+            defer a.free(got);
+            const want = try a.alloc(u8, dim * 2);
+            defer a.free(want);
+            for (0..64) |_| {
+                rnd.bytes(src);
+                src[1] &= 0x7b; // finite f16 scale
+                const head = rnd.uintLessThan(usize, heads);
+                t.decodeRow(src, head, got);
+                refDecodeRow(k, bias, src, head, want);
+                try std.testing.expectEqualSlices(u8, want, got);
+            }
+        }
+    }
+}
