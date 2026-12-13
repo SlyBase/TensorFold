@@ -11,7 +11,7 @@ namespace tf_exl3 {
 
 // Widest K the screen stages and the most rows a screen launch takes.
 constexpr int kScreenMaxK = 4096;
-constexpr int kScreenMaxRows = 8;
+constexpr int kScreenMaxRows = 64;
 // Blocks a row a pick may hold, and the most column blocks it ranks.
 constexpr int kScreenMaxHot = 64;
 constexpr int kScreenMaxBlocks = 2048;
@@ -371,6 +371,22 @@ extern "C" __global__ void __launch_bounds__(128) tf_exl3_head_screen_w12(const 
     __builtin_trap();
 #endif
 }
+extern "C" __global__ void __launch_bounds__(128) tf_exl3_head_screen_w12_m32(const tf_exl3::HeadScreenArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf_exl3::screen4_w12_m32_body(a);
+#else
+    (void)a;
+    __builtin_trap();
+#endif
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_head_screen_w12_m64(const tf_exl3::HeadScreenArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    tf_exl3::screen4_w12_m64_body(a);
+#else
+    (void)a;
+    __builtin_trap();
+#endif
+}
 extern "C" __global__ void __launch_bounds__(512)
     tf_exl3_head_screen_pick(const float* __restrict__ bmax, int* __restrict__ list, int nb, int hot) {
 #if TF_DEVICE_WMMA_GFX12
@@ -396,6 +412,26 @@ extern "C" __global__ void __launch_bounds__(128) tf_exl3_head_screen_refine_m4(
 }
 extern "C" __global__ void __launch_bounds__(128) tf_exl3_head_screen_refine_m8(const tf_exl3::HeadScreenRefineArgs a) {
     TF_EXL3_REFINE2_BODY(8)
+}
+extern "C" __global__ void __launch_bounds__(128) tf_exl3_head_screen_refine_m16(const tf_exl3::HeadScreenRefineArgs a) {
+    TF_EXL3_REFINE2_BODY(16)
+}
+extern "C" __global__ void __launch_bounds__(128) tf_exl3_head_screen_refine_m32(const tf_exl3::HeadScreenRefineArgs a) {
+    TF_EXL3_REFINE2_BODY(32)
+}
+extern "C" __global__ void __launch_bounds__(128) tf_exl3_head_screen_refine_m64(const tf_exl3::HeadScreenRefineArgs a) {
+    TF_EXL3_REFINE2_BODY(64)
+}
+extern "C" __global__ void __launch_bounds__(256)
+    tf_exl3_head_screen_argmax(const void* __restrict__ y, const int* __restrict__ list0,
+                               const int* __restrict__ surv_list, int y_kind, int vocab, int nb, int hot,
+                               int* __restrict__ out) {
+#if TF_DEVICE_WMMA_GFX12
+    tf_exl3::screen_argmax_body(y, list0, surv_list, y_kind, vocab, nb, hot, out);
+#else
+    (void)y, (void)list0, (void)surv_list, (void)y_kind, (void)vocab, (void)nb, (void)hot, (void)out;
+    __builtin_trap();
+#endif
 }
 #undef TF_EXL3_SCREEN4_BODY
 #undef TF_EXL3_REFINE2_BODY

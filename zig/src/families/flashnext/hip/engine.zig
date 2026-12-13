@@ -53,6 +53,7 @@ pub const Key = struct {
     rows: [forward.max_segs]u8 = @splat(0),
     anchored: bool = false,
     full: bool = false,
+    greedy_screen: bool = false,
 };
 
 /// What a round's launches leave: the forward's rows, the logits and where the arena stands after them.
@@ -578,7 +579,7 @@ fn body(ctx: Body) anyerror!Done {
 }
 fn keyOf(e: *const Engine, segs: []const forward.Seg) !Key {
     if (segs.len > forward.max_segs) return error.TooManyStreams;
-    var k: Key = .{ .count = @intCast(segs.len), .anchored = if (e.anchor) |st| !gdn.allSingle(segs) or st.anyPending(segs) else false, .full = e.drawer.full_round };
+    var k: Key = .{ .count = @intCast(segs.len), .anchored = if (e.anchor) |st| !gdn.allSingle(segs) or st.anyPending(segs) else false, .full = e.drawer.full_round, .greedy_screen = e.drawer.greedy_round };
     for (segs, 0..) |g, i| {
         // a graph names its slot's buffers: caches made elsewhere would have it use another stream's or freed memory
         if (g.c.layout.cap != e.o.capacity or !e.pool.holds(g.c)) return error.CachesNotPooled;

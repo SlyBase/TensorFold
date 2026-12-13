@@ -38,6 +38,7 @@ pub const hc_plain = fp16;
 pub const hcNormGatesI8 = fp16.hcNormGatesI8;
 pub const hcMixI8 = fp16.hcMixI8;
 pub const plainColI8 = fp16.plainColI8;
+pub const plainColWmmaI8 = fp16.plainColWmmaI8;
 pub const hcGatesQ6 = fp16.hcGatesQ6;
 pub const hcNormGatesQ6 = fp16.hcNormGatesQ6;
 pub const hcMixQ6 = fp16.hcMixQ6;
@@ -104,7 +105,7 @@ pub const Fns = struct {
     plain: Function,
     plain_w12: Function,
     plain_col: [plain_row_buckets.len]Function,
-    plain_col4: Function,
+    plain_col4: [2]Function,
     plain_row: [plain_row_buckets.len]Function,
     plain_hc_gates: [plain_row_buckets.len]Function,
     plain_hc_mix: [plain_row_buckets.len]Function,
@@ -135,12 +136,10 @@ pub const Fns = struct {
     m5: m5.Fns,
     /// Zero-initialized arrival counters: [0..2048) main, [2048] router, [2560..4096) aux_stream.
     flags: u64 = 0,
-
     pub const flags_cap: usize = 2048;
     pub const router_flag: usize = flags_cap;
     pub const aux_flags: usize = 2560;
     const flags_total: usize = 4096;
-
     pub fn initFlags(f: *Fns, r: *const runtime.Runtime) Error!void {
         var ptr: ?*anyopaque = null;
         if (r.api.hipMalloc(&ptr, flags_total * @sizeOf(u32)) != 0) return error.HipFailed;
@@ -149,7 +148,6 @@ pub const Fns = struct {
         try f.m5.initAux(r);
         f.flags = @intFromPtr(ptr);
     }
-
     pub fn deinitFlags(f: *Fns, r: *const runtime.Runtime) void {
         f.m5.deinitAux(r);
         if (f.flags != 0) {
@@ -157,7 +155,6 @@ pub const Fns = struct {
             f.flags = 0;
         }
     }
-
     pub fn load(m: Module) Error!Fns {
         @setEvalBranchQuota(200_000);
         var f: Fns = .{
@@ -168,7 +165,7 @@ pub const Fns = struct {
             .plain = try m.function("tf_exl3_plain"),
             .plain_w12 = try m.function("tf_exl3_plain_w12"),
             .plain_col = undefined,
-            .plain_col4 = try m.function("tf_exl3_plain_col4_m16"),
+            .plain_col4 = .{ try m.function("tf_exl3_plain_col4_m8"), try m.function("tf_exl3_plain_col4_m16") },
             .plain_row = undefined,
             .plain_hc_gates = undefined,
             .plain_hc_mix = undefined,

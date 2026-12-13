@@ -26,8 +26,16 @@ pub const decode_max_rows: usize = dec.max_rows;
 /// Minimum prompt rows to dispatch opt-in W4A8 INT8 dense prefill kernels.
 pub const w4a8_min_rows: usize = 16;
 
+pub fn storedMatrix(h: Matrix, k: usize, n: usize) launch.Trellis {
+    if (h.packed_nb) {
+        const sk: usize = 8 * 4 * @as(usize, h.halves);
+        return .{ .words = h.trellis, .halves = h.halves, .stride_k = sk, .stride_nb = (k / 16) * sk };
+    }
+    return launch.stored(h.trellis, h.halves, n);
+}
+
 fn denseMatOf(xh: u64, proj: Projection, h: Matrix, y: Tensor) pre.DenseMat {
-    const tr = launch.stored(h.trellis, h.halves, proj.n);
+    const tr = storedMatrix(h, proj.k, proj.n);
     return .{
         .xh = xh,
         .t = tr.words,
@@ -41,7 +49,7 @@ fn denseMatOf(xh: u64, proj: Projection, h: Matrix, y: Tensor) pre.DenseMat {
 }
 
 fn fp8MatOf(xh_fp8: u64, xa_blk: u64, proj: Projection, h: Matrix, y: Tensor) fp8.DenseMat {
-    const tr = launch.stored(h.trellis, h.halves, proj.n);
+    const tr = storedMatrix(h, proj.k, proj.n);
     return .{
         .xh_fp8 = xh_fp8,
         .xa_blk = xa_blk,
@@ -158,7 +166,7 @@ pub fn projectRotated(o: Ops, xh: u64, x_kind: t.Kind, proj: Projection, h: Matr
             .m_count = @intCast(m),
             .nb0 = 0,
         }, o.stream);
-    } else try launch.linear(o.l, xh, launch.stored(h.trellis, h.halves, n), h.svh, out.ptr, @backingInt(kind), m, k, n, o.stream);
+    } else try launch.linear(o.l, xh, storedMatrix(h, k, n), h.svh, out.ptr, @backingInt(kind), m, k, n, o.stream);
     if (f32_out or kind == x_kind or x_kind == .f32) return out;
     const narrow: Tensor = .{ .ptr = try o.arena.take(m * n * 2), .kind = x_kind };
     try o.cast(out, narrow, m * n);
@@ -166,16 +174,23 @@ pub fn projectRotated(o: Ops, xh: u64, x_kind: t.Kind, proj: Projection, h: Matr
 }
 
 /// Direct W4A8 INT8 grouped dense prefill launch (used by both exl3_int8=on and hybrid exl3_fp8=dense|on GDN in_proj).
-pub const projectGroupW4A8Direct = int8.projectGroupDirect;
+pub fn projectGroupW4A8Direct(o: Ops, x: Tensor, ps: []const Projection, m: usize, outs: []Tensor) Error!bool {
+    if (ps.len > 0) if (ps[0].exl3) |h0| if (h0.mul24) return mul24.projectGroup(o, x, ps, m, outs);
+    return int8.projectGroupDirect(o, x, ps, m, outs);
+}
 /// Fused EXL3 W4A8 INT8 dense GEMM with 4-stream HC write + deterministic `part_sq` epilogue.
 pub const HcLayout = int8.HcLayout;
-pub const denseHcW4A8 = int8.denseHc;
+pub fn denseHcW4A8(o: Ops, xq: u64, x_scale: u64, x_sum: u64, proj: Projection, m: usize, h_buf: u64, inject: u64, part_sq: u64, act_kind: t.Kind, streams: usize, hc_layout: HcLayout) Error!void {
+    if (proj.exl3) |h| if (h.mul24) return mul24.denseHcI8(o, xq, x_scale, x_sum, proj, m, h_buf, inject, part_sq, act_kind, streams, hc_layout);
+    return int8.denseHc(o, xq, x_scale, x_sum, proj, m, h_buf, inject, part_sq, act_kind, streams, hc_layout);
+}
 /// Fused M=1 GDN gnorm_out + rot_in + Split-K EXL3 out_proj.
 pub const denseGnormOutM1 = dec.denseGnormOutM1;
 pub const denseGnormOutM16 = dec.denseGnormOutM16;
 pub const projectGroupGdn = dec.projectGroupGdn;
 /// Single narrow EXL3 M=1 projection using caller-chosen Last-Split arrival flags.
 pub const projectM1WithFlags = dec.projectM1WithFlags;
+pub const projectGroupGdnAnchor = @import("exl3_gdn_anchor.zig").projectGroupGdnAnchor;
 
 /// Up to 4 same-width EXL3 dense projections sharing `x`: grouped prefill (FP16, W4A8 or FP8), else grouped decode.
 pub fn projectGroup(o: Ops, x: Tensor, ps: []const Projection, m: usize, outs: []Tensor) Error!bool {
@@ -281,6 +296,7 @@ pub fn denseGroupPreRotatedFp8(
 pub fn denseGroupPreRotated(o: Ops, ps: []const Projection, xh: []const u64, m: usize, outs: []Tensor) Error!void {
     if (ps.len == 0 or ps.len > pre.max_group or ps.len != xh.len or outs.len < ps.len) return error.BadShape;
     const h0 = ps[0].exl3 orelse return error.BadShape;
+    if (h0.mul24) return mul24.denseGroupPreRotatedF16(o, ps, xh, m, outs);
     const k: usize = ps[0].k;
     var mats: [pre.max_group]pre.DenseMat = @splat(std.mem.zeroes(pre.DenseMat));
     for (ps, 0..) |pr, idx| {
@@ -312,7 +328,7 @@ pub fn denseGroupPreRotated(o: Ops, ps: []const Projection, xh: []const u64, m: 
                 break;
             };
             const h = pr.exl3.?;
-            const st = launch.stored(h.trellis, h.halves, pr.n);
+            const st = storedMatrix(h, k, pr.n);
             p_args.t[idx] = st.words;
             p_args.b[idx] = b;
             p_args.stride_k[idx] = @intCast(st.stride_k);
@@ -375,7 +391,7 @@ pub fn denseFusedHcWriteFp8(
 ) Error!void {
     const h = proj.exl3 orelse return error.BadShape;
     if (m == 0 or h.experts != 1 or proj.partial or act_kind == .f32) return error.BadShape;
-    const tr = launch.stored(h.trellis, h.halves, proj.n);
+    const tr = storedMatrix(h, proj.k, proj.n);
     _ = try fp8.denseFusedSubMs(o.l, h.halves, .{
         .xh_fp8 = xh_fp8,
         .xa_blk = xa_blk,
@@ -418,8 +434,9 @@ pub fn denseFusedHcWrite(
     hc_layout: HcLayout,
 ) Error!void {
     const h = proj.exl3 orelse return error.BadShape;
+    if (h.mul24) return mul24.denseHcF16(o, xh, proj, m, h_buf, inject, part_sq, act_kind, streams, hc_layout);
     if (m == 0 or h.experts != 1 or proj.partial or act_kind == .f32) return error.BadShape;
-    const tr = launch.stored(h.trellis, h.halves, proj.n);
+    const tr = storedMatrix(h, proj.k, proj.n);
     const args: fus.DenseFusedArgs = .{
         .xh = xh,
         .t = tr.words,

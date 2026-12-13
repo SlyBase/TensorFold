@@ -7,6 +7,7 @@
 // tf_conv_split_ring + tf_gdn_anchor_128 across M = 1..16 and prev_n = 0..16.
 
 #include "decode/anchor.hpp"
+#include "recurrence/gdn_wave_sum.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -41,6 +42,15 @@ struct GdnConvAnchorArgs {
     int dv;
 };
 
+__device__ __forceinline__ void gca_lds_barrier() {
+#if defined(__GFX11__) || defined(__GFX12__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
 __device__ __forceinline__ float gca_bf16_up(uint16_t u) {
     return __uint_as_float(static_cast<uint32_t>(u) << 16);
 }
@@ -87,131 +97,127 @@ __device__ __forceinline__ float gca_hist_val(const float* conv_state, const flo
                     : samples[static_cast<long long>(pidx[at]) * channels + ch];
 }
 
-// Grid = (dv / ROWS_WG, value_heads, slots), block = (256, 1, 1) (8 waves, ROWS_WG/8 rows/wave).
+template <int ROWS_WG, int STEPS>
+struct GdnConvAnchorSm {
+    union {
+        __attribute__((aligned(16))) float p1_ks[16][128];
+        struct {
+            __attribute__((aligned(16))) float ks[STEPS][128];
+            __attribute__((aligned(16))) float qs[STEPS][128];
+        } p2;
+    } qk_sm;
+    float vs[16][ROWS_WG];
+    float gs[16], bs[16], ab_a[4][STEPS], ab_b[4][STEPS];
+    int is_qk_last;
+};
+
 template <int ROWS_WG>
-__device__ __forceinline__ void gdn_conv_anchor_128_body(const GdnConvAnchorArgs a) {
-    static_assert(ROWS_WG == 32 || ROWS_WG == 64, "ROWS_WG must be 32 or 64");
-    constexpr int DK = 128;
-    constexpr int STEPS = 16;
-    constexpr int WAVES = 8;
-    constexpr int RPW = ROWS_WG / WAVES;
-    constexpr int V_WAVES = ROWS_WG / 32;
-
-    const int slot = blockIdx.z;
-    const int length = a.round.count[slot];
-    const int prev_n = a.round.prev_n[slot];
-    if (length <= 0 && prev_n <= 0) return;
-
-    const int tid = threadIdx.x;
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-    const int bx = blockIdx.x;
-    const int hv = blockIdx.y;
-    const int v_per_k = a.value_heads / a.key_heads;
-    const int hk = hv / v_per_k;
+__device__ __forceinline__ void gca_load_state(float* __restrict__ state, int dv, int bx, int hv, int wave, int lane,
+                                               float (&s)[ROWS_WG / 8][4]) {
     const int row_base = bx * ROWS_WG;
-    const size_t kw = static_cast<size_t>(a.key_heads) * DK;
-    const size_t vw = static_cast<size_t>(a.value_heads) * a.dv;
-    const size_t vh = static_cast<size_t>(a.value_heads);
-
-    const AnchorSlot as = a.round.layer_slots[static_cast<size_t>(a.li) * a.slots + slot];
-    float* __restrict__ state = reinterpret_cast<float*>(as.state);
-
-    // Issue all non-temporal state loads upfront so DRAM fetch overlaps with Phase-1 LDS staging or Phase-2 conv.
-    float s[RPW][4];
 #pragma unroll
-    for (int p = 0; p < RPW; ++p) {
-        const int row = row_base + p * WAVES + wave;
-        const size_t sr = (static_cast<size_t>(hv) * a.dv + row) * DK;
+    for (int p = 0; p < ROWS_WG / 8; ++p) {
+        const size_t sr = (static_cast<size_t>(hv) * dv + row_base + p * 8 + wave) * 128;
         __attribute__((address_space(1))) float* gs = (__attribute__((address_space(1))) float*)(state + sr);
 #pragma unroll
         for (int i = 0; i < 4; ++i) s[p][i] = __builtin_nontemporal_load(gs + lane + i * 32);
     }
+}
 
-    __shared__ __attribute__((aligned(16))) float ks[STEPS][DK];
-    __shared__ __attribute__((aligned(16))) float qs[STEPS][DK];
-    __shared__ float vs[STEPS][ROWS_WG];
-    __shared__ float gs[STEPS];
-    __shared__ float bs[STEPS];
-    __shared__ float ab_a[4][STEPS];
-    __shared__ float ab_b[4][STEPS];
-    __shared__ int is_qk_last;
+template <int ROWS_WG, int STEPS = 16>
+__device__ __forceinline__ void gca_replay_phase1(const GdnConvAnchorArgs& a, GdnConvAnchorSm<ROWS_WG, STEPS>& sm,
+                                                  int bx, int hv, int slot, float (&s)[ROWS_WG / 8][4],
+                                                  const AnchorSlot& as, int length, int prev_n) {
+    if (prev_n <= 0) return;
+    constexpr int DK = 128, WAVES = 8, RPW = ROWS_WG / WAVES;
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int hk = hv / (a.value_heads / a.key_heads), row_base = bx * ROWS_WG;
+    const size_t kw = static_cast<size_t>(a.key_heads) * DK, vw = static_cast<size_t>(a.value_heads) * a.dv;
+    const size_t vh = static_cast<size_t>(a.value_heads);
+    float* __restrict__ state = reinterpret_cast<float*>(as.state);
+    const int* pidx = a.round.prev_idx + static_cast<size_t>(slot) * a.max_window;
+    const float* pk = reinterpret_cast<const float*>(as.prev_kept);
+    const float* pv = pk + static_cast<size_t>(a.max_window) * kw;
+    const float* pg = pv + static_cast<size_t>(a.max_window) * vw;
+    const float* pb = pg + static_cast<size_t>(a.max_window) * vh;
 
+    const int nvec = prev_n * (DK / 4);
+    for (int i = tid; i < nvec; i += 256) {
+        const int elem = i * 4, step = elem / DK, col = elem - step * DK, src_row = pidx[step];
+        const float4 key = *reinterpret_cast<const float4*>(pk + (static_cast<size_t>(src_row) * a.key_heads + hk) * DK + col);
+        sm.qk_sm.p1_ks[step][col] = key.x; sm.qk_sm.p1_ks[step][col + 1] = key.y;
+        sm.qk_sm.p1_ks[step][col + 2] = key.z; sm.qk_sm.p1_ks[step][col + 3] = key.w;
+    }
+    for (int i = tid; i < prev_n; i += 256) {
+        const size_t step = static_cast<size_t>(pidx[i]) * vh + hv;
+        sm.gs[i] = pg[step]; sm.bs[i] = pb[step];
+    }
+    for (int i = tid; i < prev_n * ROWS_WG; i += 256) {
+        const int step = i / ROWS_WG, which = i - step * ROWS_WG;
+        sm.vs[step][which] = pv[(static_cast<size_t>(pidx[step]) * vh + hv) * a.dv + row_base + which];
+    }
+    gca_lds_barrier();
+    for (int tt = 0; tt < prev_n; ++tt) {
+        const float decay = sm.gs[tt], step_beta = sm.bs[tt];
+        float held[4], rem[RPW];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) held[i] = sm.qk_sm.p1_ks[tt][lane + i * 32];
+#pragma unroll
+        for (int p = 0; p < RPW; ++p) rem[p] = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float hi = held[i];
+#pragma unroll
+            for (int p = 0; p < RPW; ++p) {
+                s[p][i] = s[p][i] * decay;
+                rem[p] = rem[p] + s[p][i] * hi;
+            }
+        }
+        gca_wave_sum_arr<RPW>(rem);
+        float dlt[RPW];
+#pragma unroll
+        for (int p = 0; p < RPW; ++p) dlt[p] = (sm.vs[tt][p * WAVES + wave] - rem[p]) * step_beta;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float hi = held[i];
+#pragma unroll
+            for (int p = 0; p < RPW; ++p) s[p][i] = s[p][i] + hi * dlt[p];
+        }
+    }
+    if (length != 1) {
+#pragma unroll
+        for (int p = 0; p < RPW; ++p) {
+            const size_t sr = (static_cast<size_t>(hv) * a.dv + row_base + p * WAVES + wave) * DK;
+            __attribute__((address_space(1))) float* gso = (__attribute__((address_space(1))) float*)(state + sr);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) __builtin_nontemporal_store(s[p][i], gso + lane + i * 32);
+        }
+    }
+    gca_lds_barrier();
+}
+
+template <int ROWS_WG, int STEPS = 16, bool DO_PHASE1 = true>
+__device__ __forceinline__ void gdn_conv_anchor_128_core(const GdnConvAnchorArgs& a, GdnConvAnchorSm<ROWS_WG, STEPS>& sm,
+                                                         int bx, int hv, int slot, float (&s)[ROWS_WG / 8][4],
+                                                         const AnchorSlot& as, int length, int prev_n) {
+    static_assert(ROWS_WG == 16 || ROWS_WG == 32 || ROWS_WG == 64, "ROWS_WG must be 16, 32, or 64");
+    constexpr int DK = 128, WAVES = 8, RPW = ROWS_WG / WAVES, V_WAVES = (ROWS_WG + 31) / 32;
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int v_per_k = a.value_heads / a.key_heads, hk = hv / v_per_k, row_base = bx * ROWS_WG;
+    const size_t kw = static_cast<size_t>(a.key_heads) * DK, vw = static_cast<size_t>(a.value_heads) * a.dv;
+    const size_t vh = static_cast<size_t>(a.value_heads);
+    float* __restrict__ state = reinterpret_cast<float*>(as.state);
+    auto& ks = sm.qk_sm.p2.ks;
+    auto& qs = sm.qk_sm.p2.qs;
+    auto& vs = sm.vs;
+    auto& gs = sm.gs;
+    auto& bs = sm.bs;
+    auto& ab_a = sm.ab_a;
+    auto& ab_b = sm.ab_b;
+    auto& is_qk_last = sm.is_qk_last;
     const int* pidx = a.round.prev_idx + static_cast<size_t>(slot) * a.max_window;
 
-    // Phase 1: replay prev_n accepted rows from prev_kept onto S_anchor and store S_committed once.
-    if (prev_n > 0) {
-        const float* pk = reinterpret_cast<const float*>(as.prev_kept);
-        const float* pv = pk + static_cast<size_t>(a.max_window) * kw;
-        const float* pg = pv + static_cast<size_t>(a.max_window) * vw;
-        const float* pb = pg + static_cast<size_t>(a.max_window) * vh;
-
-        const int nvec = prev_n * (DK / 4);
-        for (int i = tid; i < nvec; i += 256) {
-            const int elem = i * 4;
-            const int step = elem / DK;
-            const int col = elem - step * DK;
-            const int src_row = pidx[step];
-            const size_t at = (static_cast<size_t>(src_row) * a.key_heads + hk) * DK + col;
-            const float4 key = *reinterpret_cast<const float4*>(pk + at);
-            ks[step][col] = key.x;
-            ks[step][col + 1] = key.y;
-            ks[step][col + 2] = key.z;
-            ks[step][col + 3] = key.w;
-        }
-        for (int i = tid; i < prev_n; i += 256) {
-            const int src_row = pidx[i];
-            const size_t step = static_cast<size_t>(src_row) * vh + hv;
-            gs[i] = pg[step];
-            bs[i] = pb[step];
-        }
-        for (int i = tid; i < prev_n * ROWS_WG; i += 256) {
-            const int step = i / ROWS_WG;
-            const int which = i - step * ROWS_WG;
-            const int src_row = pidx[step];
-            vs[step][which] = pv[(static_cast<size_t>(src_row) * vh + hv) * a.dv + row_base + which];
-        }
-        __syncthreads();
-
-        for (int tt = 0; tt < prev_n; ++tt) {
-            const float decay = gs[tt];
-            const float step_beta = bs[tt];
-            float held[4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) held[i] = ks[tt][lane + i * 32];
-            float rem[RPW];
-#pragma unroll
-            for (int p = 0; p < RPW; ++p) {
-                float r = 0.f;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    s[p][i] = s[p][i] * decay;
-                    r = r + s[p][i] * held[i];
-                }
-                rem[p] = r;
-            }
-#pragma unroll
-            for (int p = 0; p < RPW; ++p) {
-                const float value = vs[tt][p * WAVES + wave];
-                const float delta = (value - gca_wave_sum(rem[p])) * step_beta;
-#pragma unroll
-                for (int i = 0; i < 4; ++i) s[p][i] = s[p][i] + held[i] * delta;
-            }
-        }
-        if (length != 1) {
-#pragma unroll
-            for (int p = 0; p < RPW; ++p) {
-                const int row = row_base + p * WAVES + wave;
-                const size_t sr = (static_cast<size_t>(hv) * a.dv + row) * DK;
-                __attribute__((address_space(1))) float* gso =
-                    (__attribute__((address_space(1))) float*)(state + sr);
-#pragma unroll
-                for (int i = 0; i < 4; ++i) __builtin_nontemporal_store(s[p][i], gso + lane + i * 32);
-            }
-        }
-        if (length <= 0) return;
-        __syncthreads();
-    }
+    if constexpr (DO_PHASE1) gca_replay_phase1<ROWS_WG, STEPS>(a, sm, bx, hv, slot, s, as, length, prev_n);
     if (length <= 0) return;
 
     // Phase 2AB: 8-wave concurrent conv+SiLU+RMSNorm (wave 0=Q, wave 1=K, waves 2..2+V_WAVES-1=V) + a/b (waves 4..7).
@@ -311,6 +317,7 @@ __device__ __forceinline__ void gdn_conv_anchor_128_body(const GdnConvAnchorArgs
     } else if (wave < 2 + V_WAVES) {
         // Waves 2..2+V_WAVES-1 = V (ROWS_WG disjoint channels): 1 channel/lane, 0 barriers in r loop.
         const int vi = (wave - 2) * 32 + lane;
+        if (vi < ROWS_WG) {
         const int v_ch = 2 * static_cast<int>(kw) + hv * a.dv + row_base + vi;
         if (kept == 3) {
             const float4 vw4 = *reinterpret_cast<const float4*>(a.weight + static_cast<long long>(v_ch) * 4);
@@ -376,6 +383,7 @@ __device__ __forceinline__ void gdn_conv_anchor_128_body(const GdnConvAnchorArgs
                 if (kept > 0) conv_state[static_cast<long long>(kept - 1) * a.channels + v_ch] = vsmp;
             }
         }
+        }
     } else if (wave >= 4) {
         // Waves 4..7 = fused FP16 gdn.a+b dot (128 threads, 0-ULP identical 4-wave split) or precomputed ga/gb.
         if (a.x_in != nullptr && a.x_k > 0) {
@@ -391,10 +399,7 @@ __device__ __forceinline__ void gdn_conv_anchor_128_body(const GdnConvAnchorArgs
                 const int rn = (length - r0 < 8) ? (length - r0) : 8;
                 float aa[8], ab[8];
 #pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    aa[r] = 0.f;
-                    ab[r] = 0.f;
-                }
+                for (int r = 0; r < 8; ++r) { aa[r] = 0.f; ab[r] = 0.f; }
                 for (int iv = ltid; iv < kv; iv += 128) {
                     const uint4 va = wa_g[iv];
                     const uint4 vb = wb_g[iv];
@@ -424,10 +429,7 @@ __device__ __forceinline__ void gdn_conv_anchor_128_body(const GdnConvAnchorArgs
                 for (int r = 0; r < rn; ++r) {
                     const float sa = gca_wave_sum(aa[r]);
                     const float sb = gca_wave_sum(ab[r]);
-                    if (lane == 0) {
-                        ab_a[lw][r0 + r] = sa;
-                        ab_b[lw][r0 + r] = sb;
-                    }
+                    if (lane == 0) { ab_a[lw][r0 + r] = sa; ab_b[lw][r0 + r] = sb; }
                 }
             }
         } else if (wave == 4 && lane < length) {
@@ -438,14 +440,11 @@ __device__ __forceinline__ void gdn_conv_anchor_128_body(const GdnConvAnchorArgs
             const float gate_v = expf(-expf(a.a_log[hv]) * soft);
             gs[lane] = gate_v;
             bs[lane] = beta_v;
-            if (bx == 0) {
-                const int out_i = lane * a.value_heads + hv;
-                cur_g[out_i] = gate_v;
-                cur_b[out_i] = beta_v;
-            }
+            if (bx == 0) { const int out_i = lane * a.value_heads + hv; cur_g[out_i] = gate_v; cur_b[out_i] = beta_v; }
         }
     }
-    __syncthreads();
+    gca_lds_barrier();
+    asm volatile("" ::: "memory");
 
     // Finalize gs/bs (if fused a/b) and arrive on Q/K flag (all WGs have now finished reading Q/K conv_state/samples).
     if (a.x_in != nullptr && a.x_k > 0 && tid < length) {
@@ -457,21 +456,17 @@ __device__ __forceinline__ void gdn_conv_anchor_128_body(const GdnConvAnchorArgs
         const float gate_v = expf(-expf(a.a_log[hv]) * soft);
         gs[tid] = gate_v;
         bs[tid] = beta_v;
-        if (bx == 0) {
-            const int out_i = tid * a.value_heads + hv;
-            cur_g[out_i] = gate_v;
-            cur_b[out_i] = beta_v;
-        }
+        if (bx == 0) { const int out_i = tid * a.value_heads + hv; cur_g[out_i] = gate_v; cur_b[out_i] = beta_v; }
     }
     if (tid == 0) {
         const int fidx = slot * a.key_heads + hk;
-        const int total_qk_wgs = static_cast<int>(gridDim.x) * v_per_k;
+        const int total_qk_wgs = (a.dv / ROWS_WG) * v_per_k;
         const unsigned int prev =
-            __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+            __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
         is_qk_last = (static_cast<int>(prev) == total_qk_wgs - 1) ? 1 : 0;
         if (is_qk_last) __scoped_atomic_store_n(&a.flags[fidx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
     }
-    __syncthreads();
+    gca_lds_barrier();
 
     // Phase 2C: verify current round rows on in-register S_committed, writing flat y directly.
     float* __restrict__ y0 = a.y + row0 * vw;
@@ -486,34 +481,38 @@ __device__ __forceinline__ void gdn_conv_anchor_128_body(const GdnConvAnchorArgs
         }
         float rem[RPW];
 #pragma unroll
-        for (int p = 0; p < RPW; ++p) {
-            float r = 0.f;
+        for (int p = 0; p < RPW; ++p) rem[p] = 0.f;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 4; ++i) {
+            const float hi = held[i];
+#pragma unroll
+            for (int p = 0; p < RPW; ++p) {
                 s[p][i] = s[p][i] * decay;
-                r = r + s[p][i] * held[i];
+                rem[p] = rem[p] + s[p][i] * hi;
             }
-            rem[p] = r;
         }
-        float ro[RPW];
+        gca_wave_sum_arr<RPW>(rem);
+        float dlt[RPW], ro[RPW];
 #pragma unroll
         for (int p = 0; p < RPW; ++p) {
-            const float value = vs[tt][p * WAVES + wave];
-            const float delta = (value - gca_wave_sum(rem[p])) * step_beta;
-            float rd = 0.f;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                s[p][i] = s[p][i] + held[i] * delta;
-                rd = rd + s[p][i] * qv[i];
-            }
-            ro[p] = rd;
+            dlt[p] = (vs[tt][p * WAVES + wave] - rem[p]) * step_beta;
+            ro[p] = 0.f;
         }
 #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float hi = held[i], qi = qv[i];
+#pragma unroll
+            for (int p = 0; p < RPW; ++p) {
+                s[p][i] = s[p][i] + hi * dlt[p];
+                ro[p] = ro[p] + s[p][i] * qi;
+            }
+        }
+        gca_wave_sum_arr<RPW>(ro);
+#pragma unroll
         for (int p = 0; p < RPW; ++p) {
-            const float out_v = gca_wave_sum(ro[p]);
             if (lane == 0) {
                 const int row = row_base + p * WAVES + wave;
-                y0[(static_cast<size_t>(tt) * vh + hv) * a.dv + row] = out_v;
+                y0[(static_cast<size_t>(tt) * vh + hv) * a.dv + row] = ro[p];
             }
         }
     }
@@ -530,6 +529,7 @@ __device__ __forceinline__ void gdn_conv_anchor_128_body(const GdnConvAnchorArgs
 
     // Zero-WAR-race commit of Q/K conv_state, samples, and cur_k by the last arriving WG (all 256 threads coalesced).
     if (is_qk_last) {
+        asm volatile("" ::: "memory");
         const bool is_q = (tid < 128);
         const int d = tid & 127;
         const int ch = (is_q ? 0 : static_cast<int>(kw)) + hk * DK + d;
@@ -543,10 +543,7 @@ __device__ __forceinline__ void gdn_conv_anchor_128_body(const GdnConvAnchorArgs
                     conv_state[1LL * a.channels + ch] = c1;
                     conv_state[2LL * a.channels + ch] = c2;
                 } else {
-                    for (int t = 0; t < kept; ++t) {
-                        const float v = gca_hist_val(conv_state, samples, pidx, prev_n, kept, a.channels, ch, t);
-                        conv_state[static_cast<long long>(t) * a.channels + ch] = v;
-                    }
+                    for (int t = 0; t < kept; ++t) conv_state[static_cast<long long>(t) * a.channels + ch] = gca_hist_val(conv_state, samples, pidx, prev_n, kept, a.channels, ch, t);
                 }
             }
             for (int r = 0; r < length; ++r) {
@@ -562,19 +559,28 @@ __device__ __forceinline__ void gdn_conv_anchor_128_body(const GdnConvAnchorArgs
                 conv_state[1LL * a.channels + ch] = c1;
                 conv_state[2LL * a.channels + ch] = x0;
             } else {
-                for (int t = 0; t < kept - 1; ++t) {
-                    const float v = gca_hist_val(conv_state, samples, pidx, prev_n, kept, a.channels, ch, t + 1);
-                    conv_state[static_cast<long long>(t) * a.channels + ch] = v;
-                }
+                for (int t = 0; t < kept - 1; ++t) conv_state[static_cast<long long>(t) * a.channels + ch] = gca_hist_val(conv_state, samples, pidx, prev_n, kept, a.channels, ch, t + 1);
                 if (kept > 0) conv_state[static_cast<long long>(kept - 1) * a.channels + ch] = x0;
             }
         }
         if (!is_q) {
-            for (int r = 0; r < length; ++r) {
+            for (int r = 0; r < length; ++r)
                 cur_k[static_cast<long long>(r) * kw + static_cast<long long>(hk) * DK + d] = ks[r][d];
-            }
         }
     }
+}
+
+// Grid = (dv / ROWS_WG, value_heads, slots), block = (256, 1, 1) (8 waves, ROWS_WG/8 rows/wave).
+template <int ROWS_WG, int STEPS = 16>
+__device__ __forceinline__ void gdn_conv_anchor_128_body(const GdnConvAnchorArgs a) {
+    const int slot = blockIdx.z, length = a.round.count[slot], prev_n = a.round.prev_n[slot];
+    if (length <= 0 && prev_n <= 0) return;
+    const int bx = blockIdx.x, hv = blockIdx.y, wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const AnchorSlot as = a.round.layer_slots[static_cast<size_t>(a.li) * a.slots + slot];
+    float s[ROWS_WG / 8][4];
+    gca_load_state<ROWS_WG>(reinterpret_cast<float*>(as.state), a.dv, bx, hv, wave, lane, s);
+    __shared__ GdnConvAnchorSm<ROWS_WG, STEPS> sm;
+    gdn_conv_anchor_128_core<ROWS_WG, STEPS>(a, sm, bx, hv, slot, s, as, length, prev_n);
 }
 
 }  // namespace rocm

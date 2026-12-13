@@ -167,17 +167,57 @@ pub fn quantize(gpa: std.mem.Allocator, w: []align(1) const u16, n: usize, k: us
     return .{ .words = words, .scales = scales, .biases = biases, .n = n, .k = k };
 }
 
+fn packW12InPlace(gpa: std.mem.Allocator, q: *Quantized) !void {
+    const groups = q.k / 64;
+    const nt_n = q.n / 16;
+    const pw = try gpa.alloc(u32, q.words.len);
+    errdefer gpa.free(pw);
+    const ps = try gpa.alloc(u16, q.scales.len);
+    errdefer gpa.free(ps);
+    const pb = try gpa.alloc(u16, q.biases.len);
+    errdefer gpa.free(pb);
+    for (0..nt_n) |nt| {
+        for (0..groups) |g| {
+            for (0..2) |rh| {
+                for (0..16) |cl| {
+                    const lane = rh * 16 + cl;
+                    const src = (nt * 16 + cl) * (q.k / 8) + g * 8 + rh * 4;
+                    const dst = ((nt * groups + g) * 32 + lane) * 4;
+                    @memcpy(pw[dst..][0..4], q.words[src..][0..4]);
+                }
+            }
+            for (0..16) |cl| {
+                const src = (nt * 16 + cl) * groups + g;
+                const dst = (nt * groups + g) * 16 + cl;
+                ps[dst] = q.scales[src];
+                pb[dst] = q.biases[src];
+            }
+        }
+    }
+    gpa.free(q.words);
+    gpa.free(q.scales);
+    gpa.free(q.biases);
+    q.words = pw;
+    q.scales = ps;
+    q.biases = pb;
+}
+
 const Loader = struct {
     gpa: std.mem.Allocator,
     up: hip.Upload,
     ck: *core.Checkpoint,
+    pack_w12: bool = false,
 
     /// A bf16 (n, k) tensor quantized on the host and uploaded as an MLX projection.
     fn linear(l: Loader, name: []const u8, n: usize, k: usize) !Projection {
         const t = try l.ck.expect(name, .bf16, &.{ n, k });
         var q = try quantize(l.gpa, std.mem.bytesAsSlice(u16, t.bytes), n, k);
         defer q.deinit(l.gpa);
-        return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .mlx = q.host() }), false);
+        const do_pack = l.pack_w12 and n % 16 == 0 and k % 64 == 0;
+        if (do_pack) try packW12InPlace(l.gpa, &q);
+        var view = try hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .mlx = q.host() }), false);
+        if (do_pack) view.handle.?.mlx.packed_w12 = true;
+        return view;
     }
 
     /// A bf16 vector widened to fp32 on the device, as the target keeps its norms.
@@ -207,7 +247,11 @@ const Loader = struct {
             @memcpy(all.scales[j * q.scales.len ..][0..q.scales.len], q.scales);
             @memcpy(all.biases[j * q.biases.len ..][0..q.biases.len], q.biases);
         }
-        return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .mlx = all.host() }), false);
+        const do_pack = l.pack_w12 and n % 16 == 0 and s.hidden % 64 == 0;
+        if (do_pack) try packW12InPlace(l.gpa, &all);
+        var view = try hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .mlx = all.host() }), false);
+        if (do_pack) view.handle.?.mlx.packed_w12 = true;
+        return view;
     }
 
     /// Every layer's k norm widened to fp32, in layer order in one buffer.
@@ -245,11 +289,15 @@ pub fn rowsOf(p: Projection, first: usize, n: usize) Projection {
 
 /// The drafter checkpoint in `dir` (model.safetensors) on the device `d`, shaped as `s`.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape) !Weights {
+    return loadWith(gpa, io, d, dir, s, false);
+}
+
+pub fn loadWith(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape, pack_w12: bool) !Weights {
     var ck = try Checkpoint.openModel(gpa, io, dir);
     defer ck.close();
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck };
+    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .pack_w12 = pack_w12 };
     w.fc = try l.linear("fc.weight", s.hidden, s.taps * s.hidden);
     w.hidden_norm = try l.vector("hidden_norm.weight", &.{s.hidden});
     w.final_norm = try l.vector("norm.weight", &.{s.hidden});

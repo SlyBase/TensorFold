@@ -480,15 +480,30 @@ tf_gdn_prompt_128(const float* q, const float* k, const float* v, const float* g
 
 extern "C" __global__ void __launch_bounds__(256)
 tf_gdn_conv_plan1_128(tf::rocm::GdnConvPlan1Args a) {
-    tf::rocm::gdn_conv_plan1_128_body<false>(a);
+    tf::rocm::gdn_conv_plan1_128_body<false, 32>(a);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_gdn_conv_plan1_128_b1(tf::rocm::GdnConvPlan1Args a) {
+    tf::rocm::gdn_conv_plan1_128_body<false, 128>(a);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
 tf_gdn_conv_plan1_128_f16(tf::rocm::GdnConvPlan1Args a) {
-    tf::rocm::gdn_conv_plan1_128_body<true>(a);
+    tf::rocm::gdn_conv_plan1_128_body<true, 32>(a);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_gdn_conv_plan1_128_f16_b1(tf::rocm::GdnConvPlan1Args a) {
+    tf::rocm::gdn_conv_plan1_128_body<true, 128>(a);
 }
 
 extern "C" __global__ void __launch_bounds__(256)
 tf_gdn_conv_anchor_128(tf::rocm::GdnConvAnchorArgs a) {
     tf::rocm::gdn_conv_anchor_128_body<32>(a);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+tf_gdn_conv_anchor_128_m8(tf::rocm::GdnConvAnchorArgs a) {
+    tf::rocm::gdn_conv_anchor_128_body<32, 8>(a);
 }

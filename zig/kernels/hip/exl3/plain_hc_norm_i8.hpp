@@ -14,11 +14,14 @@
 
 namespace tf_exl3 {
 
+#ifndef TF_EXL3_ROUND_K_DEFINED
+#define TF_EXL3_ROUND_K_DEFINED
 template <int Kind>
 __device__ __forceinline__ float round_k(float v) {
     if constexpr (Kind == 2) return bf16_to_float(float_to_bf16(v));
     return __half2float(__float2half_rn(v));
 }
+#endif
 
 template <int Kind>
 __device__ __forceinline__ void store16_k(void* dst, long long off, const float (&v)[16]) {

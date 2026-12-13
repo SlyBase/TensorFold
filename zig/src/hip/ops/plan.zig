@@ -207,6 +207,10 @@ pub fn gdnConvAnchor(o: Ops, arg: GdnConvAnchorArgs) Error!void {
     try (try launcher(o)).planGdnConvAnchor(arg, o.stream);
 }
 
+pub fn gdnConvAnchorM8(o: Ops, arg: GdnConvAnchorArgs) Error!void {
+    try (try launcher(o)).planGdnConvAnchorM8(arg, o.stream);
+}
+
 /// Rows into each one's own tap ring at its own position, both device arrays (see `launches.tapRingRows`).
 pub fn tapRingRows(o: Ops, x: Tensor, rings: u64, pos: u64, rows: usize, hidden: usize, index: usize, taps: usize, tap_rows: usize) Error!void {
     if (x.kind.size() != 2) return error.BadShape;

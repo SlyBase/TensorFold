@@ -1,6 +1,7 @@
 //! FlashNext hyper-connections on HIP: the block input and inject gates from the normed streams, and the branch norm.
 const hip = @import("hip");
 const model = @import("model.zig");
+const hc_router = @import("hc_router.zig");
 
 const Ops = hip.ops.Ops;
 const Tensor = hip.ops.Tensor;
@@ -29,23 +30,7 @@ pub fn hcPre(o: Ops, m: *const model.Model, hc: model.Hc, x: Tensor, rows: usize
         hc.down.n == d.low + (if (inject != null) d.streams else 0) and x.ptr % 16 == 0 and hc.i8.down_q % dn_align == 0)
     {
         if (hc.i8.down_hi != 0) {
-            try hip.exl3.hcGatesQ6(
-                o.l,
-                x.ptr,
-                @backingInt(x.kind),
-                hc.i8.down_q,
-                hc.i8.down_hi,
-                hc.i8.down_sc,
-                act.ptr,
-                if (inject) |i| i.ptr else 0,
-                kind,
-                rows,
-                hc.down.n,
-                hc.down.k,
-                d.low,
-                d.streams,
-                o.stream,
-            );
+            try hip.exl3.hcGatesQ6(o.l, x.ptr, @backingInt(x.kind), hc.i8.down_q, hc.i8.down_hi, hc.i8.down_sc, act.ptr, if (inject) |i| i.ptr else 0, kind, rows, hc.down.n, hc.down.k, d.low, d.streams, o.stream);
         } else if (hc.i8.w12_packed and o.l.dense.wmma12 and m.hc_work != 0 and x.kind == .bf16 and m.act == .bf16 and
             d.hidden == 2048 and d.streams == 4 and d.low == 256 and hc.down.k == d.wide() and
             (hc.down.n == 256 or hc.down.n == 260))
@@ -66,41 +51,12 @@ pub fn hcPre(o: Ops, m: *const model.Model, hc: model.Hc, x: Tensor, rows: usize
                 off += n;
             }
         } else {
-            try hip.exl3.hcGatesI8(
-                o.l,
-                x.ptr,
-                @backingInt(x.kind),
-                hc.i8.down_q,
-                hc.i8.down_sc,
-                act.ptr,
-                if (inject) |i| i.ptr else 0,
-                kind,
-                rows,
-                hc.down.n,
-                hc.down.k,
-                d.low,
-                d.streams,
-                o.stream,
-            );
+            try hip.exl3.hcGatesI8(o.l, x.ptr, @backingInt(x.kind), hc.i8.down_q, hc.i8.down_sc, act.ptr, if (inject) |i| i.ptr else 0, kind, rows, hc.down.n, hc.down.k, d.low, d.streams, o.stream);
         }
     } else if (o.fused() and down_w != null and !hc.down.partial and hc.down.k >= 1024 and hc.down.k % 8 == 0 and
         hc.down.n == d.low + (if (inject != null) d.streams else 0) and x.ptr % 16 == 0 and down_w.? % 16 == 0)
     {
-        try hip.exl3.plainHcGates(
-            o.l,
-            x.ptr,
-            @backingInt(x.kind),
-            down_w.?,
-            act.ptr,
-            if (inject) |i| i.ptr else 0,
-            kind,
-            rows,
-            hc.down.n,
-            hc.down.k,
-            d.low,
-            d.streams,
-            o.stream,
-        );
+        try hip.exl3.plainHcGates(o.l, x.ptr, @backingInt(x.kind), down_w.?, act.ptr, if (inject) |i| i.ptr else 0, kind, rows, hc.down.n, hc.down.k, d.low, d.streams, o.stream);
     } else {
         const z = try o.project(x, hc.down, rows, true);
         try o.l.fn_hc_gates(
@@ -223,7 +179,7 @@ fn hcFuseReady(hc: model.Hc, d: model.Dims, with_inj: bool) bool {
 /// Whether `m` and `rows` qualify for fusing hc_norm into INT8 hc_gates_i8 (dims=2048, streams=4, M <= 16).
 pub fn canFuseNorm(o: Ops, m: *const model.Model, rows: usize) bool {
     const d = m.dims;
-    if (!o.fused() or !o.l.hc_i8 or m.tp != null or rows == 0 or rows > 16 or m.act != .bf16) return false;
+    if (!o.fused() or !o.l.hc_i8 or m.tp != null or rows == 0 or rows > hc_norm_gates_rows or m.act != .bf16) return false;
     if (d.streams != 4 or d.hidden != 2048 or d.low == 0 or d.low % 128 != 0 or m.layers.len == 0) return false;
     for (m.layers) |l| if (!hcFuseReady(l.ahc, d, true) or !hcFuseReady(l.mhc, d, true)) return false;
     return hcFuseReady(m.mix, d, false);
@@ -241,6 +197,7 @@ pub const FuseState = struct {
     inj_b: Tensor,
     pending_y: ?Tensor = null,
     pending_mark: ?usize = null,
+    rbuf: hc_router.Buf = .{},
 
     pub fn init(o: Ops, m: *const model.Model, h: Tensor, x: Tensor, rows: usize, enabled: bool) !FuseState {
         const d = m.dims;
@@ -254,13 +211,14 @@ pub const FuseState = struct {
             .mix = try take(o, m.act, rows * d.hidden),
             .inj_a = try take(o, m.act, rows * d.streams),
             .inj_b = try take(o, m.act, rows * d.streams),
+            .rbuf = try hc_router.Buf.init(o, m, rows, enabled),
         };
     }
 
-    /// Consume any deferred MoE output into h_cur->h_alt and run ahc norm+gates+mix into `mix` and `inj_a`.
-    pub fn preAttn(st: *FuseState, o: Ops, m: *const model.Model, ahc: model.Hc, rows: usize) !void {
+    pub const TapOut = struct { rings: u64 = 0, pos: u64 = 0, slot: c_int = 0, n: c_int = 0, rows: c_int = 0 };
+    pub fn preAttn(st: *FuseState, o: Ops, m: *const model.Model, ahc: model.Hc, rows: usize, tap: TapOut) !bool {
         const inj_in: ?Tensor = if (st.pending_y != null) st.inj_b else null;
-        try hcPreNorm(o, m, ahc, st.h_cur, st.pending_y, inj_in, st.h_alt, st.x, rows, st.inj_a, st.act, st.mix);
+        const ok = try hcPreNorm(o, m, ahc, st.h_cur, st.pending_y, inj_in, st.h_alt, st.x, rows, st.inj_a, st.act, st.mix, tap);
         if (st.pending_y != null) {
             const tmp = st.h_cur;
             st.h_cur = st.h_alt;
@@ -271,14 +229,20 @@ pub const FuseState = struct {
             o.arena.release(pm);
             st.pending_mark = null;
         }
+        return ok;
     }
 
-    /// Consume mixer `branch` (with `inj_a`) into h_cur->h_alt and run mhc norm+gates+mix into `mix` and `inj_b`.
-    pub fn preMoe(st: *FuseState, o: Ops, m: *const model.Model, mhc: model.Hc, branch: Tensor, rows: usize) !void {
-        try hcPreNorm(o, m, mhc, st.h_cur, branch, st.inj_a, st.h_alt, st.x, rows, st.inj_b, st.act, st.mix);
+    pub fn commitPreMoe(st: *FuseState) void {
         const tmp = st.h_cur;
         st.h_cur = st.h_alt;
         st.h_alt = tmp;
+    }
+
+    pub fn preMoe(st: *FuseState, o: Ops, m: *const model.Model, mhc: model.Hc, r: hip.moe.Routed, branch: Tensor, rows: usize) !?hip.moe.PreRouted {
+        const pre = try hc_router.tryPreMoeRouter(o, m, mhc, r, st.rbuf, st.h_cur, branch, st.inj_a, st.h_alt, st.x, st.inj_b, st.act, st.mix, rows);
+        if (pre == null) _ = try hcPreNorm(o, m, mhc, st.h_cur, branch, st.inj_a, st.h_alt, st.x, rows, st.inj_b, st.act, st.mix, .{});
+        st.commitPreMoe();
+        return pre;
     }
 
     /// Flush deferred MoE output via standalone hcBranch (before PLE or non-.all tail) and release its arena mark.
@@ -296,7 +260,7 @@ pub const FuseState = struct {
     /// Consume deferred MoE output and run final `m.mix` norm+gates+mix into `mix`.
     pub fn finishAll(st: *FuseState, o: Ops, m: *const model.Model, rows: usize) !Tensor {
         const inj_in: ?Tensor = if (st.pending_y != null) st.inj_b else null;
-        try hcPreNorm(o, m, m.mix, st.h_cur, st.pending_y, inj_in, st.h_alt, st.x, rows, null, st.act, st.mix);
+        _ = try hcPreNorm(o, m, m.mix, st.h_cur, st.pending_y, inj_in, st.h_alt, st.x, rows, null, st.act, st.mix, .{});
         if (st.pending_y != null) {
             const tmp = st.h_cur;
             st.h_cur = st.h_alt;
@@ -312,7 +276,7 @@ pub const FuseState = struct {
 };
 
 /// Rows up to which the norm runs inside the WMMA gates launch (R9700: -2.6 us a site at 2 rows, +1.7 at 8).
-const hc_norm_gates_rows = hip.exl3.hc_plain.norm.hc_norm_gates_max_rows;
+const hc_norm_gates_rows = hip.exl3.hc_plain.norm.hc_norm_gates_mix_max_rows;
 /// Rows up to which the gates and the mix share one launch.
 const hc_gates_mix_rows = hip.exl3.hc_plain.hc_gates_mix_max_rows;
 
@@ -330,7 +294,8 @@ pub fn hcPreNorm(
     inj_out: ?Tensor,
     act: Tensor,
     mixed: Tensor,
-) !void {
+    tap: FuseState.TapOut,
+) !bool {
     const d = m.dims;
     const kind = @backingInt(m.act);
     if (rows == 1 and m.hc_work != 0 and hc.i8.down_hi == 0 and hc.i8.up_hi == 0 and
@@ -357,7 +322,7 @@ pub fn hcPreNorm(
                 .eps = d.eps,
                 .n_down = @intCast(hc.down.n),
             }, o.stream);
-            return;
+            return false;
         }
         try hip.exl3.hc_plain.hcNormGatesMixI8(
             o.l,
@@ -380,13 +345,13 @@ pub fn hcPreNorm(
             hc.down.n,
             o.stream,
         );
-        return;
+        return false;
     }
     const wmma_ok = hc.i8.w12_packed and o.l.dense.wmma12 and m.hc_work != 0 and kind == 2 and
         hc.i8.down_hi == 0 and hc.i8.up_hi == 0 and d.hidden == 2048 and d.streams == 4 and
         d.low == 256 and hc.up.k == 256 and (hc.down.n == 256 or hc.down.n == 260) and
         (inj_out == null or hc.down.n == 260);
-    if (wmma_ok and rows <= hc_gates_mix_rows) {
+    if (wmma_ok and rows <= hc_norm_gates_rows) {
         const gates: hip.exl3.hc_plain.HcGatesWmmaArgs = .{
             .x = x.ptr,
             .dn_q = hc.i8.down_q,
@@ -398,7 +363,7 @@ pub fn hcPreNorm(
             .n_down = @intCast(hc.down.n),
         };
         if (rows <= hc_norm_gates_rows) {
-            return hip.exl3.hc_plain.norm.hcNormGatesMixRowsI8Wmma(o.l, .{
+            try hip.exl3.hc_plain.norm.hcNormGatesMixRowsI8Wmma(o.l, .{
                 .gates = .{
                     .gates = gates,
                     .h_in = h_in.ptr,
@@ -412,7 +377,13 @@ pub fn hcPreNorm(
                 .up_q = hc.i8.up_q,
                 .up_sc = hc.i8.up_sc,
                 .mixed = mixed.ptr,
+                .tap_rings = tap.rings,
+                .tap_pos = tap.pos,
+                .tap_slot = tap.slot,
+                .tap_n = tap.n,
+                .tap_rows = tap.rows,
             }, o.stream);
+            return tap.rings != 0;
         }
         try o.l.fn_hc_norm(
             @ptrFromInt(h_in.ptr),
@@ -428,12 +399,18 @@ pub fn hcPreNorm(
             d.eps,
             o.stream,
         );
-        return hip.exl3.hc_plain.hcGatesMixI8Wmma(o.l, .{
+        try hip.exl3.hc_plain.hcGatesMixI8Wmma(o.l, .{
             .gates = gates,
             .up_q = hc.i8.up_q,
             .up_sc = hc.i8.up_sc,
             .mixed = mixed.ptr,
+            .tap_rings = tap.rings,
+            .tap_pos = tap.pos,
+            .tap_slot = tap.slot,
+            .tap_n = tap.n,
+            .tap_rows = tap.rows,
         }, o.stream);
+        return tap.rings != 0;
     }
     if (hc.i8.down_hi != 0) {
         try hip.exl3.hcNormGatesQ6(
@@ -553,6 +530,7 @@ pub fn hcPreNorm(
             o.stream,
         );
     }
+    return false;
 }
 
 /// h += round(branch * inject) per stream when a branch is given, then x = the streams normed with `scale`.
@@ -563,22 +541,5 @@ pub fn hcNorm(o: Ops, m: *const model.Model, h: Tensor, branch: ?Tensor, inject:
 /// `hcNorm` with optional planar `(row_stride, stream_stride)` on `h` (writes contiguous `[rows, S, H]` into `x`).
 pub fn hcNormStrided(o: Ops, m: *const model.Model, h: Tensor, branch: ?Tensor, inject: ?Tensor, x: Tensor, scale: u64, rows: usize, hl: hip.ops.exl3.HcLayout) !void {
     const d = m.dims;
-    try o.l.fn_hc_norm_strided(
-        @ptrFromInt(h.ptr),
-        if (branch) |b| @ptrFromInt(b.ptr) else null,
-        if (inject) |i| @ptrFromInt(i.ptr) else null,
-        if (branch != null) @ptrFromInt(h.ptr) else null,
-        @ptrFromInt(x.ptr),
-        @ptrFromInt(scale),
-        @backingInt(m.act),
-        @intCast(rows),
-        @intCast(d.streams),
-        @intCast(d.hidden),
-        d.eps,
-        0,
-        0,
-        @intCast(hl.row_stride),
-        @intCast(hl.stream_stride),
-        o.stream,
-    );
+    try o.l.fn_hc_norm_strided(@ptrFromInt(h.ptr), if (branch) |b| @ptrFromInt(b.ptr) else null, if (inject) |i| @ptrFromInt(i.ptr) else null, if (branch != null) @ptrFromInt(h.ptr) else null, @ptrFromInt(x.ptr), @ptrFromInt(scale), @backingInt(m.act), @intCast(rows), @intCast(d.streams), @intCast(d.hidden), d.eps, 0, 0, @intCast(hl.row_stride), @intCast(hl.stream_stride), o.stream);
 }

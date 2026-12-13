@@ -61,9 +61,10 @@ __device__ __forceinline__ void prepack_f16_nb_group_body(const Exl3F16PrepackGr
                        : (sel == 2) ? a.stride_k[2] : a.stride_k[3];
     const int wave = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
+    const long long snb = (sk == 8 * TW) ? static_cast<long long>(a.n_k16) * sk : static_cast<long long>(8 * TW);
     if (lane < K2) {
         const uint32_t* src = t_ptr + static_cast<long long>(k16) * sk +
-                              static_cast<long long>(nb) * (8 * TW) + wave * TW + lane * 4;
+                              static_cast<long long>(nb) * snb + wave * TW + lane * 4;
         *reinterpret_cast<u32x4*>(ws[wave] + lane * 4) =
             __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(src)));
     }
@@ -89,7 +90,7 @@ __device__ __forceinline__ void f16_wide_tile_256x256_bk32(const __half* xh, con
             u32x4 sa[2][2][256][2];
             u32x4 sw[2][2][2][256];
         } k;
-        float epi[2][32][kW8LDE];
+        float epi[2][64][128];
     };
     __shared__ __attribute__((aligned(16))) StageMem sm;
 
@@ -179,36 +180,34 @@ __device__ __forceinline__ void f16_wide_tile_256x256_bk32(const __half* xh, con
     const int col_base = (e_nb_sel ? nb1 : nb0) * 128 + 4 * lane;
     float sv[4];
     load4_f16(svh, col_base, sv);
+    const int w_swz = khalf << 4;
 #pragma unroll
-    for (int half_wm = 0; half_wm < 2; ++half_wm) {
-        if (half_wm * 128 >= cnt) break;
+    for (int ti = 0; ti < 4; ++ti) {
+        if (16 * ti >= cnt) break;
+        if (ti > 0) lds_barrier();
 #pragma unroll
-        for (int ti = 0; ti < 4; ++ti) {
-            if (half_wm * 128 + 16 * ti >= cnt) break;
-            if (half_wm > 0 || ti > 0) lds_barrier();
-            if ((wm >> 1) == half_wm) {
-                const int rbase = (wm & 1) * 16 + 8 * khalf;
+        for (int r = 0; r < 8; ++r) {
+            const int rloc = wm * 16 + 8 * khalf + r;
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int col = (wn & 1) * 64 + j * 16 + l15;
-#pragma unroll
-                    for (int r = 0; r < 8; ++r) sm.epi[b_nb_w][rbase + r][col] = acc[ti][j][r];
-                }
+            for (int j = 0; j < 4; ++j) {
+                const int col = ((wn & 1) * 64 + j * 16 + l15) ^ w_swz;
+                sm.epi[b_nb_w][rloc][col] = acc[ti][j][r];
             }
-            lds_barrier();
-            if (e_nb_sel == 0 || has_nb1) {
+        }
+        lds_barrier();
+        if (e_nb_sel == 0 || has_nb1) {
 #pragma clang loop unroll(disable)
-                for (int p = 0; p < 4; ++p) {
-                    const int rloc = e_w8 + 8 * p;
-                    const int row = (half_wm * 2 + (rloc >> 4)) * 64 + 16 * ti + (rloc & 15);
-                    if (row < cnt) {
-                        const f32x4 u4 = *reinterpret_cast<const f32x4*>(&sm.epi[e_nb_sel][rloc][4 * lane]);
-                        float v[4] = {u4[0], u4[1], u4[2], u4[3]};
-                        fwht128(v, lane);
-                        float o4[4] = {v[0] * kHadScale * sv[0], v[1] * kHadScale * sv[1],
-                                       v[2] * kHadScale * sv[2], v[3] * kHadScale * sv[3]};
-                        emit(static_cast<long long>(row0 + row), col_base, o4, lane);
-                    }
+            for (int p = 0; p < 8; ++p) {
+                const int rloc = e_w8 + 8 * p;
+                const int row = (rloc >> 4) * 64 + 16 * ti + (rloc & 15);
+                if (row < cnt) {
+                    const int pcol = (4 * lane) ^ ((rloc & 8) << 1);
+                    const f32x4 u4 = *reinterpret_cast<const f32x4*>(&sm.epi[e_nb_sel][rloc][pcol]);
+                    float v[4] = {u4[0], u4[1], u4[2], u4[3]};
+                    fwht128(v, lane);
+                    float o4[4] = {v[0] * kHadScale * sv[0], v[1] * kHadScale * sv[1],
+                                   v[2] * kHadScale * sv[2], v[3] * kHadScale * sv[3]};
+                    emit(static_cast<long long>(row0 + row), col_base, o4, lane);
                 }
             }
         }

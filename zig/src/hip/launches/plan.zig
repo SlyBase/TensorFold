@@ -392,6 +392,11 @@ pub const GdnConvPlan1Args = extern struct {
     value_heads: c_int,
     dv: c_int,
     x_k: c_int = 0,
+    norm_w: u64 = 0,
+    z_gate: u64 = 0,
+    out: u64 = 0,
+    norm_eps: f32 = 0,
+    sigmoid_gate: c_int = 0,
 };
 
 /// Single-launch fused depthwise conv + Q/K RMSNorm + optional a/b dot + gate/beta + GDN recurrence (dk=dv=128).
@@ -400,8 +405,15 @@ pub fn planGdnConvSingle(l: *const Launcher, f16_state: bool, arg: GdnConvPlan1A
         return invalid("planned gdn conv single");
     if (slots == 0 or arg.flags == 0 or (arg.kind != 1 and arg.kind != 2) or arg.kernel < 1 or arg.kernel > 8)
         return invalid("planned gdn conv single");
+    if (arg.out != 0 and (arg.dv != 128 or arg.z_gate == 0))
+        return invalid("planned gdn conv single fused gnorm");
     var a: Args = .{};
     try a.add(arg);
+    if (arg.dv == 128 and ((slots >= 4 and slots <= 8) or arg.out != 0)) {
+        const fb1 = if (f16_state) l.gdn_f16.conv_plan1_b1 else l.plan.gdn_conv1_b1;
+        try l.go(fb1, dim(1, @as(usize, @intCast(arg.value_heads)), slots), dim(256, 1, 1), 0, s, &a);
+        return;
+    }
     const f = if (f16_state) l.gdn_f16.conv_plan1 else l.plan.gdn_conv1;
     try l.go(f, dim(@as(usize, @intCast(@divExact(arg.dv, 32))), @as(usize, @intCast(arg.value_heads)), slots), dim(256, 1, 1), 0, s, &a);
 }

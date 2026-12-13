@@ -94,5 +94,5 @@ pub fn hcNormGatesMixI8Wmma(l: *const Launcher, arg: HcNormGatesMixArgs, s: S) E
         return invalid("exl3 hc_norm_gates_mix_i8_wmma opt");
     var a: Args = .{};
     try a.add(arg);
-    try l.go(l.exl3.hc.norm_gates_mix_i8_wmma_m1, dim(16, 2, 1), dim(1024, 1, 1), 0, s, &a);
+    try l.go(l.exl3.hc.norm_gates_mix_i8_wmma_m1, dim(64, 1, 1), dim(256, 1, 1), 0, s, &a);
 }

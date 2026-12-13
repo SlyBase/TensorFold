@@ -61,6 +61,8 @@ __device__ __forceinline__ void hc_down_i8_n128_body(const Exl3HcDownI8Args& a) 
     const int wr0 = tid >> 3, wc16 = tid & 7;
     const f32x4 one4 = f32x4{1.f, 1.f, 1.f, 1.f};
     const uint16_t* h_base = static_cast<const uint16_t*>(a.h);
+    const long long h_rs = (a.h_row_stride > 0) ? static_cast<long long>(a.h_row_stride) : static_cast<long long>(W);
+    const long long h_ss = (a.h_stream_stride > 0) ? static_cast<long long>(a.h_stream_stride) : static_cast<long long>(a.hidden);
 
     f32x8 acc0[2][2] = {{f32x8{}, f32x8{}}, {f32x8{}, f32x8{}}};
     f32x8 inj_acc[2] = {f32x8{}, f32x8{}};
@@ -90,7 +92,7 @@ __device__ __forceinline__ void hc_down_i8_n128_body(const Exl3HcDownI8Args& a) 
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 const int rloc = min(xr0 + 16 * q, cnt - 1);
-                rx[q] = *gl(reinterpret_cast<const u32x4*>(h_base + static_cast<long long>(m0 + rloc) * W + col_k + xc8 * 8));
+                rx[q] = *gl(reinterpret_cast<const u32x4*>(h_base + static_cast<long long>(m0 + rloc) * h_rs + static_cast<long long>(st) * h_ss + kb * kHcI8BK + xc8 * 8));
             }
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
@@ -262,6 +264,8 @@ __device__ __forceinline__ void hc_down_i8_m32n256_body(const Exl3HcDownI8Args& 
     const int wr0 = tid >> 3, wc16 = tid & 7;
     const f32x4 one4 = f32x4{1.f, 1.f, 1.f, 1.f};
     const uint16_t* h_base = static_cast<const uint16_t*>(a.h);
+    const long long h_rs = (a.h_row_stride > 0) ? static_cast<long long>(a.h_row_stride) : static_cast<long long>(W);
+    const long long h_ss = (a.h_stream_stride > 0) ? static_cast<long long>(a.h_stream_stride) : static_cast<long long>(a.hidden);
 
     f32x8 acc0[2] = {f32x8{}, f32x8{}};
     f32x8 acc1[2] = {f32x8{}, f32x8{}};
@@ -297,7 +301,7 @@ __device__ __forceinline__ void hc_down_i8_m32n256_body(const Exl3HcDownI8Args& 
 #pragma unroll
             for (int q = 0; q < 2; ++q) {
                 const int rloc = min(xr0 + 16 * q, cnt - 1);
-                rx[q] = *gl(reinterpret_cast<const u32x4*>(h_base + static_cast<long long>(m0 + rloc) * W + col_k));
+                rx[q] = *gl(reinterpret_cast<const u32x4*>(h_base + static_cast<long long>(m0 + rloc) * h_rs + static_cast<long long>(st) * h_ss + kb * kHcI8BK + xc8 * 8));
             }
         };
         auto stash_x = [&]() {

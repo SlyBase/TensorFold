@@ -42,6 +42,48 @@ __device__ __forceinline__ void dense_fused_emit(const Exl3DenseFusedArgs& a, in
     if (a.epi_mode == 1) {
         const int h_rs = (a.h_row_stride > 0) ? a.h_row_stride : (a.streams * a.N);
         const long long h_ss = static_cast<long long>((a.h_stream_stride > 0) ? a.h_stream_stride : a.N);
+        if (uniform_i32(a.kind) == 2 && uniform_i32(a.streams) == 4) {
+            float b4[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) b4[j] = __uint_as_float(static_cast<uint32_t>(bf16_bits(o4[j])) << 16);
+            const u32x2 inj_raw = *gl(reinterpret_cast<const u32x2*>(
+                static_cast<const uint16_t*>(a.aux) + g_row * 4));
+            uint16_t* hb = static_cast<uint16_t*>(a.out) + g_row * h_rs + col_base;
+            const u32x2 h0 = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x2*>(hb)));
+            const u32x2 h1 = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x2*>(hb + h_ss)));
+            const u32x2 h2 = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x2*>(hb + 2 * h_ss)));
+            const u32x2 h3 = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x2*>(hb + 3 * h_ss)));
+#pragma clang loop unroll(disable)
+            for (int s = 0; s < 4; ++s) {
+                const u32x2 hr = (s == 0) ? h0 : (s == 1) ? h1 : (s == 2) ? h2 : h3;
+                const uint32_t iw = (s < 2) ? inj_raw[0] : inj_raw[1];
+                const float injs = __uint_as_float((s & 1) ? (iw & 0xffff0000u) : (iw << 16));
+                const float h4[4] = {
+                    __uint_as_float((hr[0] & 0xffffu) << 16),
+                    __uint_as_float(hr[0] & 0xffff0000u),
+                    __uint_as_float((hr[1] & 0xffffu) << 16),
+                    __uint_as_float(hr[1] & 0xffff0000u),
+                };
+                uint32_t ob[4];
+                float sq = 0.f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float add = __uint_as_float(static_cast<uint32_t>(bf16_bits(b4[j] * injs)) << 16);
+                    ob[j] = bf16_bits(h4[j] + add);
+                    const float hn = __uint_as_float(ob[j] << 16);
+                    sq += hn * hn;
+                }
+                __builtin_nontemporal_store(
+                    u32x2{ob[0] | (ob[1] << 16), ob[2] | (ob[3] << 16)},
+                    reinterpret_cast<u32x2*>(hb + static_cast<long long>(s) * h_ss));
+                if (a.part_sq != nullptr) {
+#pragma unroll
+                    for (int mask = 16; mask > 0; mask >>= 1) sq += __shfl_xor(sq, mask, 32);
+                    if (lane == 0) a.part_sq[(g_row * 4 + s) * nb_n + nb] = sq;
+                }
+            }
+            return;
+        }
         float b4[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) b4[j] = rounded(o4[j], a.kind);

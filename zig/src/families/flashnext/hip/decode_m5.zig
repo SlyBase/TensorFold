@@ -59,8 +59,46 @@ pub fn linearConvPlan1(
     const vw = d.value_heads * d.value_dim;
     const wa = plainF16Weight(l.a, d.hidden, d.value_heads).?;
     const wb = plainF16Weight(l.b, d.hidden, d.value_heads).?;
-    const y = try o.arena.of(f32, rows * vw);
     const rp = m.anchor.?.round.ref(segs.len);
+    // Batched decode (slots >= 4): 1 WG per value head fuses gnorm_out directly into `out`, skipping y FP32 and tf_gnorm_out.
+    if (rows == segs.len and d.value_dim == 128 and ((segs.len >= 4 and segs.len <= 8) or (segs.len >= 16 and (l.out.exl3 == null or !l.out.exl3.?.mul24)))) {
+        var qz: [2]Tensor = undefined;
+        if (!try o.projectGroup(x, &.{ l.qkv, l.z }, rows, &qz)) {
+            qz[0] = try o.project(x, l.qkv, rows, false);
+            qz[1] = try o.project(x, l.z, rows, false);
+        }
+        const out = try take(o, m.act, rows * vw);
+        try pops.gdnConvSingle(o, m.gdn_state_f16, .{
+            .x = qz[0].ptr,
+            .kind = @backingInt(m.act),
+            .weight = l.conv,
+            .qw = m.qk.q,
+            .kw_w = m.qk.k,
+            .eps = m.qk.eps,
+            .x_in = x.ptr,
+            .ga = wa,
+            .gb = wb,
+            .a_log = l.a_log,
+            .dt_bias = l.dt_bias,
+            .y = 0,
+            .flags = o.l.exl3.flags,
+            .plan = rp.args,
+            .layer = @intCast(index),
+            .channels = @intCast(ch),
+            .kernel = @intCast(d.conv),
+            .key_heads = @intCast(d.key_heads),
+            .value_heads = @intCast(d.value_heads),
+            .dv = @intCast(d.value_dim),
+            .x_k = @intCast(d.hidden),
+            .norm_w = l.norm,
+            .z_gate = qz[1].ptr,
+            .out = out.ptr,
+            .norm_eps = d.eps,
+            .sigmoid_gate = @intFromBool(d.gate == .sigmoid),
+        }, segs.len);
+        return o.project(out, l.out, rows, l.out.partial);
+    }
+    const y = try o.arena.of(f32, rows * vw);
     const z: Tensor = if (try hip.ops.exl3.projectGroupGdn(o, x, l.qkv, l.z, .{
         .conv_weight = l.conv,
         .qw = m.qk.q,
@@ -112,6 +150,8 @@ pub fn linearConvPlan1(
     };
     if (rows == 1) {
         if (try hip.ops.exl3.denseGnormOutM1(o, y, l.norm, z, d.eps, d.gate, l.out)) |res| return res;
+    } else if (rows <= 64 and l.out.exl3 != null and l.out.exl3.?.mul24) {
+        if (try hip.ops.exl3.denseGnormOutM16(o, y, l.norm, z, d.eps, d.gate, l.out, rows)) |res| return res;
     }
     const out = try take(o, m.act, rows * vw);
     try o.gnormOut(y, l.norm, z, out, rows * d.value_heads, d.value_dim, d.eps, d.gate);
@@ -175,6 +215,7 @@ pub fn canSparseBranched(
     const hq = s.q.exl3 orelse return false;
     const hk = s.k.exl3 orelse return false;
     const hv = s.v.exl3 orelse return false;
+    if (hi.mul24 or hq.mul24 or hk.mul24 or hv.mul24) return false;
     if (s.q.partial or s.k.partial or s.v.partial or hq.halves != hk.halves or hq.halves != hv.halves) return false;
     return true;
 }
@@ -467,11 +508,14 @@ pub fn sparseFusedPrepIdx(
 }
 
 /// Fused 1-launch deferred-anchor GDN conv + a/b + replay + verify (`DK=128`, fp32 state); returns true if launched.
-pub fn tryGdnConvAnchor(o: Ops, m: *const model.Model, l: model.Linear, qkv: Tensor, a_t: Tensor, wa: u64, wb: u64, y: u64, rr: hip.launches.AnchorRound, li: usize, slots: usize, max_w: usize, fuse_ab: bool) !bool {
+pub fn tryGdnConvAnchor(o: Ops, m: *const model.Model, l: model.Linear, qkv: Tensor, a_t: Tensor, wa: u64, wb: u64, y: u64, rr: hip.launches.AnchorRound, li: usize, segs: []const forward.Seg, max_w: usize, fuse_ab: bool) !bool {
+    const slots = segs.len;
+    var max_seg: usize = 0;
+    for (segs) |g| max_seg = @max(max_seg, g.tokens.len);
     const d = m.dims;
     if (!o.fused() or m.gdn_state_f16 or d.key_dim != 128 or d.value_dim % 32 != 0 or o.l.exl3.flags == 0 or
         slots * d.key_heads > hip.launches.exl3.Fns.flags_cap) return false;
-    try pops.gdnConvAnchor(o, .{
+    const gca_args: hip.launches.GdnConvAnchorArgs = .{
         .x = qkv.ptr,
         .kind = @backingInt(qkv.kind),
         .weight = l.conv,
@@ -495,6 +539,67 @@ pub fn tryGdnConvAnchor(o: Ops, m: *const model.Model, l: model.Linear, qkv: Ten
         .key_heads = @intCast(d.key_heads),
         .value_heads = @intCast(d.value_heads),
         .dv = @intCast(d.value_dim),
-    });
+    };
+    if (max_seg <= 8) try pops.gdnConvAnchorM8(o, gca_args) else try pops.gdnConvAnchor(o, gca_args);
     return true;
+}
+
+/// Fused 1-launch `qkv + z + gdn_conv_anchor` + `denseGnormOutM16` across ALL 30 GDN layers (`slots == 1`, `M = 2..16`).
+pub fn tryLinearAnchorFused(
+    o: Ops,
+    m: *const model.Model,
+    l: model.Linear,
+    segs: []const forward.Seg,
+    index: usize,
+    x: Tensor,
+    rows: usize,
+    st: *anchor.State,
+) !?Tensor {
+    const d = m.dims;
+    if (rows < 2 or rows > 16 or segs.len != 1 or !o.fused() or !st.active or m.gdn_state_f16) return null;
+    if (o.l.exl3.flags == 0 or d.key_dim != 128 or d.value_dim != 128 or x.kind != .bf16) return null;
+    if (l.qkv.exl3 == null or l.z.exl3 == null) return null;
+    const li = st.layer_to_lin[index];
+    if (li == 0xffff) return null;
+    const wa = plainF16Weight(l.a, d.hidden, d.value_heads) orelse return null;
+    const wb = plainF16Weight(l.b, d.hidden, d.value_heads) orelse return null;
+    const vw = d.value_heads * d.value_dim;
+    const y = try o.arena.of(f32, rows * vw);
+    const rr = st.roundRef();
+    const gca: hip.launches.GdnConvAnchorArgs = .{
+        .x = 0,
+        .kind = @backingInt(x.kind),
+        .weight = l.conv,
+        .qw = m.qk.q,
+        .kw_w = m.qk.k,
+        .eps = m.qk.eps,
+        .ga = wa,
+        .gb = wb,
+        .a_log = l.a_log,
+        .dt_bias = l.dt_bias,
+        .x_in = x.ptr,
+        .x_k = @intCast(d.hidden),
+        .y = y,
+        .flags = o.l.exl3.flags,
+        .round = rr,
+        .li = @intCast(li),
+        .slots = 1,
+        .max_window = @intCast(anchor.max_window),
+        .channels = @intCast(d.convWidth()),
+        .kernel = @intCast(d.conv),
+        .key_heads = @intCast(d.key_heads),
+        .value_heads = @intCast(d.value_heads),
+        .dv = @intCast(d.value_dim),
+    };
+    const fused = (try hip.ops.exl3.projectGroupGdnAnchor(o, x, l.qkv, l.z, gca, .{
+        .proj = l.out,
+        .norm_w = l.norm,
+        .eps = d.eps,
+        .sig = d.gate == .sigmoid,
+    }, rows)) orelse return null;
+    if (fused.out) |res| return res;
+    if (try hip.ops.exl3.denseGnormOutM16(o, y, l.norm, fused.z, d.eps, d.gate, l.out, rows)) |res| return res;
+    const out = try take(o, m.act, rows * vw);
+    try o.gnormOut(y, l.norm, fused.z, out, rows * d.value_heads, d.value_dim, d.eps, d.gate);
+    return try o.project(out, l.out, rows, l.out.partial);
 }

@@ -173,7 +173,7 @@ __device__ __forceinline__ void down_verify_epi(const Exl3FusedDownVerifyArgs& a
                 const int row = my_p / a.slots;
                 const int fidx = row * (a.D >> 7) + nb;
                 const unsigned int prev =
-                    __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+                    __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                 if (static_cast<int>(prev) == a.slots - 1) {
                     __scoped_atomic_store_n(&a.flags[fidx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
                     done_row = row;
@@ -258,14 +258,8 @@ __device__ __forceinline__ void stage_down_x(const Exl3FusedDownVerifyArgs& a, i
             const float4 g4 = *gl(reinterpret_cast<const float4*>(a.z_gu + ((long long)s * a.P + p) * a.I + n));
             const float4 u4 =
                 *gl(reinterpret_cast<const float4*>(a.z_gu + ((long long)(a.SK_gu + s) * a.P + p) * a.I + n));
-            gv[0] += g4.x;
-            gv[1] += g4.y;
-            gv[2] += g4.z;
-            gv[3] += g4.w;
-            uv[0] += u4.x;
-            uv[1] += u4.y;
-            uv[2] += u4.z;
-            uv[3] += u4.w;
+            gv[0] += g4.x; gv[1] += g4.y; gv[2] += g4.z; gv[3] += g4.w;
+            uv[0] += u4.x; uv[1] += u4.y; uv[2] += u4.z; uv[3] += u4.w;
         }
         fwht128(gv, lane);
         fwht128(uv, lane);
@@ -487,7 +481,7 @@ __device__ __forceinline__ void moe_gateup_verify_body(const Exl3FusedGateUpVeri
     const int fidx = static_cast<int>(blockIdx.y) * (a.N >> 7) + nb;
     if (threadIdx.x == 0) {
         const unsigned int prev =
-            __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+            __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
         is_last = (static_cast<int>(prev) == 2 * a.SK - 1) ? 1 : 0;
         if (is_last) __scoped_atomic_store_n(&a.flags[fidx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
     }

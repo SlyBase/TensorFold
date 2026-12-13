@@ -1,12 +1,9 @@
 #pragma once
-
 // Exact lossless head screen (4-bit plane 1 + 4-bit column-major residual plane 2 + Cauchy-Schwarz L2 upper bounds):
 // Stage 1 (4-bit) scores every column and bounds every 32-column wave; top-hot blocks are rescored by mm16 to establish
 // exact best_val[r]; Stage 2 (+4-bit) cooperatively refines only surviving columns with ub4[r, j] >= best_val[r];
 // mm16_list then rescores only surviving blocks with ub8[r, j] >= best_val[r], guaranteeing provably exact top-k.
-
 namespace tf_exl3 {
-
 struct HeadScreenPackArgs {
     const float* w;     // [128, N] fp32 rotated head columns for K-group g
     u32x4* codes4;      // [K / 32, N] 4-bit symmetric uniform codes
@@ -18,7 +15,6 @@ struct HeadScreenPackArgs {
     float* wsq;         // [N] fp32 transient accumulated ||w_j||_2^2 across groups
     int g, n_groups, N;
 };
-
 struct HeadScreenArgs {
     const __half* xh;      // [M, K] rotated fp16 rows (rot_in's bits)
     const u32x4* codes;    // [K / 32, N] 4-bit codes
@@ -31,17 +27,16 @@ struct HeadScreenArgs {
     float* xstats;         // [M + M * (K / 32)] optional xnorm[M] + gsum32[M][K/32] for Stage 2
     int y_kind, M, K, N;
 };
-
 struct HeadScreenMarkArgs {
-    const void* y;      // [M, N] scores after mm16_list on list0
-    const int* list0;   // [M, hot] top-hot block indices per row
-    const float* bub4;  // [M, nb * 4] Stage 1 per-wave upper bounds
-    float* best_val;    // [M] output: exact k_req[r]-th largest score over list0 per row
-    uint8_t* need_s2;   // [nb] output: 4-bit wave mask of waves needing Stage 2 refinement
-    const int* k_req;   // [M] optional per-row top-k threshold count (null or <=1: greedy argmax)
+    const void* y;        // [M, N] scores after mm16_list on list0
+    const int* list0;     // [M, hot] top-hot block indices per row
+    const float* bub4;    // [M, nb * 4] Stage 1 per-wave upper bounds
+    float* best_val;      // [M] output: exact k_req[r]-th largest score over list0 per row
+    uint8_t* need_s2;     // [nb] output: 4-bit wave mask of waves needing Stage 2 refinement
+    const int* k_req;     // [M] optional per-row top-k threshold count (null or <=1: greedy argmax)
+    unsigned int* flags;  // optional 2-word device sync for multi-WG mark (null: 1-WG path)
     int y_kind, M, N, hot;
 };
-
 struct HeadScreenRefineArgs {
     const __half* xh;       // [M, K] rotated fp16 rows
     const u32x4* codes2;    // [N, K / 32] 4-bit column-major residual codes
@@ -56,41 +51,35 @@ struct HeadScreenRefineArgs {
     int* surv_list;         // [nb] output: blockIdx.x if exact mm16 needed, else -1
     int y_kind, M, K, N;
 };
-
 #if TF_DEVICE_WMMA_GFX12
-
 __device__ __forceinline__ float screen_ub_safe(float yhat, float xnorm, float enorm) {
     const float raw = yhat + xnorm * enorm;
     if (!isfinite(raw)) return __int_as_float(0x7f800000);
     // Strict upper bound on bf16_rn(y_exact): > 0.5 BF16 ULP + subnormal floor.
     return raw + fabsf(raw) * (1.0f / 254.0f) + 1.0e-5f;
 }
-
 __device__ __forceinline__ float screen_load_y(const void* y, int y_kind, long long idx) {
     if (y_kind == 2) return __uint_as_float(static_cast<uint32_t>(static_cast<const uint16_t*>(y)[idx]) << 16);
     if (y_kind == 0) return static_cast<const float*>(y)[idx];
     return __half2float(static_cast<const __half*>(y)[idx]);
 }
-
 __device__ __forceinline__ float screen_store_y(void* y, int y_kind, long long idx, float v) {
     if (y_kind == 2) {
         const uint16_t b = float_to_bf16(v);
-        static_cast<uint16_t*>(y)[idx] = b;
+        if (y != nullptr) static_cast<uint16_t*>(y)[idx] = b;
         return __uint_as_float(static_cast<uint32_t>(b) << 16);
     }
     if (y_kind == 0) {
-        static_cast<float*>(y)[idx] = v;
+        if (y != nullptr) static_cast<float*>(y)[idx] = v;
         return v;
     }
     const __half h = __float2half_rn(v);
-    static_cast<__half*>(y)[idx] = h;
+    if (y != nullptr) static_cast<__half*>(y)[idx] = h;
     return __half2float(h);
 }
-
 __device__ __forceinline__ float screen_q4(float v, float inv) {
     return fminf(fmaxf(rintf(v * inv + 7.5f), 0.f), 15.f);
 }
-
 // Pack K-group g (128 rows of K) into 4-bit Plane 1 + 4-bit column-major residual Plane 2 and exact L2 norms.
 __device__ __forceinline__ void screen_pack_body(const HeadScreenPackArgs& a) {
     const int j = blockIdx.x * 128 + threadIdx.x;
@@ -327,8 +316,9 @@ __device__ __forceinline__ void screen_mark_body(const HeadScreenMarkArgs& a) {
     __shared__ int sm_cnt[16][16];
     __shared__ uint32_t sh_step[4][3];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int bx = static_cast<int>(blockIdx.x), gx = static_cast<int>(gridDim.x);
     const int nb = a.N >> 7, M = a.M, hot = a.hot;
-
+    const bool par = (gx > 1 && a.flags != nullptr);
     for (int b = tid; b < nb; b += 512) done[b] = 0u;
     lds_barrier();
     for (int i = tid; i < M * hot; i += 512) {
@@ -336,13 +326,12 @@ __device__ __forceinline__ void screen_mark_body(const HeadScreenMarkArgs& a) {
         if (blk >= 0 && blk < nb) done[blk] = 1u;
     }
     lds_barrier();
-
     const int n_cols = hot * 128;
-    const int ng = (M <= 1) ? 1 : (M == 2 && n_cols <= 4096) ? 2 : (n_cols <= 2048 ? 4 : (n_cols <= 4096 ? 2 : 1));
+    const int ng = par ? 1 : ((M <= 1) ? 1 : (M == 2 && n_cols <= 4096) ? 2 : (n_cols <= 2048 ? 4 : (n_cols <= 4096 ? 2 : 1)));
     const int gw = 16 / ng, g = wave / gw, lwave = wave - g * gw, gtid = lwave * 32 + lane, gthr = gw * 32;
     const int n_per = (n_cols + gthr - 1) / gthr, end_shift = (a.y_kind == 2) ? 16 : 0;
-
-    for (int r0 = 0; r0 < M; r0 += ng) {
+    const int r_beg = par ? bx : 0, r_end = par ? min(bx + 1, M) : M;
+    for (int r0 = r_beg; r0 < r_end; r0 += ng) {
         const int r = r0 + g;
         const bool active = (r < M);
         const int k_req = (active && a.k_req != nullptr) ? a.k_req[r] : 1;
@@ -450,16 +439,34 @@ __device__ __forceinline__ void screen_mark_body(const HeadScreenMarkArgs& a) {
         lds_barrier();
     }
 
-    for (int b = tid; b < nb; b += 512) {
+    if (par) {
+        if (bx < M) {
+            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            lds_barrier();
+            if (tid == 0) __scoped_atomic_fetch_add(&a.flags[0], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+        }
+        if (tid == 0) {
+            while (__scoped_atomic_load_n(&a.flags[0], __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) < static_cast<unsigned>(M))
+                __builtin_amdgcn_s_sleep(1);
+            if (__scoped_atomic_fetch_add(&a.flags[1], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) + 1u == static_cast<unsigned>(gx)) {
+                __scoped_atomic_store_n(&a.flags[0], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                __scoped_atomic_store_n(&a.flags[1], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+            }
+        }
+        lds_barrier();
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+        if (tid < M) best_s[tid] = a.best_val[tid];
+        lds_barrier();
+    }
+    const int b_lo = par ? (nb * bx) / gx : 0;
+    const int b_hi = par ? (nb * (bx + 1)) / gx : nb;
+    for (int b = b_lo + tid; b < b_hi; b += 512) {
         uint8_t mask4 = 0u;
         if (!done[b]) {
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
                 for (int r = 0; r < M; ++r) {
-                    if (!(a.bub4[((long long)r * nb + b) * 4 + w] < best_s[r])) {
-                        mask4 |= static_cast<uint8_t>(1u << w);
-                        break;
-                    }
+                    if (!(a.bub4[((long long)r * nb + b) * 4 + w] < best_s[r])) { mask4 |= static_cast<uint8_t>(1u << w); break; }
                 }
             }
         }
@@ -479,8 +486,9 @@ __device__ __forceinline__ void screen_refine_body(const HeadScreenRefineArgs& a
     __shared__ float gsum32[MR][kScreenMaxK / 32];
     __shared__ float xnorm[MR];
     __shared__ float best[MR];
+    using RMaskT = typename std::conditional<(MR > 32), uint64_t, uint32_t>::type;
     __shared__ uint8_t surv_cols[128];
-    __shared__ uint8_t surv_rmask[128];
+    __shared__ RMaskT surv_rmask[128];
     __shared__ int wcnt[4];
     __shared__ int woff[4];
     __shared__ uint32_t sh_need;
@@ -498,7 +506,7 @@ __device__ __forceinline__ void screen_refine_body(const HeadScreenRefineArgs& a
     if (tid == 0) sh_need = 0u;
     lds_barrier();
 
-    uint8_t rmask = 0u;
+    RMaskT rmask = 0;
     if (((wmask >> wave) & 1u) != 0u) {
         const int j = blockIdx.x * 128 + tid;
         const float e4 = a.enorm4[j];
@@ -506,7 +514,7 @@ __device__ __forceinline__ void screen_refine_body(const HeadScreenRefineArgs& a
         for (int r = 0; r < MR; ++r) {
             if (r < M) {
                 const float v4 = a.y_f32[(long long)r * N + j];
-                if (!(screen_ub_safe(v4, xnorm[r], e4) < best[r])) rmask |= static_cast<uint8_t>(1u << r);
+                if (!(screen_ub_safe(v4, xnorm[r], e4) < best[r])) rmask |= (static_cast<RMaskT>(1) << r);
             }
         }
     }
@@ -540,16 +548,16 @@ __device__ __forceinline__ void screen_refine_body(const HeadScreenRefineArgs& a
         const u32x4* cptr = a.codes2 + (long long)j * n_q;
         const __half* sptr = a.scales2 + (long long)j * G;
         const float e6 = a.enorm6[j];
-        uint32_t rm = static_cast<uint32_t>(surv_rmask[si]);
+        RMaskT rm = surv_rmask[si];
         u32x4 c[2] = {{}, {}};
         float sc[2] = {0.f, 0.f};
         if (n_q <= 64) {
             if (lane < n_q) { c[0] = __builtin_nontemporal_load(gl(cptr + lane)); sc[0] = __half2float(sptr[lane >> 2]); }
             if (lane + 32 < n_q) { c[1] = __builtin_nontemporal_load(gl(cptr + lane + 32)); sc[1] = __half2float(sptr[(lane + 32) >> 2]); }
         }
-        while (rm != 0u) {
-            const int r = __ffs(rm) - 1;
-            rm &= rm - 1u;
+        while (rm != 0) {
+            const int r = (MR > 32) ? (__ffsll(static_cast<unsigned long long>(rm)) - 1) : (__ffs(static_cast<unsigned int>(rm)) - 1);
+            rm &= rm - static_cast<RMaskT>(1);
             const __half* xr = a.xh + (long long)r * K;
             float d = 0.f;
             if (n_q <= 64) {

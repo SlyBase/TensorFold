@@ -474,24 +474,36 @@ __device__ __forceinline__ void draft_dyn_conv_rms_impl(const void* X, const voi
     const float* b1 = b0 + D;
     const bool has_l1 = (local > 0);
 
+    uint16_t lx0[8], lx1[8], lr0[8], ld0[8], ld1[8];
+    float lb0[8], lb1[8], lnw[8];
+    const bool has_res = (rp != nullptr), has_nw = (NORM_W != nullptr);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int c = tid + k * 256;
+        if (c >= D) break;
+        const int g = pow2_g ? (c >> gshift) : (c / group);
+        lx0[k] = xp[xrow0 + c]; ld0[k] = dp[drow0 + g]; lb0[k] = b0[c];
+        if (has_l1) { lx1[k] = xp[xrow1 + c]; ld1[k] = dp[drow1 + g]; lb1[k] = b1[c]; }
+        if (has_res) lr0[k] = rp[xrow0 + c];
+        if (has_nw) lnw[k] = NORM_W[c];
+    }
     float rv[8];
     float sum = 0.f;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
         const int c = tid + k * 256;
         if (c >= D) break;
-        const int g = pow2_g ? (c >> gshift) : (c / group);
-        const float x0 = df_load_s<kKind>(xp[xrow0 + c]);
-        const float d0 = df_load_s<kKind>(dp[drow0 + g]);
-        float total = df_round_s<kKind>(b0[c] * x0);
+        const float x0 = df_load_s<kKind>(lx0[k]);
+        const float d0 = df_load_s<kKind>(ld0[k]);
+        float total = df_round_s<kKind>(lb0[k] * x0);
         total = df_round_s<kKind>(total + df_round_s<kKind>(d0 * x0));
         if (has_l1) {
-            const float x1 = df_load_s<kKind>(xp[xrow1 + c]);
-            const float d1 = df_load_s<kKind>(dp[drow1 + g]);
-            total = df_round_s<kKind>(total + df_round_s<kKind>(b1[c] * x1));
+            const float x1 = df_load_s<kKind>(lx1[k]);
+            const float d1 = df_load_s<kKind>(ld1[k]);
+            total = df_round_s<kKind>(total + df_round_s<kKind>(lb1[k] * x1));
             total = df_round_s<kKind>(total + df_round_s<kKind>(d1 * x1));
         }
-        if (rp != nullptr) total = df_round_s<kKind>(total + df_load_s<kKind>(rp[xrow0 + c]));
+        if (has_res) total = df_round_s<kKind>(total + df_load_s<kKind>(lr0[k]));
         if (hp != nullptr) hp[xrow0 + c] = df_store_s<kKind>(total);
         rv[k] = total;
         sum += total * total;
@@ -501,7 +513,11 @@ __device__ __forceinline__ void draft_dyn_conv_rms_impl(const void* X, const voi
     const int wave = tid >> 5, lane = tid & 31;
     const float wsum = df_wave_sum(sum);
     if (lane == 0) ws[wave] = wsum;
+#if defined(__GFX11__) || defined(__GFX12__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); __builtin_amdgcn_s_barrier(); __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
     __syncthreads();
+#endif
     const float total_sq = (ws[0] + ws[1]) + (ws[2] + ws[3]) + (ws[4] + ws[5]) + (ws[6] + ws[7]);
     const float inv = rsqrtf(total_sq / static_cast<float>(D) + eps);
 
@@ -512,11 +528,10 @@ __device__ __forceinline__ void draft_dyn_conv_rms_impl(const void* X, const voi
         const int c = tid + k * 256;
         if (c >= D) break;
         float val = rv[k] * inv;
-        if (NORM_W != nullptr) val *= NORM_W[c];
+        if (has_nw) val *= lnw[k];
         op[orow + c] = df_store_s<kKind>(val);
     }
 }
-
 }  // namespace
 
 extern "C" {

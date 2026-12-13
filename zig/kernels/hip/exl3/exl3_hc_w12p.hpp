@@ -65,43 +65,43 @@ __device__ __forceinline__ void hc_up_mix_rot_w12p_body(const ArgsT& a) {
 
     for (int s_i = 0; s_i < 4; ++s_i) {
         const int s = s_i ^ xmask;
-        const uint16_t* w_base = a.w_up + static_cast<long long>(s * a.hidden + d0) * a.low;
-        u32x4 rx[2], rw[4];
-        auto fetch = [&](int step) {
-            const int koff = step * kHcW12BK + c8 * 8;
-#pragma unroll
-            for (int q = 0; q < 2; ++q) {
-                const int rloc = min(r0 + 32 * q, cnt - 1);
-                rx[q] = *gl(reinterpret_cast<const u32x4*>(act_base + static_cast<long long>(rloc) * a.low + koff));
-            }
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                rw[q] = *gl(reinterpret_cast<const u32x4*>(w_base + static_cast<long long>(r0 + 32 * q) * a.low + koff));
-            }
-        };
-        auto stash = [&]() {
-#pragma unroll
-            for (int q = 0; q < 2; ++q) *reinterpret_cast<u32x4*>(sm.k.xs + hc_w12_off(r0 + 32 * q, c8)) = rx[q];
-#pragma unroll
-            for (int q = 0; q < 4; ++q) *reinterpret_cast<u32x4*>(sm.k.ws + hc_w12_off(r0 + 32 * q, c8)) = rw[q];
-        };
-
         f32x8 g[2][2] = {{f32x8{}, f32x8{}}, {f32x8{}, f32x8{}}};
-        fetch(0);
-        if (s_i > 0) hc_lds_sync();
-        stash();
-        hc_lds_sync();
-        for (int step = 0; step < steps; ++step) {
-            if (step + 1 < steps) fetch(step + 1);
-            mma_w12_up64_step<true>(sm.k.xs, sm.k.ws, wr, wc, lane, g);
-            if (step + 1 < steps) {
+        {
+            const uint16_t* w_base = a.w_up + static_cast<long long>(s * a.hidden + d0) * a.low;
+            u32x4 rx[2], rw[4];
+            auto fetch = [&](int step) {
+                const int koff = step * kHcW12BK + c8 * 8;
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+                    const int rloc = min(r0 + 32 * q, cnt - 1);
+                    rx[q] = *gl(reinterpret_cast<const u32x4*>(act_base + static_cast<long long>(rloc) * a.low + koff));
+                }
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    rw[q] = *gl(reinterpret_cast<const u32x4*>(w_base + static_cast<long long>(r0 + 32 * q) * a.low + koff));
+                }
+            };
+            auto stash = [&]() {
+#pragma unroll
+                for (int q = 0; q < 2; ++q) *reinterpret_cast<u32x4*>(sm.k.xs + hc_w12_off(r0 + 32 * q, c8)) = rx[q];
+#pragma unroll
+                for (int q = 0; q < 4; ++q) *reinterpret_cast<u32x4*>(sm.k.ws + hc_w12_off(r0 + 32 * q, c8)) = rw[q];
+            };
+
+            fetch(0);
+            if (s_i > 0) hc_lds_sync();
+            stash();
+            hc_lds_sync();
+            for (int step = 0; step + 1 < steps; ++step) {
+                fetch(step + 1);
+                mma_w12_up64_step<true>(sm.k.xs, sm.k.ws, wr, wc, lane, g);
                 hc_lds_sync();
                 stash();
                 hc_lds_sync();
             }
         }
 
-        // Issue all 4 transposed h loads upfront for maximum memory-level parallelism.
+        // rx/rw are out of scope (24 VGPRs freed): overlap all 4 transposed h DRAM loads with the peeled final step.
         const uint16_t* h_s = uniform_ptr(h_base + static_cast<long long>(s) * h_ss + d0 + wc * 32);
         u32x4 ph[2][2];
 #pragma unroll
@@ -111,6 +111,8 @@ __device__ __forceinline__ void hc_up_mix_rot_w12p_body(const ArgsT& a) {
             ph[i][0] = hc_load_tr_b128(hr);
             ph[i][1] = hc_load_tr_b128(hr + 16);
         }
+        __builtin_amdgcn_sched_barrier(0);
+        if (steps > 0) mma_w12_up64_step<true>(sm.k.xs, sm.k.ws, wr, wc, lane, g);
         const float sc_j[2] = {
             do_norm ? a.scale[s * a.hidden + d0 + wc * 32 + c] : 1.f,
             do_norm ? a.scale[s * a.hidden + d0 + wc * 32 + 16 + c] : 1.f,
@@ -186,7 +188,7 @@ __device__ __forceinline__ void hc_up_mix_rot_w12p_body(const ArgsT& a) {
     hc_up_epi16_1pass<Fp8Out>(sm.epi16, a, mix, m0, d0, cnt, wave, wr, wc, lane);
 }
 
-// Prefill gfx12 1x-h-read BN=256 BK=64 direct-W HC down+gates (16 KiB dbl-buf xs, 189 VGPRs, 0 spills, bit-exact).
+// Prefill gfx12 1x-h-read BN=256 BK=64 LDS-staged-W (2x128 N-halves, 24 KiB LDS, 0 spills, bit-exact) HC down+gates.
 __device__ __forceinline__ void hc_down_gates_w12p_body(const Exl3HcDownArgs& a) {
     constexpr int BM = 64, BN = 256, TN = 4;
     const int bx = static_cast<int>(blockIdx.x);
@@ -197,7 +199,8 @@ __device__ __forceinline__ void hc_down_gates_w12p_body(const Exl3HcDownArgs& a)
     const int cnt = min(BM, rows_end - m0);
     if (cnt <= 0 || n0 >= a.low) return;
 
-    __shared__ __attribute__((aligned(16))) uint16_t xs[2][BM * kHcW12BK];
+    __shared__ __attribute__((aligned(16))) uint16_t xs[BM * kHcW12BK];
+    __shared__ __attribute__((aligned(16))) uint16_t ws[128 * kHcW12BK];
 
     const int tid = threadIdx.x;
     const int wave = uniform_i32(tid >> 5);
@@ -214,26 +217,27 @@ __device__ __forceinline__ void hc_down_gates_w12p_body(const Exl3HcDownArgs& a)
     const int r0 = tid >> 3, c8 = tid & 7;
     const int rloc0 = min(r0, cnt - 1), rloc1 = min(r0 + 32, cnt - 1);
     const uint16_t* h_base = uniform_ptr(static_cast<const uint16_t*>(a.h));
-
-    const int arow = wr * 32 + (lane & 15);
-    const int bcol = n0 + wc * (16 * TN) + (lane & 15);
     const int kc_half = lane >> 4;
-    const uint16_t* w_row[TN] = {
-        a.w + static_cast<long long>(min(bcol + 0, a.low - 1)) * W + kc_half * 8,
-        a.w + static_cast<long long>(min(bcol + 16, a.low - 1)) * W + kc_half * 8,
-        a.w + static_cast<long long>(min(bcol + 32, a.low - 1)) * W + kc_half * 8,
-        a.w + static_cast<long long>(min(bcol + 48, a.low - 1)) * W + kc_half * 8,
-    };
     const uint16_t* wi_row = a.w + static_cast<long long>(a.low + min(lane & 15, a.streams - 1)) * W + kc_half * 8;
 
-    f32x8 acc[2][TN];
-#pragma unroll
-    for (int i = 0; i < 2; ++i)
-#pragma unroll
-        for (int j = 0; j < TN; ++j) acc[i][j] = f32x8{};
+    // Coalesced 128B full-cacheline row bases for w half 0 (n0+0..127) and half 1 (n0+128..255).
+    const uint16_t* w0_base[4] = {
+        a.w + static_cast<long long>(min(n0 + r0 + 0, a.low - 1)) * W + c8 * 8,
+        a.w + static_cast<long long>(min(n0 + r0 + 32, a.low - 1)) * W + c8 * 8,
+        a.w + static_cast<long long>(min(n0 + r0 + 64, a.low - 1)) * W + c8 * 8,
+        a.w + static_cast<long long>(min(n0 + r0 + 96, a.low - 1)) * W + c8 * 8,
+    };
+    const uint16_t* w1_base[4] = {
+        a.w + static_cast<long long>(min(n0 + 128 + r0 + 0, a.low - 1)) * W + c8 * 8,
+        a.w + static_cast<long long>(min(n0 + 128 + r0 + 32, a.low - 1)) * W + c8 * 8,
+        a.w + static_cast<long long>(min(n0 + 128 + r0 + 64, a.low - 1)) * W + c8 * 8,
+        a.w + static_cast<long long>(min(n0 + 128 + r0 + 96, a.low - 1)) * W + c8 * 8,
+    };
+
+    f32x8 acc0[2][2] = {{f32x8{}, f32x8{}}, {f32x8{}, f32x8{}}};
+    f32x8 acc1[2][2] = {{f32x8{}, f32x8{}}, {f32x8{}, f32x8{}}};
     f32x8 inj_acc = f32x8{};
 
-    int buf = 0;
     for (int st = 0; st < a.streams; ++st) {
         float rv[2] = {1.f, 1.f};
         if (do_norm) {
@@ -252,7 +256,7 @@ __device__ __forceinline__ void hc_down_gates_w12p_body(const Exl3HcDownArgs& a)
         const uint16_t* h_st = uniform_ptr(h_base + static_cast<long long>(st) * h_ss);
         const uint16_t* xsrc0 = h_st + static_cast<long long>(m0 + rloc0) * h_rs + c8 * 8;
         const uint16_t* xsrc1 = h_st + static_cast<long long>(m0 + rloc1) * h_rs + c8 * 8;
-        u32x4 rx[2];
+        u32x4 rx[2], rw[4], bi_cur[4];
         f32x4 sc0 = f32x4{1.f, 1.f, 1.f, 1.f}, sc1 = f32x4{1.f, 1.f, 1.f, 1.f};
 
         auto fetch_x = [&](int step) {
@@ -265,71 +269,70 @@ __device__ __forceinline__ void hc_down_gates_w12p_body(const Exl3HcDownArgs& a)
                 sc1 = *gl(reinterpret_cast<const f32x4*>(a.scale + col + 4));
             }
         };
-        auto stash_x = [&](int b) {
-            *reinterpret_cast<u32x4*>(xs[b] + hc_w12_off(r0, c8)) =
+        auto fetch_w0 = [&](int step) {
+            const int wk = col_st + step * kHcW12BK;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) rw[q] = *gl(reinterpret_cast<const u32x4*>(w0_base[q] + wk));
+        };
+        auto fetch_w1 = [&](int step) {
+            const int wk = col_st + step * kHcW12BK;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) rw[q] = *gl(reinterpret_cast<const u32x4*>(w1_base[q] + wk));
+        };
+        auto stash_x = [&]() {
+            *reinterpret_cast<u32x4*>(xs + hc_w12_off(r0, c8)) =
                 cvt_raw8_to_w<true>(rx[0], a.kind, rv[0], sc0, sc1, do_norm);
-            *reinterpret_cast<u32x4*>(xs[b] + hc_w12_off(r0 + 32, c8)) =
+            *reinterpret_cast<u32x4*>(xs + hc_w12_off(r0 + 32, c8)) =
                 cvt_raw8_to_w<true>(rx[1], a.kind, rv[1], sc0, sc1, do_norm);
+        };
+        auto stash_w = [&]() {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) *reinterpret_cast<u32x4*>(ws + hc_w12_off(r0 + 32 * q, c8)) = rw[q];
         };
 
         fetch_x(0);
-        stash_x(buf);
+        fetch_w0(0);
+        if (st > 0) hc_lds_sync();
+        stash_x();
+        stash_w();
         hc_lds_sync();
 
         for (int step = 0; step < steps_per_s; ++step) {
-            const int cur_b = buf;
-            const int nxt_b = buf ^ 1;
-            if (step + 1 < steps_per_s) fetch_x(step + 1);
-
-            const int wk_base = col_st + step * kHcW12BK;
-            u32x4 bw_cur[TN], bwi_cur = u32x4{0, 0, 0, 0};
+            if (has_inj) {
+                const int wk_base = col_st + step * kHcW12BK;
 #pragma unroll
-            for (int j = 0; j < TN; ++j) bw_cur[j] = *gl(reinterpret_cast<const u32x4*>(w_row[j] + wk_base));
-            if (has_inj) bwi_cur = *gl(reinterpret_cast<const u32x4*>(wi_row + wk_base));
-
-#pragma unroll
-            for (int kk = 0; kk < 4; ++kk) {
-                u32x4 bw_nxt[TN], bwi_nxt = u32x4{0, 0, 0, 0};
-                if (kk + 1 < 4) {
-                    const int wk_n = wk_base + (kk + 1) * 16;
-#pragma unroll
-                    for (int j = 0; j < TN; ++j) bw_nxt[j] = *gl(reinterpret_cast<const u32x4*>(w_row[j] + wk_n));
-                    if (has_inj) bwi_nxt = *gl(reinterpret_cast<const u32x4*>(wi_row + wk_n));
-                }
-                const int kc = kk * 2 + kc_half;
-                const f16x8 a0 = *reinterpret_cast<const f16x8*>(xs[cur_b] + hc_w12_off(arow, kc));
-                const f16x8 a1 = *reinterpret_cast<const f16x8*>(xs[cur_b] + hc_w12_off(arow + 16, kc));
-#pragma unroll
-                for (int j = 0; j < TN; ++j) {
-                    const f16x8 bj = *reinterpret_cast<const f16x8*>(&bw_cur[j]);
-                    acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a0, bj, acc[0][j]);
-                    acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a1, bj, acc[1][j]);
-                }
-                if (has_inj) {
-                    const f16x8 bi = *reinterpret_cast<const f16x8*>(&bwi_cur);
-                    inj_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12((wc == 0) ? a0 : a1, bi, inj_acc);
-                }
-                if (kk + 1 < 4) {
-#pragma unroll
-                    for (int j = 0; j < TN; ++j) bw_cur[j] = bw_nxt[j];
-                    bwi_cur = bwi_nxt;
-                }
+                for (int kk = 0; kk < 4; ++kk)
+                    bi_cur[kk] = *gl(reinterpret_cast<const u32x4*>(wi_row + wk_base + kk * 16));
             }
+            fetch_w1(step);
+            mma_w12_down_step<true, 2>(xs, ws, bi_cur, wr, wc, lane, has_inj, acc0, inj_acc);
+            hc_lds_sync();
+            stash_w();
+            hc_lds_sync();
 
             if (step + 1 < steps_per_s) {
-                stash_x(nxt_b);
+                fetch_x(step + 1);
+                fetch_w0(step + 1);
+            }
+            mma_w12_down_step<true, 2>(xs, ws, bi_cur, wr, wc, lane, false, acc1, inj_acc);
+            if (step + 1 < steps_per_s) {
                 hc_lds_sync();
-                buf = nxt_b;
+                stash_x();
+                stash_w();
+                hc_lds_sync();
             }
         }
-        buf ^= 1;
     }
 
+    f32x8 acc[2][TN] = {
+        {acc0[0][0], acc0[0][1], acc1[0][0], acc1[0][1]},
+        {acc0[1][0], acc0[1][1], acc1[1][0], acc1[1][1]},
+    };
     const int h = lane >> 4, c = lane & 15;
     const float inv_s = 1.f / static_cast<float>(a.streams);
 #pragma unroll
     for (int j = 0; j < TN; ++j) {
-        const int col = n0 + wc * (16 * TN) + 16 * j + c;
+        const int col = n0 + ((j >= 2) ? 128 : 0) + wc * 32 + 16 * (j & 1) + c;
 #pragma unroll
         for (int i = 0; i < 2; ++i) hc_down_emit_low<true>(a, m0, cnt, wr * 32 + 16 * i + 8 * h, col, inv_s, acc[i][j]);
     }

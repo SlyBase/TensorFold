@@ -307,7 +307,67 @@ __device__ __forceinline__ void w4a8_moe_rot_in_r2_body(const Exl3W4A8MoeRotInAr
     const long long e_off = static_cast<long long>(e) * a.K;
     const bool has_u = (a.xu_q != nullptr);
 
-    if (n_kb <= 16) {
+    if (a.K == 2048 && a.x_kind == 2) {
+        for (int idx = tid; idx < 256; idx += 256) {
+            *reinterpret_cast<u32x4*>(s_suh[0] + idx * 8) = *gl(reinterpret_cast<const u32x4*>(a.suh_g + e_off) + idx);
+            if (has_u) *reinterpret_cast<u32x4*>(s_suh[1] + idx * 8) = *gl(reinterpret_cast<const u32x4*>(a.suh_u + e_off) + idx);
+        }
+        lds_barrier();
+
+        const int r_step = static_cast<int>(gridDim.x) * 8;
+        for (int r = static_cast<int>(blockIdx.x) * 8 + wave; r < cnt; r += r_step) {
+            const int p_idx = a.members[first + r];
+            const int tok = a.x_div > 1 ? (p_idx / a.x_div) : p_idx;
+            const uint16_t* xb = static_cast<const uint16_t*>(a.x) + static_cast<long long>(tok) * 2048;
+            const long long dst = static_cast<long long>(first + r) * 2048;
+            u32x2 rx[16];
+#pragma unroll
+            for (int kb = 0; kb < 16; ++kb) rx[kb] = *gl(reinterpret_cast<const u32x2*>(xb + kb * 128 + 4 * lane));
+            const int n_mat = has_u ? 2 : 1;
+#pragma nounroll
+            for (int mat = 0; mat < n_mat; ++mat) {
+                const __half* suh_lds = s_suh[mat];
+                int8_t* xq = (mat == 0) ? a.xg_q : a.xu_q;
+                float* xsc = (mat == 0) ? a.xg_scale : a.xu_scale;
+                float* xsm = (mat == 0) ? a.xg_sum : a.xu_sum;
+                float reg[16][4], mg = 0.f;
+#pragma unroll
+                for (int kb = 0; kb < 16; ++kb) {
+                    const int col = kb * 128 + 4 * lane;
+                    float sv[4];
+                    load4_lds_f16(suh_lds, col, sv);
+                    float v[4] = {
+                        __uint_as_float((rx[kb][0] & 0xffffu) << 16) * sv[0],
+                        __uint_as_float(rx[kb][0] & 0xffff0000u) * sv[1],
+                        __uint_as_float((rx[kb][1] & 0xffffu) << 16) * sv[2],
+                        __uint_as_float(rx[kb][1] & 0xffff0000u) * sv[3],
+                    };
+                    fwht128(v, lane);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        reg[kb][j] = v[j] * kHadScale;
+                        mg = fmaxf(mg, fabsf(reg[kb][j]));
+                    }
+                }
+                const float am = wave_max_f32(mg);
+                const float sc = am > 0.f ? (am * (1.f / 127.f)) : 0.f;
+                const float inv = am > 0.f ? (127.f / am) : 0.f;
+                int qs = 0;
+#pragma unroll
+                for (int kb = 0; kb < 16; ++kb) {
+                    const long long col = static_cast<long long>(kb) * 128 + 4 * lane;
+                    __builtin_nontemporal_store(quant4_i8(reg[kb], inv, qs),
+                                                reinterpret_cast<uint32_t*>(xq + dst + col));
+                }
+                if (xsm != nullptr) {
+                    qs = wave_sum_i32(qs);
+                    if (lane == 0) { xsc[first + r] = sc; xsm[first + r] = sc * static_cast<float>(qs); }
+                } else if (lane == 0) {
+                    xsc[first + r] = sc;
+                }
+            }
+        }
+    } else if (n_kb <= 16) {
         const int pair_id = wave >> 1, sub_w = wave & 1;
         const int n_v4 = a.K >> 3;
         for (int idx = tid; idx < n_v4; idx += 256) {

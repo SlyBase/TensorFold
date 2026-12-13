@@ -77,7 +77,6 @@ pub fn run(d: anytype, items: []const dr.Absorb) !void {
         try context.absorbPositions(s.put, @alignCast(pos[pos_off..][0..s.n]));
         pos_off += s.n;
     }
-    try hip.raw.upload(d.scalars_dev, l.absorb, d.scalars.bytes[l.absorb..][0 .. 4 * total_rows], d.e.stream.handle);
     d.queued = true;
     const max_pass = @import("draft.zig").absorb_rows;
     var first: usize = 0;
@@ -85,7 +84,7 @@ pub fn run(d: anytype, items: []const dr.Absorb) !void {
     var pass_pos0: usize = 0;
     for (segs, 0..) |*s, i| {
         if (pass_rows + s.n > max_pass) {
-            try pass(d, segs[first..i], pass_rows, d.scalars_dev.base() + l.absorb + 4 * pass_pos0);
+            try pass(d, segs[first..i], pass_rows, d.scalars_dev + l.absorb + 4 * pass_pos0);
             pass_pos0 += pass_rows;
             first = i;
             pass_rows = 0;
@@ -93,7 +92,7 @@ pub fn run(d: anytype, items: []const dr.Absorb) !void {
         s.row0 = pass_rows;
         pass_rows += s.n;
     }
-    if (pass_rows > 0) try pass(d, segs[first..], pass_rows, d.scalars_dev.base() + l.absorb + 4 * pass_pos0);
+    if (pass_rows > 0) try pass(d, segs[first..], pass_rows, d.scalars_dev + l.absorb + 4 * pass_pos0);
     for (segs) |s| context.close(s.ctx, .{ .start = s.put, .n = s.n }, d.c.window);
 }
 
@@ -118,8 +117,6 @@ pub fn timePass(d: anytype, ctxs: []const *Ctx, n_per: usize) !void {
     const per: usize = @max(@as(usize, 1), rows / ctxs.len);
     const total: usize = @min(max_pass, ctxs.len * per);
     const l = d.layout;
-    const pos_bytes = d.scalars.bytes[l.absorb..][0 .. 4 * total];
-    try hip.raw.upload(d.scalars_dev, l.absorb, pos_bytes, d.e.stream.handle);
     var segs_buf: [64]Seg = undefined;
     var used: usize = 0;
     var count: usize = 0;
@@ -129,7 +126,7 @@ pub fn timePass(d: anytype, ctxs: []const *Ctx, n_per: usize) !void {
         used += per;
         count += 1;
     }
-    try pass(d, segs_buf[0..count], used, d.scalars_dev.base() + l.absorb);
+    try pass(d, segs_buf[0..count], used, d.scalars_dev + l.absorb);
 }
 
 /// One batched absorb pass over `rows` rows across `segs`: shared fc/norm/k/v/qkRope, per-seg gather and ringPut.

@@ -188,10 +188,10 @@ pub const Rows = struct {
             .scales = scales,
             .biases = biases,
             .per = (ids.len + parts - 1) / parts,
-            .warm = !bulk,
+            .warm = !bulk and !w.resident,
         };
-        // Large prefill gathers always fan out across parked workers; small warm decode gathers stay on the caller.
-        const p = if (w.pool != null and (bulk or w.cold(r, ids))) w.pool else null;
+        // Large prefill gathers always fan out across parked workers; small warm/resident decode gathers stay inline.
+        const p = if (w.pool != null and (bulk or (!w.resident and w.cold(r, ids)))) w.pool else null;
         const run = p orelse {
             for (0..parts) |i| try call.part(i);
             return;
@@ -204,6 +204,7 @@ pub const Rows = struct {
 pub const Workers = struct {
     pool: ?*pool.Pool = null,
     warmer: host_pages.Warmer = .{},
+    resident: bool = false,
 
     /// Whether a row of `ids` holds a page no gather asked for yet (a warm gather copies alone, waking no worker).
     pub fn cold(w: *Workers, r: *const Rows, ids: []const u32) bool {

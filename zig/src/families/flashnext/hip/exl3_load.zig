@@ -33,19 +33,15 @@ const Loader = struct {
     hc_mode: hip.policy.HcI8,
     /// Pack GFX12 BF16 WMMA HC int8 weights into coalesced fragment order in-place (0 extra VRAM).
     pack_w12: bool,
-
     fn named(l: *const Loader, stem: []const u8, name: []const u8) ![]const u8 {
         return std.fmt.allocPrint(l.a, "{s}.{s}", .{ stem, name });
     }
-
     fn weight(l: *const Loader, stem: []const u8, name: []const u8) ![]const u8 {
         return std.fmt.allocPrint(l.a, "{s}.{s}.weight", .{ stem, name });
     }
-
     fn put(l: *const Loader, t: Tensor) !u64 {
         return (try l.up.uploader().tensor(t)).ptr;
     }
-
     /// The matrix `stem`: mul1 (0x83DCD12D) or EXL3-INT8 mul24 (0x00DCD12D) codebook, whole-bit tiles, no bias.
     fn stored(l: *const Loader, stem: []const u8) !Stored {
         const mul1 = try l.named(stem, "mul1");
@@ -78,19 +74,14 @@ const Loader = struct {
         if (suh.dtype != .f16 or suh.numel() != k or svh.dtype != .f16 or svh.numel() != n) return error.UnexpectedExl3Tensor;
         return .{ .trellis = tr, .suh = suh, .svh = svh, .halves = halves, .n = n, .k = k, .mul24 = mul24 };
     }
-
-    /// The trellis matrix `stem` on the device.
-    fn exl3(l: *const Loader, stem: []const u8) !Projection {
+    fn exl3Mode(l: *const Loader, stem: []const u8, pack: bool) !Projection {
         const m = try l.stored(stem);
-        return .{ .n = @intCast(m.n), .k = @intCast(m.k), .exl3 = .{
-            .trellis = try l.put(m.trellis),
-            .suh = try l.put(m.suh),
-            .svh = try l.put(m.svh),
-            .halves = m.halves,
-            .mul24 = m.mul24,
-        } };
+        const pk = try @import("exl3_load_pack.zig").packBytes(l.a, m.trellis.bytes, m.k, m.n, m.halves, pack and (m.mul24 or m.halves == 12 or m.halves == 16));
+        return .{ .n = @intCast(m.n), .k = @intCast(m.k), .exl3 = .{ .trellis = try l.put(flat(pk.data)), .suh = try l.put(m.suh), .svh = try l.put(m.svh), .halves = m.halves, .mul24 = m.mul24, .packed_nb = pk.packed_nb } };
     }
-
+    fn exl3(l: *const Loader, stem: []const u8) !Projection {
+        return l.exl3Mode(stem, true);
+    }
     /// Routed stack [0..count) + shared expert [count] sharing combined suh/svh + per-expert pointer/width tables.
     fn stackWithShared(l: *const Loader, layer_stem: []const u8, which: []const u8, shared_name: []const u8, count: usize) !struct {
         routed: Projection,
@@ -106,24 +97,24 @@ const Loader = struct {
         if (sh.k != first.k or sh.n != first.n) return error.UnexpectedExl3Tensor;
         const tw = first.trellis.bytes.len;
         const e_tot = count + 1;
-        const words = try l.a.alloc(u8, count * tw);
+        const pack_r = first.mul24 and quant.exl3.canPackMul24Nb(first.k, first.n, first.halves);
+        const words = try l.a.alignedAlloc(u8, .@"4", count * tw);
         const suh = try l.a.alloc(u8, e_tot * first.k * 2);
         const svh = try l.a.alloc(u8, e_tot * first.n * 2);
         for (0..count) |e| {
             const m = if (e == 0) first else try l.stored(try tensors.expert(&buf, layer_stem, e, which));
             if (m.halves != first.halves or m.k != first.k or m.n != first.n or m.mul24 != first.mul24) return error.UnevenExl3Experts;
-            @memcpy(words[e * tw ..][0..tw], m.trellis.bytes);
+            @import("exl3_load_pack.zig").copyExpert(words[e * tw ..][0..tw], m.trellis.bytes, first.k, first.n, first.halves, pack_r);
             @memcpy(suh[e * first.k * 2 ..][0 .. first.k * 2], m.suh.bytes);
             @memcpy(svh[e * first.n * 2 ..][0 .. first.n * 2], m.svh.bytes);
         }
         @memcpy(suh[count * first.k * 2 ..][0 .. first.k * 2], sh.suh.bytes);
         @memcpy(svh[count * first.n * 2 ..][0 .. first.n * 2], sh.svh.bytes);
-
         const routed_words = try l.put(flat(words));
-        const shared_words = try l.put(sh.trellis);
+        const sh_pk = try @import("exl3_load_pack.zig").packBytes(l.a, sh.trellis.bytes, sh.k, sh.n, sh.halves, sh.mul24);
+        const shared_words = try l.put(flat(sh_pk.data));
         const suh_dev = try l.put(flat(suh));
         const svh_dev = try l.put(flat(svh));
-
         const tps = try l.a.alloc(u64, e_tot);
         const k2s = try l.a.alloc(i32, e_tot);
         for (0..count) |e| {
@@ -132,7 +123,6 @@ const Loader = struct {
         }
         tps[count] = shared_words;
         k2s[count] = sh.halves;
-
         return .{
             .routed = .{ .n = @intCast(first.n), .k = @intCast(first.k), .exl3 = .{
                 .trellis = routed_words,
@@ -141,6 +131,7 @@ const Loader = struct {
                 .halves = first.halves,
                 .experts = @intCast(count),
                 .mul24 = first.mul24,
+                .packed_nb = pack_r,
             } },
             .shared = .{ .n = @intCast(sh.n), .k = @intCast(sh.k), .exl3 = .{
                 .trellis = shared_words,
@@ -149,6 +140,7 @@ const Loader = struct {
                 .halves = sh.halves,
                 .experts = 1,
                 .mul24 = sh.mul24,
+                .packed_nb = sh_pk.packed_nb,
             } },
             .tp = try l.put(flat(std.mem.sliceAsBytes(tps))),
             .k2 = try l.put(flat(std.mem.sliceAsBytes(k2s))),
@@ -156,7 +148,6 @@ const Loader = struct {
             .svh = svh_dev,
         };
     }
-
     /// Exact IEEE-754 round-to-nearest-even to [-127, 127], matching HIP `__float2int_rn`.
     fn rneI8(x: f32) i8 {
         const c = std.math.clamp(x, -127.0, 127.0);
@@ -164,9 +155,7 @@ const Loader = struct {
         const r = if (c >= 0.0) (c + magic) - magic else (c - magic) + magic;
         return @intFromFloat(r);
     }
-
-    const PackMode = enum { row_major, w12_down, w12_up };
-
+    const PackMode = enum { row_major, w12_down, w12_up, w12_col };
     /// Quantizes row-major fp16 [rows, K] into per-128-block symmetric INT8 [-127..127] + FP32 scales on the device.
     fn quantF16I8(l: *const Loader, t: Tensor, pack: PackMode) !struct { q: u64, sc: u64 } {
         const rows = t.shape[0];
@@ -198,9 +187,9 @@ const Loader = struct {
                 hip.exl3.hc_plain.packDownW12(q_buf, dst, rows);
                 break :blk dst;
             },
-            .w12_up => blk: {
+            .w12_up, .w12_col => blk: {
                 const dst = try l.a.alloc(u8, q_buf.len);
-                hip.exl3.hc_plain.packUpW12(q_buf, dst);
+                if (pack == .w12_up) hip.exl3.hc_plain.packUpW12(q_buf, dst) else hip.exl3.hc_plain.packColW12(q_buf, dst, rows, k);
                 break :blk dst;
             },
         };
@@ -485,11 +474,16 @@ const Loader = struct {
         };
     }
 
-    fn ple(l: *const Loader, base: []const u8, index: usize) !model.Ple {
+    fn ple(l: *const Loader, base: []const u8, index: usize, allow_w12: bool) !model.Ple {
         const t = tensors.ple;
         const kv_t = try l.plainTensor(try l.weight(base, t.key), try l.weight(base, t.value));
+        const kv_w12 = allow_w12 and l.hc_mode != .off and l.pack_w12 and kv_t.shape[0] % 16 == 0 and kv_t.shape[1] % 256 == 0;
+        const qi = if (l.hc_mode != .off) try l.quantF16I8(kv_t, if (kv_w12) .w12_col else .row_major) else null;
         return .{
             .layer = index,
+            .kv_q = if (qi) |v| v.q else 0,
+            .kv_sc = if (qi) |v| v.sc else 0,
+            .kv_w12 = kv_w12,
             .kv = .{ .n = @intCast(kv_t.shape[0]), .k = @intCast(kv_t.shape[1]), .handle = .{ .dense = .{ .weight = try l.put(kv_t), .dtype = .f16 } } },
             .key_scale = try l.scale(try l.named(base, t.norm_key)),
             .query_scale = try l.scale(try l.named(base, t.norm_query)),
@@ -540,7 +534,9 @@ pub fn load(gpa: Allocator, d: *const hip.Runtime, ck: *core.checkpoint.Checkpoi
         if (c.ple[i]) direct.mapped() else try direct.enter(here, next);
         const base = try tensors.layerIn(&buf, stems, i);
         w.layers[i] = try l.layer(base, c, try c.kind(i));
-        if (c.ple[i]) ple = try l.ple(base, i);
+        if (c.ple[i]) {
+            ple = try l.ple(base, i, true);
+        }
     }
     direct.mapped();
     _ = arena.reset(.retain_capacity);
@@ -566,7 +562,7 @@ pub fn load(gpa: Allocator, d: *const hip.Runtime, ck: *core.checkpoint.Checkpoi
         }
         break :blk try l.put(flat(std.mem.sliceAsBytes(out_u16)));
     };
-    const head = try l.exl3(stems.lm_head);
+    const head = try l.exl3Mode(stems.lm_head, false);
     if (head.n != c.vocab or head.k != c.hidden) return error.UnexpectedExl3Tensor;
     const table: quant.Handle = .{ .dense = .{ .weight = embed_ptr, .dtype = .bf16 } };
     w.model = .{

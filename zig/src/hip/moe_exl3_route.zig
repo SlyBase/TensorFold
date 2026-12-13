@@ -56,9 +56,7 @@ pub const AccHcCtx = struct {
 /// L3-pinned nb-sliced int32 atomic moe_down interleaved with slim HC combine (zeroes acc once, reuses across slices).
 pub fn downCombineAccHc(
     o: Ops,
-    halves: u32,
-    trellis: u64,
-    svh: u64,
+    hd: @import("core").quant.exl3.Matrix,
     xd_q: u64,
     xd_sc: u64,
     xd_sm: u64,
@@ -80,13 +78,13 @@ pub fn downCombineAccHc(
     const ovf_log = base + slab.log_off;
     const ovf_row = base + slab.row_off;
     const ovf_count = base + slab.count_off;
-    const dn_st = exl3_launch.stored(0, halves, d);
-    const dn_se = exl3_launch.expertWords(halves, w, d);
-    _ = try w4a8_rot.moeDownCombineI32SubMs(o.l, halves, .{
+    const dn_st = @import("ops/exl3.zig").storedMatrix(hd, w, d);
+    const dn_se = exl3_launch.expertWords(hd.halves, w, d);
+    _ = try w4a8_rot.moeDownCombineI32SubMs(o.l, hd.halves, .{
         .xd_q = xd_q,
         .xd_scale = xd_sc,
         .xd_sum = xd_sm,
-        .td_base = trellis,
+        .td_base = hd.trellis,
         .td_ptrs = 0,
         .stride_e = @intCast(dn_se),
         .stride_k = @intCast(dn_st.stride_k),
@@ -95,7 +93,7 @@ pub fn downCombineAccHc(
         .item_count = item_count,
         .members = members,
         .wts = ctx.wts,
-        .svh_d = svh,
+        .svh_d = hd.svh,
         .acc = acc,
         .ovf_log = ovf_log,
         .ovf_row = ovf_row,

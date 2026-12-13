@@ -345,7 +345,7 @@ pub fn moeRotIn(l: *const Launcher, args: MoeRotInArgs, item_slice: usize, s: S)
         return invalid("exl3 w4a8 moe_rot_in");
     var a: Args = .{};
     try a.add(args);
-    try l.go(l.exl3_w4a8.moe_rot_in, dim(8, item_slice, 1), dim(256, 1, 1), 0, s, &a);
+    try l.go(l.exl3_w4a8.moe_rot_in, dim(4, item_slice, 1), dim(256, 1, 1), 0, s, &a);
 }
 
 pub fn moeRotInSubMs(l: *const Launcher, args: MoeRotInArgs, max_items: usize, pairs: usize, s: S) Error!usize {

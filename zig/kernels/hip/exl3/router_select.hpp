@@ -12,6 +12,16 @@ struct RouterSelectSm {
     __attribute__((aligned(8))) uint32_t mask[257][NWORDS];
     uint32_t active_bits[9];
     int xcnt;
+    int tot_active;
+};
+
+template <>
+struct RouterSelectSm<18> {
+    __attribute__((aligned(8))) uint32_t row_mask[256][2];
+    __attribute__((aligned(8))) uint8_t row_pick[64][8];
+    uint32_t active_bits[9];
+    int xcnt;
+    int tot_active;
 };
 
 __device__ __forceinline__ float rt_readlane(float v, int lane) {
@@ -67,17 +77,23 @@ __device__ __forceinline__ void router_select_group_fast(
     const int slots = top_k + include_shared;
     const int E_tot = E + include_shared;
 
-    for (int e = tid; e < E_tot; e += THREADS) {
-        if constexpr (NWORDS == 2) {
-            *reinterpret_cast<uint64_t*>(&sm.mask[e][0]) = 0ull;
-        } else {
-#pragma unroll
-            for (int w = 0; w < NWORDS; ++w) sm.mask[e][w] = 0u;
+    if constexpr (NWORDS == 18) {
+        for (int e = tid; e < 256; e += THREADS) {
+            *reinterpret_cast<uint64_t*>(&sm.row_mask[e][0]) = 0ull;
+        }
+    } else {
+        const int nwords = (NWORDS == 2) ? 2 : min(NWORDS, (M * slots + 31) >> 5);
+        for (int e = tid; e < E_tot; e += THREADS) {
+            if constexpr (NWORDS == 2) {
+                *reinterpret_cast<uint64_t*>(&sm.mask[e][0]) = 0ull;
+            } else {
+                for (int w = 0; w < nwords; ++w) sm.mask[e][w] = 0u;
+            }
         }
     }
     if (tid < 9) sm.active_bits[tid] = 0u;
     if (tid == 0) sm.xcnt = 0;
-    __syncthreads();
+    lds_barrier();
 
     for (int row = wave; row < M; row += kWaves) {
         const float* row_l = logits + (long long)row * (E + 1);
@@ -120,7 +136,12 @@ __device__ __forceinline__ void router_select_group_fast(
                 const int q = row * slots + lane;
                 pick[q] = my_idx;
                 wts[q] = round_bf16(my_ev / total);
-                atomicOr(&sm.mask[my_idx][q >> 5], 1u << (q & 31));
+                if constexpr (NWORDS == 18) {
+                    sm.row_pick[row][lane] = static_cast<uint8_t>(my_idx);
+                    atomicOr(&sm.row_mask[my_idx][row >> 5], 1u << (row & 31));
+                } else {
+                    atomicOr(&sm.mask[my_idx][q >> 5], 1u << (q & 31));
+                }
                 atomicOr(&sm.active_bits[my_idx >> 5], 1u << (my_idx & 31));
             }
         } else {
@@ -152,7 +173,12 @@ __device__ __forceinline__ void router_select_group_fast(
                 const int q = row * slots + lane;
                 pick[q] = my_idx;
                 wts[q] = round_bf16(my_ev / total);
-                atomicOr(&sm.mask[my_idx][q >> 5], 1u << (q & 31));
+                if constexpr (NWORDS == 18) {
+                    sm.row_pick[row][lane] = static_cast<uint8_t>(my_idx);
+                    atomicOr(&sm.row_mask[my_idx][row >> 5], 1u << (row & 31));
+                } else {
+                    atomicOr(&sm.mask[my_idx][q >> 5], 1u << (q & 31));
+                }
                 atomicOr(&sm.active_bits[my_idx >> 5], 1u << (my_idx & 31));
             }
         }
@@ -161,20 +187,24 @@ __device__ __forceinline__ void router_select_group_fast(
             const int q = row * slots + top_k;
             pick[q] = E;
             wts[q] = round_bf16(1.f / (1.f + expf(-gate)));
-            atomicOr(&sm.mask[E][q >> 5], 1u << (q & 31));
+            if constexpr (NWORDS != 18) {
+                atomicOr(&sm.mask[E][q >> 5], 1u << (q & 31));
+            }
             atomicOr(&sm.active_bits[E >> 5], 1u << (E & 31));
         }
     }
-    __syncthreads();
+    lds_barrier();
 
     if (tid == 0) {
         int tot = 0;
 #pragma unroll
         for (int w = 0; w < 9; ++w) tot += __popc(sm.active_bits[w]);
         ucount[0] = tot;
+        sm.tot_active = tot;
     }
+    lds_barrier();
 
-    for (int e = tid; e < E_tot; e += THREADS) {
+    for (int e = tid; e < E; e += THREADS) {
         const int bw = e >> 5;
         const uint32_t abw = sm.active_bits[bw];
         const uint32_t bit = 1u << (e & 31);
@@ -182,7 +212,34 @@ __device__ __forceinline__ void router_select_group_fast(
             int place = __popc(abw & (bit - 1u));
             for (int w = 0; w < bw; ++w) place += __popc(sm.active_bits[w]);
             uids[place] = e;
-            if (maxm == 4 && NWORDS == 2 && (reinterpret_cast<uintptr_t>(members) & 15u) == 0u) {
+            if constexpr (NWORDS == 18) {
+                int j = 0;
+                const uint8_t eb = static_cast<uint8_t>(e);
+#pragma unroll
+                for (int w = 0; w < 2; ++w) {
+                    uint32_t m = sm.row_mask[e][w];
+                    while (m && j < maxm) {
+                        const int r = (w << 5) + (__ffs(m) - 1);
+                        m &= m - 1u;
+                        const uint64_t pk = *reinterpret_cast<const uint64_t*>(&sm.row_pick[r][0]);
+                        int k_found = 0;
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) {
+                            if (static_cast<uint8_t>((pk >> (k * 8)) & 0xffu) == eb && k < top_k) {
+                                k_found = k;
+                                break;
+                            }
+                        }
+                        members[place * maxm + j++] = r * slots + k_found;
+                    }
+                }
+                append_chunks(xitems, &sm.xcnt, chunk, place, j);
+                if (xitems == nullptr && maxm > 16) {
+                    if (j < maxm) members[place * maxm + j] = -1;
+                } else {
+                    for (; j < maxm; ++j) members[place * maxm + j] = -1;
+                }
+            } else if (maxm == 4 && NWORDS == 2 && (reinterpret_cast<uintptr_t>(members) & 15u) == 0u) {
                 int out[4] = {-1, -1, -1, -1};
                 int j = 0;
                 uint32_t m0 = sm.mask[e][0], m1 = sm.mask[e][1];
@@ -196,9 +253,9 @@ __device__ __forceinline__ void router_select_group_fast(
                 }
                 *reinterpret_cast<int4*>(members + place * 4) = make_int4(out[0], out[1], out[2], out[3]);
             } else {
+                const int nwords = (NWORDS == 2) ? 2 : min(NWORDS, (M * slots + 31) >> 5);
                 int j = 0;
-#pragma unroll
-                for (int w = 0; w < NWORDS; ++w) {
+                for (int w = 0; w < nwords; ++w) {
                     uint32_t m = sm.mask[e][w];
                     while (m && j < maxm) {
                         const int b = __ffs(m) - 1;
@@ -207,12 +264,30 @@ __device__ __forceinline__ void router_select_group_fast(
                     }
                 }
                 append_chunks(xitems, &sm.xcnt, chunk, place, j);
-                for (; j < maxm; ++j) members[place * maxm + j] = -1;
+                if (xitems == nullptr && maxm > 16) {
+                    if (j < maxm) members[place * maxm + j] = -1;
+                } else {
+                    for (; j < maxm; ++j) members[place * maxm + j] = -1;
+                }
             }
         }
     }
+    if (include_shared && M > 0) {
+        const int place = sm.tot_active - 1;
+        if (tid == 0) {
+            uids[place] = E;
+            append_chunks(xitems, &sm.xcnt, chunk, place, M < maxm ? M : maxm);
+        }
+        const int n_sh = M < maxm ? M : maxm;
+        for (int j = tid; j < n_sh; j += THREADS) members[place * maxm + j] = j * slots + top_k;
+        if (xitems == nullptr && maxm > 16) {
+            if (tid == 0 && n_sh < maxm) members[place * maxm + n_sh] = -1;
+        } else {
+            for (int j = n_sh + tid; j < maxm; j += THREADS) members[place * maxm + j] = -1;
+        }
+    }
     if (xitems != nullptr) {
-        __syncthreads();
+        lds_barrier();
         if (tid == 0) xitems[0] = sm.xcnt;
     }
 }

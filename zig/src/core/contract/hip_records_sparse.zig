@@ -78,10 +78,10 @@ pub const records = [_]Record{
     wmma12("tf_fn_sparse_attn_wmma12_dual_bf16", 128, 249, 42, 12544),
     wmma12("tf_fn_sparse_vreg1_f16", 32, 256, 48, 0),
     wmma12("tf_fn_sparse_vreg1_bf16", 32, 256, 48, 0),
-    wmma12("tf_fn_sparse_vreg1_gate_f16", 256, 209, 56, 33284),
-    wmma12("tf_fn_sparse_vreg1_gate_bf16", 256, 201, 56, 33284),
-    wmma12("tf_fn_sparse_vreg1_gate_batch_f16", 256, 209, 55, 33284),
-    wmma12("tf_fn_sparse_vreg1_gate_batch_bf16", 256, 201, 55, 33284),
+    wmma12("tf_fn_sparse_vreg1_gate_f16", 256, 210, 56, 16900),
+    wmma12("tf_fn_sparse_vreg1_gate_bf16", 256, 201, 56, 16900),
+    wmma12("tf_fn_sparse_vreg1_gate_batch_f16", 256, 210, 55, 16900),
+    wmma12("tf_fn_sparse_vreg1_gate_batch_bf16", 256, 201, 55, 16900),
     .{
         .launch = .{ .name = "flashnext tf_fn_sparse_merge_vec", .symbol = "tf_fn_sparse_merge_vec", .image = "flashnext", .threads = 32 },
         .usage = .{

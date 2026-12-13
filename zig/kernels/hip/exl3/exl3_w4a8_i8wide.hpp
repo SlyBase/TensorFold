@@ -52,9 +52,10 @@ __device__ __forceinline__ void prepack_nb_group_body(const Exl3W4A8PrepackGroup
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int ks_l = lane >> 4;
     const int q4 = lane & 15;
+    const long long snb = (sk == 8 * TW) ? static_cast<long long>(2 * a.n_k32) * sk : static_cast<long long>(8 * TW);
     if (q4 < K2) {
         const uint32_t* src = t_ptr + static_cast<long long>(2 * k32 + ks_l) * sk +
-                              static_cast<long long>(nb) * (8 * TW) + wave * TW + q4 * 4;
+                              static_cast<long long>(nb) * snb + wave * TW + q4 * 4;
         *reinterpret_cast<u32x4*>(ws[wave][ks_l] + q4 * 4) =
             __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(src)));
     }

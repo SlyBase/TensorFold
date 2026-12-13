@@ -13,6 +13,15 @@
 
 namespace tf_exl3 {
 
+#ifndef TF_EXL3_ROUND_K_DEFINED
+#define TF_EXL3_ROUND_K_DEFINED
+template <int Kind>
+__device__ __forceinline__ float round_k(float v) {
+    if constexpr (Kind == 2) return bf16_to_float(float_to_bf16(v));
+    return __half2float(__float2half_rn(v));
+}
+#endif
+
 struct HcNormGatesMixArgs {
     const void* h_in;
     const void* branch;

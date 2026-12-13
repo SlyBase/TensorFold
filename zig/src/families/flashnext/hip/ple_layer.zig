@@ -166,6 +166,15 @@ pub fn pleKv(o: Ops, m: *const model.Model, host: *Host, in: Inputs, segs: []con
         );
         break :blk dst;
     };
+    if (!o.prefill and m.ple.kv_q != 0 and m.ple.kv_sc != 0 and o.l.hc_i8 and rows <= 64 and m.ple.kv.k >= 1024 and m.ple.kv.k % 128 == 0) {
+        const out = try take(o, m.act, rows * m.ple.kv.n);
+        if (m.ple.kv_w12 and o.l.dense.wmma12 and emb.kind == .bf16 and out.kind == .bf16) {
+            try hip.exl3.plainColWmmaI8(o.l, emb.ptr, m.ple.kv_q, m.ple.kv_sc, out.ptr, rows, m.ple.kv.n, m.ple.kv.k, o.stream);
+        } else {
+            try hip.exl3.plainColI8(o.l, emb.ptr, @backingInt(emb.kind), m.ple.kv_q, m.ple.kv_sc, out.ptr, @backingInt(out.kind), rows, m.ple.kv.n, m.ple.kv.k, o.stream);
+        }
+        return out;
+    }
     return o.project(emb, m.ple.kv, rows, false);
 }
 

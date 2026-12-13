@@ -33,8 +33,8 @@ constexpr int kMmChunk = 512;
 constexpr int kMmLdx = kMmChunk + 8;
 // The x chunk of a 17..32-row launch: 32 rows of it fit the LDS 16 rows of kMmChunk take.
 constexpr int kMmChunk2 = 256;
-// Weight steps a wave keeps in flight; every K slice and chunk holds a multiple of it (128-column blocks / 32).
-constexpr int kMmDepth = 2;
+// Weight steps a wave keeps in flight; every K slice and chunk holds a multiple of 4 (128-column blocks / 32).
+constexpr int kMmDepth = 4;
 
 #if TF_DEVICE_WMMA_GFX12
 // Rows [0, M) of x's k-chunk [k, k + kc) into xs as fp16: rot_in's exact bits (x * suh, fwht128, / sqrt(128)) or a copy.
@@ -77,15 +77,25 @@ __device__ __forceinline__ void mm_store(float (&v)[4], const __half* svh, void*
 #endif
 
 // A workgroup a (block gnb, K slice): WN column groups x 2 waves interleaved over K, every tile of the group a step.
-// Each wave keeps kMmDepth weight loads in flight through a branch-free ring; the sum order is fixed for every M.
+// Each wave keeps D weight loads in flight through a branch-free ring; the sum order is fixed for every M.
 // RT 16-row tiles of x take each decoded weight tile, so M <= 16 RT reads and decodes the weights once.
-template <int K2, bool ROT, int WN, int RT = 1>
-__device__ __forceinline__ void mm16_body(const Exl3MmArgs& a, int gnb) {
+template <int RT, int MR>
+struct MmSm {
+    static constexpr int XS = RT == 1 ? MR * kMmLdx : 16 * RT * (kMmChunk2 + 8);
+    union {
+        __attribute__((aligned(16))) _Float16 xs[XS];
+        __attribute__((aligned(16))) float red[2][MR][128];
+    } sm;
+    __attribute__((aligned(16))) uint32_t ws[kMmWaves][128];
+    int is_last;
+};
+
+template <int K2, bool ROT, int WN, int RT = 1, int MR = 16>
+__device__ __forceinline__ bool mm16_core(const Exl3MmArgs& a, int gnb, int split, MmSm<RT, MR>& st) {
 #if TF_DEVICE_WMMA_GFX12
-    constexpr int TW = 4 * K2, WK = kMmWaves / WN, NT = 8 / WN, W = NT * TW, D = kMmDepth;
-    constexpr int XS = RT == 1 ? 16 * kMmLdx : 16 * RT * (kMmChunk2 + 8);
-    static_assert(WK == 2 && W <= 128 && W % 4 == 0 && (RT == 1 || RT == 2), "mm16 tiles a wave");
-    const int split = blockIdx.y;
+    constexpr int TW = 4 * K2, WK = kMmWaves / WN, NT = 8 / WN, W = NT * TW;
+    constexpr int D = (RT == 1) ? kMmDepth : 2;
+    static_assert(WK == 2 && W <= 128 && W % 4 == 0 && (RT == 1 || RT == 2) && (MR == 8 || MR == 16), "mm16 tiles a wave");
     int mat = 0;
 #pragma unroll
     for (int i = 1; i < 4; ++i) {
@@ -97,15 +107,12 @@ __device__ __forceinline__ void mm16_body(const Exl3MmArgs& a, int gnb) {
     const int M = a.M, K = a.K;
     const int kslice = K / a.SK, k0 = split * kslice;
     const int kc = RT > 1 ? (kslice % kMmChunk2 == 0 ? kMmChunk2 : 128)
-                          : ((M <= 8 && kslice <= 1024) ? kslice : (kslice < kMmChunk ? kslice : kMmChunk));
+                          : (((MR == 16 && M <= 8) || (MR == 8 && M <= 4)) && kslice <= 1024 ? kslice : (kslice < kMmChunk ? kslice : kMmChunk));
     const int ldx = kc + 8;
     const int mine = (kslice >> 4) / WK, chunk_mine = (kc >> 4) / WK;
 
-    __shared__ union {
-        __attribute__((aligned(16))) _Float16 xs[XS];
-        __attribute__((aligned(16))) float red[WK][16][128];
-    } sm;
-    __shared__ __attribute__((aligned(16))) uint32_t ws[kMmWaves][128];
+    auto& sm = st.sm;
+    auto& ws = st.ws;
 
     const tf::exl3::CompactWin<K2> win(lane);
     const long long sk_ = a.stride_k[mat];
@@ -156,13 +163,14 @@ __device__ __forceinline__ void mm16_body(const Exl3MmArgs& a, int gnb) {
                     for (int rt = 0; rt < RT; ++rt)
                         acc[rt][t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa[rt], b, acc[rt][t]);
                 }
+                __builtin_amdgcn_sched_barrier(0);
             }
         }
     }
 
     const int col = nb * 128 + 4 * lane;
-    const long long zs = (long long)a.nb_prefix[a.count] * 128;
-    const int zc = gnb * 128 + 4 * lane;
+    const long long s_stride = (long long)M * 128;
+    float* z_blk = a.z + (long long)gnb * a.SK * s_stride;
     auto load_row = [&](int r, float (&v)[4]) {
         const float4 u0 = *reinterpret_cast<const float4*>(&sm.red[0][r][4 * lane]);
         const float4 u1 = *reinterpret_cast<const float4*>(&sm.red[1][r][4 * lane]);
@@ -189,27 +197,26 @@ __device__ __forceinline__ void mm16_body(const Exl3MmArgs& a, int gnb) {
             if (a.SK == 1) {
                 mm_store(v, a.svh[mat], a.y[mat], a.y_kind, (long long)(r0 + r) * N, col, lane);
             } else {
-                float* dst = a.z + ((long long)split * M + r0 + r) * zs + zc;
+                float* dst = z_blk + (long long)split * s_stride + (long long)(r0 + r) * 128 + 4 * lane;
                 *reinterpret_cast<float4*>(dst) = make_float4(v[0], v[1], v[2], v[3]);
             }
         }
     }
-    if (a.SK == 1) return;
+    if (a.SK == 1) return true;
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-    __syncthreads();
-    __shared__ int is_last;
+    lds_barrier();
     if (threadIdx.x == 0) {
-        const unsigned int prev = __scoped_atomic_fetch_add(&a.flags[gnb], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
-        is_last = (static_cast<int>(prev) == a.SK - 1) ? 1 : 0;
-        if (is_last) __scoped_atomic_store_n(&a.flags[gnb], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+        const unsigned int prev = __scoped_atomic_fetch_add(&a.flags[gnb], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+        st.is_last = (static_cast<int>(prev) == a.SK - 1) ? 1 : 0;
+        if (st.is_last) __scoped_atomic_store_n(&a.flags[gnb], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
     }
-    __syncthreads();
-    if (!is_last) return;
+    lds_barrier();
+    if (!st.is_last) return false;
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
     for (int r = wave; r < M; r += kMmWaves) {
         float v[4] = {0.f, 0.f, 0.f, 0.f};
         for (int s = 0; s < a.SK; ++s) {
-            const float4 q = *reinterpret_cast<const float4*>(a.z + ((long long)s * M + r) * zs + zc);
+            const float4 q = *reinterpret_cast<const float4*>(z_blk + (long long)s * s_stride + (long long)r * 128 + 4 * lane);
             v[0] += q.x;
             v[1] += q.y;
             v[2] += q.z;
@@ -217,14 +224,37 @@ __device__ __forceinline__ void mm16_body(const Exl3MmArgs& a, int gnb) {
         }
         mm_store(v, a.svh[mat], a.y[mat], a.y_kind, (long long)r * N, col, lane);
     }
+    return true;
 #else
-    (void)a;
-    (void)gnb;
+    (void)a; (void)gnb; (void)split; (void)st;
     __builtin_trap();
+    return false;
 #endif
 }
 
+template <int K2, bool ROT, int WN, int RT = 1, int MR = 16>
+__device__ __forceinline__ void mm16_body(const Exl3MmArgs& a, int gnb) {
+    __shared__ MmSm<RT, MR> st;
+    (void)mm16_core<K2, ROT, WN, RT, MR>(a, gnb, blockIdx.y, st);
+}
+
 }  // namespace tf_exl3
+
+// Low-LDS (12.4 KiB, 5 WGs/CU) M = 1..8 gfx12 WMMA projections: bit-exact to mm16.
+#define TF_EXL3_MM8(K2_, WN_)                                                                                          \
+    extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_mm8_k##K2_##_w##WN_(const tf_exl3::Exl3MmArgs a) {    \
+        tf_exl3::mm16_body<K2_, false, WN_, 1, 8>(a, blockIdx.x);                                                      \
+    }                                                                                                                  \
+    extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_mm8_rot_k##K2_##_w##WN_(const tf_exl3::Exl3MmArgs a) {\
+        tf_exl3::mm16_body<K2_, true, WN_, 1, 8>(a, blockIdx.x);                                                       \
+    }                                                                                                                  \
+    extern "C" __global__ void __launch_bounds__(256, 4)                                                               \
+        tf_exl3_mm8_list_k##K2_##_w##WN_(const tf_exl3::Exl3MmArgs a, const int* __restrict__ list) {                  \
+        if (const int blk = list[blockIdx.x]; blk >= 0) tf_exl3::mm16_body<K2_, false, WN_, 1, 8>(a, blk);             \
+    }
+TF_EXL3_MM8(12, 4)
+TF_EXL3_MM8(16, 4)
+#undef TF_EXL3_MM8
 
 // The same projections at M = 17..32: two 16-row tiles of x take each decoded tile, a row's sums the M <= 16 kernel's.
 #define TF_EXL3_MM32(K2_)                                                                                              \

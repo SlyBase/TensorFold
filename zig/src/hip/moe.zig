@@ -143,6 +143,20 @@ pub fn runHc(o: Ops, kind: Kind, r: Routed, x: Tensor, rows: usize, h: u64, inje
 }
 
 /// `x` (rows, D) to (rows, D) in its dtype: the top-k experts plus the shared one; a tp rank returns its fp32 share.
+pub const PreRouted = struct {
+    logits: u64,
+    pick: u64,
+    wts: u64,
+    uids: u64,
+    ucount: u64,
+    members: u64,
+};
+
+pub fn runPreRouted(o: Ops, kind: Kind, r: Routed, x: Tensor, rows: usize, prefill: bool, pre: ?PreRouted) ops.Error!Tensor {
+    if (r.experts.exl3) |stacks| return @import("moe_exl3.zig").runPreRouted(o, kind, r, stacks, x, rows, pre);
+    return run(o, kind, r, x, rows, prefill);
+}
+
 pub fn run(o: Ops, kind: Kind, r: Routed, x: Tensor, rows: usize, prefill: bool) ops.Error!Tensor {
     _ = prefill; // the affine experts' arithmetic does not depend on it (the plan's tiles come from `o`)
     const ex = r.experts;

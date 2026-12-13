@@ -8,6 +8,7 @@ pub const context = @import("context.zig");
 pub const select = @import("select.zig");
 pub const frame = @import("frame.zig");
 pub const absorb = @import("absorb.zig");
+const graph_cache = @import("graph.zig");
 
 const dr = lanes.drafter;
 const Stream = lanes.Stream;
@@ -28,6 +29,7 @@ pub const Target = struct {
     head: hip.ops.Projection,
     /// The target's screened round head over draft rows, null where it has none (the full head then).
     screened_head: ?frame.ScreenedHead = null,
+    screened_topk: ?frame.ScreenedTopk = null,
     act: hip.ops.Kind,
     shape: config.Target,
     /// The layers the target taps, in its rings' slot order, and its rings' rows (read at each absorb).
@@ -67,7 +69,7 @@ pub const Draft = struct {
     arena: hip.Arena,
     layout: frame.Layout,
     scalars: hip.HostBuffer,
-    scalars_dev: hip.DeviceBuffer,
+    scalars_dev: u64,
     /// An absorb's positions went up and the stream has not been waited on since.
     queued: bool = false,
     /// One zero tap row: what the warmups absorb.
@@ -87,6 +89,7 @@ pub const Draft = struct {
     costs: [16]lanes.config.Cost = undefined,
     n_costs: usize = 0,
     times: Times = .{},
+    graphs: graph_cache.Cache = .{},
 
     /// The drafter of `dir` on the target `e`, whose taps must already be the drafter's; frames of `streams` at most.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, e: Target, dir: []const u8, streams: usize) !*Draft {
@@ -108,22 +111,23 @@ pub const Draft = struct {
             .arena = undefined,
             .layout = frame.Layout.of(c, streams),
             .scalars = undefined,
-            .scalars_dev = undefined,
+            .scalars_dev = 0,
             .blank = undefined,
             .logits = &.{},
             .projected = &.{},
         };
-        d.w = try weights.load(gpa, io, e.driver, dir, weights.Shape.of(c));
+        var probe_arena = hip.Arena.counting();
+        const pack_w12 = e.act == .bf16 and streams * c.block <= 64 and e.ops(&probe_arena).l.affine.wmma12 != null;
+        d.w = try weights.loadWith(gpa, io, e.driver, dir, weights.Shape.of(c), pack_w12);
         errdefer d.w.deinit();
         const drafts = streams * (c.block - 1);
         d.logits = try gpa.alloc(f32, drafts * c.topk);
         errdefer gpa.free(d.logits);
         d.projected = try gpa.alloc(f32, drafts * c.rank);
         errdefer gpa.free(d.projected);
-        d.scalars = try hip.HostBuffer.alloc(e.driver, d.layout.total);
+        d.scalars = try hip.HostBuffer.allocMapped(e.driver, d.layout.total);
         errdefer d.scalars.free();
-        d.scalars_dev = try hip.DeviceBuffer.alloc(e.driver, d.layout.total);
-        errdefer d.scalars_dev.free();
+        d.scalars_dev = try d.scalars.device();
         d.blank = try hip.DeviceBuffer.alloc(e.driver, c.n_taps * c.hidden * 2);
         errdefer d.blank.free();
         try d.blank.fill8(0);
@@ -132,7 +136,6 @@ pub const Draft = struct {
         // every draft row's top-k, uploaded once
         const ks = std.mem.bytesAsSlice(i32, d.scalars.bytes[d.layout.ks..][0 .. 4 * drafts]);
         @memset(@as([]align(1) i32, ks), @intCast(c.topk));
-        try d.scalars_dev.upload(d.layout.ks, d.scalars.bytes[d.layout.ks..][0 .. 4 * drafts]);
         // the first context, and holds timed on it (the quickest of several: the first ones pay the driver's stalls)
         const owned = try d.create();
         errdefer d.drop(owned);
@@ -180,7 +183,6 @@ pub const Draft = struct {
         const pos_bytes = d.scalars.bytes[d.layout.absorb..][0 .. 4 * max_absorb];
         const pos = std.mem.bytesAsSlice(i32, pos_bytes);
         try context.absorbPositions(0, @alignCast(pos));
-        try hip.raw.upload(d.scalars_dev, d.layout.absorb, pos_bytes, d.e.stream.handle);
         try d.e.stream.synchronize();
         // the first sweep also brings the clocks up: each cost is its best over both
         for (0..2) |_| for (counts[0..nc]) |s| {
@@ -235,6 +237,7 @@ pub const Draft = struct {
 
     pub fn deinit(d: *Draft) void {
         d.e.stream.synchronize() catch {};
+        d.graphs.deinit();
         var it = d.streams.valueIterator();
         while (it.next()) |o| d.drop(o.*);
         d.streams.deinit(d.gpa);
@@ -242,7 +245,6 @@ pub const Draft = struct {
         d.pool.deinit(d.gpa);
         d.arena.deinit();
         d.blank.free();
-        d.scalars_dev.free();
         d.scalars.free();
         d.gpa.free(d.projected);
         d.gpa.free(d.logits);
@@ -251,7 +253,7 @@ pub const Draft = struct {
     }
 
     pub fn net(d: *const Draft) frame.Net {
-        return .{ .c = d.c, .w = &d.w, .embed = d.e.embed, .head = d.e.head, .screened = d.e.screened_head, .ctx = d.e.ctx, .act = d.e.act, .causal = d.c.causal };
+        return .{ .c = d.c, .w = &d.w, .embed = d.e.embed, .head = d.e.head, .screened = d.e.screened_head, .screened_topk = d.e.screened_topk, .ctx = d.e.ctx, .act = d.e.act, .causal = d.c.causal };
     }
 
     /// The arena an absorb chunk or a full frame takes at most, counted on the counting stream.
@@ -340,7 +342,6 @@ pub const Draft = struct {
         if (d.queued) try d.e.stream.synchronize();
         const pos = std.mem.bytesAsSlice(i32, d.scalars.bytes[l.absorb..][0 .. 4 * span.n]);
         try context.absorbPositions(span.start, @alignCast(pos));
-        try hip.raw.upload(d.scalars_dev, l.absorb, d.scalars.bytes[l.absorb..][0 .. 4 * span.n], d.e.stream.handle);
         d.queued = true;
         var done: usize = 0;
         while (done < span.n) {
@@ -353,7 +354,7 @@ pub const Draft = struct {
                 .rows = if (rows) |rs| rs[skip + done ..][0..k] else null,
                 .n = k,
                 .put = span.start + done,
-                .pos = d.scalars_dev.base() + l.absorb + 4 * done,
+                .pos = d.scalars_dev + l.absorb + 4 * done,
                 .ring = ctx.ring,
             };
             try frame.absorb(d.e.ops(&d.arena), d.net(), chunk);
@@ -386,14 +387,9 @@ pub const Draft = struct {
         const shape: context.Shape = .{ .block = block, .vocab = c.vocab, .mask = c.mask };
         try context.stage(shape, items, contexts, @alignCast(ids), @alignCast(pos), @alignCast(segs));
         if (c.causal) frame.causalMask(block, @alignCast(std.mem.bytesAsSlice(u32, st[l.mask..][0 .. 4 * B])));
-        // ids through the mask in one upload: the top-k region between them holds what init put there
-        try hip.raw.upload(d.scalars_dev, l.ids, st[l.ids .. l.mask + 4 * B], d.e.stream.handle);
-        d.arena.reset();
-        const out = try frame.forward(d.e.ops(&d.arena), d.net(), l, d.scalars_dev.base(), items.len, block);
+        try d.graphs.run(d, items.len, block);
         const rows = items.len * (block - 1);
-        try d.fetch(l.top_ids, out.top_ids, l.top_vals - l.top_ids + 2 * rows * c.topk);
-        try d.fetch(l.hp, out.hp, 2 * rows * c.rank);
-        try d.e.stream.synchronize();
+        try d.e.stream.synchronizeSpin();
         d.queued = false;
         const top_ids = std.mem.bytesAsSlice(u32, st[l.top_ids..][0 .. 4 * rows * c.topk]);
         const act = d.e.act;
@@ -420,7 +416,7 @@ pub const Draft = struct {
     }
 
     /// `n` device bytes at `src` into the pinned scalars at `at`, queued on the stream.
-    fn fetch(d: *Draft, at: usize, src: u64, n: usize) !void {
+    pub fn fetch(d: *Draft, at: usize, src: u64, n: usize) !void {
         const api = d.e.driver.api;
         const s = d.e.stream.handle;
         try hip.runtime.check(api.hipMemcpyDtoHAsync(d.scalars.bytes[at..].ptr, @ptrFromInt(src), n, s));
@@ -545,7 +541,17 @@ fn ms(io: std.Io, t0: std.Io.Timestamp) f64 {
 
 /// 16-bit patterns of `kind` as f32.
 pub fn widen(kind: hip.ops.Kind, in: []align(1) const u16, out: []f32) void {
-    for (in, out) |h, *o| o.* = if (kind == .f16) @floatCast(@as(f16, @bitCast(h))) else @bitCast(@as(u32, h) << 16);
+    if (kind == .f16) {
+        for (in, out) |h, *o| o.* = @floatCast(@as(f16, @bitCast(h)));
+        return;
+    }
+    var i: usize = 0;
+    while (i + 8 <= in.len) : (i += 8) {
+        const v: @Vector(8, u16) = in[i..][0..8].*;
+        const u: @Vector(8, u32) = @as(@Vector(8, u32), v) << @splat(16);
+        out[i..][0..8].* = @bitCast(u);
+    }
+    while (i < in.len) : (i += 1) out[i] = @bitCast(@as(u32, in[i]) << 16);
 }
 
 test {
