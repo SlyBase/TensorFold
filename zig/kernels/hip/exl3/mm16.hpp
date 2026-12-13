@@ -252,6 +252,7 @@ __device__ __forceinline__ void mm16_body(const Exl3MmArgs& a, int gnb) {
         tf_exl3_mm8_list_k##K2_##_w##WN_(const tf_exl3::Exl3MmArgs a, const int* __restrict__ list) {                  \
         if (const int blk = list[blockIdx.x]; blk >= 0) tf_exl3::mm16_body<K2_, false, WN_, 1, 8>(a, blk);             \
     }
+TF_EXL3_MM8(10, 4)
 TF_EXL3_MM8(12, 4)
 TF_EXL3_MM8(16, 4)
 #undef TF_EXL3_MM8
