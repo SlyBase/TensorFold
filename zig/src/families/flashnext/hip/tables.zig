@@ -43,8 +43,6 @@ pub const Trellis = struct {
         const dim = out.len / 2;
         const words = src.len / 2 - 1;
         const scale: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, src[0..2], .little))));
-        const kinv: f32 = @floatCast(@as(f16, @bitCast(@as(u16, 0x1eee))));
-        const kbias: f32 = @floatCast(@as(f16, @bitCast(@as(u16, 0xc931))));
         var sym: [256]u32 = undefined;
         const mask: u32 = (@as(u32, 1) << @intCast(t.k)) - 1;
         for (0..dim) |i| {
@@ -54,21 +52,36 @@ pub const Trellis = struct {
             const window: u32 = @as(u32, w0) | (@as(u32, w1) << 16);
             sym[i] = (window >> @intCast(bit & 15)) & mask;
         }
+        // element i's state: its own symbol low, the ones before it above (the ring wraps at 0)
         const span = (15 + t.k) / t.k;
+        var state: u32 = 0;
+        for (0..span) |j| state |= sym[(dim - j) % dim] << @intCast(j * t.k);
+        const shift: u5 = @intCast(t.k);
+        const bias = t.bias[head * dim ..][0..dim];
         for (0..dim) |i| {
-            var state: u32 = 0;
-            for (0..span) |j| state |= sym[(i + dim - j) % dim] << @intCast(j * t.k);
-            state &= 0xFFFF;
-            const prod: u32 = state *% 0x83DCD12D;
-            const bsum: u32 = (prod & 255) + ((prod >> 8) & 255) + ((prod >> 16) & 255) + (prod >> 24);
-            const cb: f16 = @floatCast(@as(f32, @floatFromInt(1024 + bsum)) * kinv + kbias);
-            const bias: f32 = @floatCast(@as(f16, @bitCast(t.bias[head * dim + i])));
-            const v: f32 = @as(f32, @floatCast(cb)) * scale + bias;
+            if (i > 0) state = ((state << shift) | sym[i]) & 0xFFFF;
+            const b: f32 = @floatCast(@as(f16, @bitCast(bias[i])));
+            const v: f32 = trellis_codebook[state & 0xFFFF] * scale + b;
             const bits: u32 = @bitCast(v);
             const bf: u16 = @intCast((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
             std.mem.writeInt(u16, out[2 * i ..][0..2], bf, .little);
         }
     }
+};
+
+/// The mul1 codebook value of every 16-bit trellis state, rounded through f16 as exllamav3 does.
+const trellis_codebook: [1 << 16]f32 = blk: {
+    @setEvalBranchQuota(4_000_000);
+    const kinv: f32 = @floatCast(@as(f16, @bitCast(@as(u16, 0x1eee))));
+    const kbias: f32 = @floatCast(@as(f16, @bitCast(@as(u16, 0xc931))));
+    var table: [1 << 16]f32 = undefined;
+    for (&table, 0..) |*c, state| {
+        const prod: u32 = @as(u32, state) *% 0x83DCD12D;
+        const bsum: u32 = (prod & 255) + ((prod >> 8) & 255) + ((prod >> 16) & 255) + (prod >> 24);
+        const cb: f16 = @floatCast(@as(f32, @floatFromInt(1024 + bsum)) * kinv + kbias);
+        c.* = @floatCast(cb);
+    }
+    break :blk table;
 };
 
 /// The shards' rows as mapped: what a gather reads, apart from the hasher that names the rows.
