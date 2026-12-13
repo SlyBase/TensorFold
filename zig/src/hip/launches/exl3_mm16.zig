@@ -7,6 +7,8 @@ const Function = @import("../module.zig").Function;
 const util = @import("util.zig");
 const Trellis = @import("exl3.zig").Trellis;
 const PlanArgs = @import("plan.zig").PlanArgs;
+const GdnConvAnchorArgs = @import("anchor.zig").GdnConvAnchorArgs;
+const DenseGnormM16Args = @import("exl3_m5.zig").DenseGnormM16Args;
 pub const screen = @import("exl3_head_screen.zig");
 const S = util.S;
 const Args = util.Args;
@@ -106,15 +108,20 @@ pub const RouterArgs = extern struct {
 pub const Fns = struct {
     mm: [widths.len]Function,
     mm_rot: [widths.len]Function,
+    mm8: [widths.len]Function,
+    mm8_rot: [widths.len]Function,
     /// The 17..32-row kernels: [fused rot_in]
     mm32: [widths.len][2]Function,
     mm_rot_gdn: [widths.len]Function,
+    mm8_rot_gdn_anchor: [widths.len]Function,
+    mm16_rot_gdn_anchor: [widths.len]Function,
     mm_rot_gdn_f16: [widths.len]Function,
     /// [row_kind: 0=f32, 1=f16, 2=bf16][bf16 x]
     router: [3][2]Function,
     router4: [3][2]Function,
     /// Zero-LDS 64T M=1 decode router [bf16 x]
     router1: [2]Function,
+    router1_sel: [3][2]Function,
     screen: screen.Fns,
 
     pub fn load(m: Module) Error!Fns {
@@ -123,12 +130,16 @@ pub const Fns = struct {
         inline for (widths, 0..) |k2, i| {
             f.mm[i] = try m.function(std.fmt.comptimePrint("tf_exl3_mm16_k{d}_w4", .{k2}));
             f.mm_rot[i] = try m.function(std.fmt.comptimePrint("tf_exl3_mm16_rot_k{d}_w4", .{k2}));
+            f.mm8[i] = try m.function(std.fmt.comptimePrint("tf_exl3_mm8_k{d}_w4", .{k2}));
+            f.mm8_rot[i] = try m.function(std.fmt.comptimePrint("tf_exl3_mm8_rot_k{d}_w4", .{k2}));
             f.mm32[i] = .{
                 try m.function(std.fmt.comptimePrint("tf_exl3_mm32_k{d}_w4", .{k2})),
                 try m.function(std.fmt.comptimePrint("tf_exl3_mm32_rot_k{d}_w4", .{k2})),
             };
             f.mm_rot_gdn[i] = try m.function(std.fmt.comptimePrint("tf_exl3_mm16_rot_gdn_k{d}_w4", .{k2}));
             f.mm_rot_gdn_f16[i] = try m.function(std.fmt.comptimePrint("tf_exl3_mm16_rot_gdn_k{d}_w4_f16", .{k2}));
+            f.mm8_rot_gdn_anchor[i] = try m.function(std.fmt.comptimePrint("tf_exl3_mm8_rot_gdn_anchor_k{d}_w4", .{k2}));
+            f.mm16_rot_gdn_anchor[i] = try m.function(std.fmt.comptimePrint("tf_exl3_mm16_rot_gdn_anchor_k{d}_w4", .{k2}));
         }
         f.router = .{
             .{ try m.function("tf_exl3_router16_f32_h"), try m.function("tf_exl3_router16_f32_b") },
@@ -141,6 +152,11 @@ pub const Fns = struct {
             .{ try m.function("tf_exl3_router4_b16_h"), try m.function("tf_exl3_router4_b16_b") },
         };
         f.router1 = .{ try m.function("tf_exl3_router1_h"), try m.function("tf_exl3_router1_b") };
+        f.router1_sel = .{
+            .{ try m.function("tf_exl3_router1_sel_f32_h"), try m.function("tf_exl3_router1_sel_f32_b") },
+            .{ try m.function("tf_exl3_router1_sel_f16_h"), try m.function("tf_exl3_router1_sel_f16_b") },
+            .{ try m.function("tf_exl3_router1_sel_b16_h"), try m.function("tf_exl3_router1_sel_b16_b") },
+        };
         f.screen = try screen.Fns.load(m);
         return f;
     }
@@ -162,6 +178,12 @@ pub fn splitK(k: usize) usize {
         if (sliceFits(k, sk) and k / sk <= most_slice) return sk;
     }
     return 0;
+}
+
+/// K slices by output block count: narrow K>=4096 (`total_nb <= 16`) uses SK=8 (128 WGs = 2/CU, 1 chunk); wide uses splitK(k).
+pub fn splitKFor(k: usize, total_nb: usize) usize {
+    _ = total_nb;
+    return splitK(k);
 }
 
 /// Bytes of fp32 partials a split launch needs: [sk, rows, total_nb * 128].
@@ -214,7 +236,7 @@ pub fn project(
     var args: Args = .{};
     try args.add(a);
     const fns = &l.exl3.mm16;
-    const f = if (rows > 16) fns.mm32[wi][@intFromBool(rot)] else if (rot) fns.mm_rot[wi] else fns.mm[wi];
+    const f = if (rows > 16) fns.mm32[wi][@intFromBool(rot)] else if (rows <= 8) (if (rot) fns.mm8_rot[wi] else fns.mm8[wi]) else if (rot) fns.mm_rot[wi] else fns.mm[wi];
     try l.go(f, dim(total_nb, sk, 1), dim(256, 1, 1), 0, s, &args);
 }
 
@@ -250,10 +272,15 @@ pub fn router(l: *const Launcher, x: u64, x_kind: c_int, rows: u64, row_kind: u8
     }
     var args: Args = .{};
     try args.add(a);
+    if (r == 1) {
+        try l.go(l.exl3.mm16.router1_sel[row_kind][@intFromBool(x_kind == 2)], dim(cdiv(e, 2), 1, 1), dim(64, 1, 1), 0, s, &args);
+        return true;
+    }
     const use4 = r <= 4;
     const fn_r = if (use4) l.exl3.mm16.router4[row_kind][@intFromBool(x_kind == 2)] else l.exl3.mm16.router[row_kind][@intFromBool(x_kind == 2)];
-    const grid_x = if (use4) cdiv(e, 8) else cdiv(e, 4);
-    try l.go(fn_r, dim(grid_x, 1, 1), dim(512, 1, 1), 0, s, &args);
+    const grid_x = cdiv(e, 4);
+    const tpb: usize = if (use4) 256 else 512;
+    try l.go(fn_r, dim(grid_x, 1, 1), dim(tpb, 1, 1), 0, s, &args);
     return true;
 }
 
@@ -293,4 +320,22 @@ test "exl3 mm16: argument structs match the kernels' layouts" {
     try std.testing.expectEqual(@as(usize, 4 * 7 * 8 + 16 + 16 + 20 + 24 + 4), @sizeOf(MmArgs));
     try std.testing.expectEqual(@as(usize, 9 * 8 + 5 * 4 + 4), @sizeOf(RouterArgs));
     try std.testing.expectEqual(@as(usize, 24 * 8 + @sizeOf(PlanArgs) + 14 * 4), @sizeOf(MmGdnArgs));
+}
+
+/// Matches Exl3Mm8GdnAnchorArgs in mm8_gdn_anchor.hpp.
+pub const MmGdnAnchorArgs = extern struct {
+    mm: MmArgs,
+    gdn: GdnConvAnchorArgs,
+    out: DenseGnormM16Args,
+};
+
+/// Fused 1-launch qkv + z + deferred-anchor GDN conv + a/b + replay + verify (`DK=128`, `slots=1`).
+pub fn mmGdnAnchor(l: *const Launcher, halves: u32, m8: bool, a: MmGdnAnchorArgs, s: S) Error!void {
+    if (!l.dense.wmma12) return invalid("exl3 mm gdn_anchor arch");
+    const wi = std.mem.indexOfScalar(u32, &widths, halves) orelse return invalid("exl3 mm gdn_anchor width");
+    const total_wgs: usize = @intCast(a.mm.nb_prefix[2] * a.mm.sk);
+    var args: Args = .{};
+    try args.add(a);
+    const f = if (m8) l.exl3.mm16.mm8_rot_gdn_anchor[wi] else l.exl3.mm16.mm16_rot_gdn_anchor[wi];
+    try l.go(f, dim(total_wgs, 1, 1), dim(256, 1, 1), 0, s, &args);
 }

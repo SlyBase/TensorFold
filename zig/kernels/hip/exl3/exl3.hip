@@ -9,13 +9,19 @@
 #include "experts_fused_m5.hpp"
 #include "experts_verify.hpp"
 #include "mm16.hpp"
+#include "mm16_gnorm.hpp"
 #include "mm16_gdn.hpp"
 #include "head_screen.hpp"
 #include "router16.hpp"
 #include "plain.hpp"
 #include "plain_hc_i8.hpp"
 #include "plain_hc_norm_i8.hpp"
+#include "plain_col_wmma_i8.hpp"
 #include "plain_hc_q6.hpp"
+#include "experts_wmma.hpp"
+#include "experts_wmma_gudn.hpp"
+#include "plain_hc_router_i8.hpp"
+#include "mm8_gdn_anchor.hpp"
 namespace tf_exl3 {
 
 // A lane's 4 values of one 128-wide block: x at `from` times suh at `k`, rotated, to xh at `to` as fp16 once.
@@ -28,13 +34,11 @@ __device__ __forceinline__ void rot_block(const void* x, int x_kind, long long f
 #pragma unroll
     for (int j = 0; j < 4; ++j) xh[to + j] = __float2half_rn(opaque(v[j] * kHadScale));
 }
-
 // Pair p's expert: ids[p], or expert 0 without ids; -1 for an id past the stack (another rank's, the shared slot).
 __device__ __forceinline__ int pair_expert(const int* ids, int experts, int p) {
     const int e = ids ? ids[p] : 0;
     return (e < 0 || e >= experts) ? -1 : e;
 }
-
 // Routed linear for a pair a grid row, one row each: expert e's tiles, svh row and the pair's xh row; past it zeros.
 template <int K2>
 __device__ __forceinline__ void linear_routed_body(const __half* xh, const uint32_t* T, long long expert_words,
@@ -50,15 +54,12 @@ __device__ __forceinline__ void linear_routed_body(const __half* xh, const uint3
     linear_wk_body<K2, 4>(xh + (long long)p * K, T + e * expert_words, stride_k, stride_nb, svh + (long long)e * N,
                           row, y_kind, 1, K, N);
 }
-
 }  // namespace tf_exl3
-
 // xh = fp16((x * suh) H / sqrt(128)) a 128-wide block a wave, four a workgroup, a row a grid row.
 extern "C" __global__ void __launch_bounds__(128)
 tf_exl3_rot_in(const void* x, int x_kind, const __half* suh, __half* xh, int K) {
     tf_exl3::rot_in_body(x, x_kind, suh, xh, K);
 }
-
 // rot_in for a pair a grid row: input row p / x_div, its expert's suh (row e of [experts, K]); no expert: zeros.
 extern "C" __global__ void __launch_bounds__(128)
 tf_exl3_rot_in_routed(const void* x, int x_kind, int x_div, const __half* suh, const int* ids, int experts,
@@ -135,10 +136,8 @@ tf_exl3_plain_col_m16(const void* x, int x_kind, const __half* w, void* y, int y
     tf_exl3::plain_col_body<16, 1>(x, x_kind, w, y, y_kind, rows, n, k);
 }
 
-extern "C" __global__ void __launch_bounds__(128)
-tf_exl3_plain_col4_m16(const void* x, int x_kind, const __half* w, void* y, int y_kind, int rows, int n, int k) {
-    tf_exl3::plain_col_body<16, 2>(x, x_kind, w, y, y_kind, rows, n, k);
-}
+extern "C" __global__ void __launch_bounds__(128) tf_exl3_plain_col4_m16(const void* x, int x_kind, const __half* w, void* y, int y_kind, int rows, int n, int k) { tf_exl3::plain_col_body<16, 2>(x, x_kind, w, y, y_kind, rows, n, k); }
+extern "C" __global__ void __launch_bounds__(128) tf_exl3_plain_col4_m8(const void* x, int x_kind, const __half* w, void* y, int y_kind, int rows, int n, int k) { tf_exl3::plain_col_body<8, 2>(x, x_kind, w, y, y_kind, rows, n, k); }
 
 extern "C" __global__ void __launch_bounds__(256)
 tf_exl3_plain_row_m1(const void* x, int x_kind, const __half* w, void* y, int y_kind, int rows, int n, int k) {
@@ -391,10 +390,10 @@ TF_EXL3_DENSE_512_M16(16)
 
 // Small-M gfx12 WMMA projections (M = 1..16, one decode a tile for all rows): rot_in fused or from xh, Split-K.
 #define TF_EXL3_MM16(K2_, WN_)                                                                                         \
-    extern "C" __global__ void __launch_bounds__(256) tf_exl3_mm16_k##K2_##_w##WN_(const tf_exl3::Exl3MmArgs a) {      \
+    extern "C" __global__ void __launch_bounds__(256, 3) tf_exl3_mm16_k##K2_##_w##WN_(const tf_exl3::Exl3MmArgs a) {      \
         tf_exl3::mm16_body<K2_, false, WN_>(a, blockIdx.x);                                                            \
     }                                                                                                                  \
-    extern "C" __global__ void __launch_bounds__(256) tf_exl3_mm16_rot_k##K2_##_w##WN_(const tf_exl3::Exl3MmArgs a) {  \
+    extern "C" __global__ void __launch_bounds__(256, 3) tf_exl3_mm16_rot_k##K2_##_w##WN_(const tf_exl3::Exl3MmArgs a) {  \
         tf_exl3::mm16_body<K2_, true, WN_>(a, blockIdx.x);                                                             \
     }                                                                                                                  \
     extern "C" __global__ void __launch_bounds__(256)                                                                  \
@@ -405,7 +404,6 @@ TF_EXL3_MM16(10, 4)
 TF_EXL3_MM16(12, 4)
 TF_EXL3_MM16(16, 4)
 #undef TF_EXL3_MM16
-
 // Head screen kernels live in head_screen.hpp.
 
 // Decode router at 1..16 rows (fp32, fp16, or bf16 rows; fp16 or bf16 x), the last block running the pick when asked.

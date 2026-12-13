@@ -304,8 +304,7 @@ pub const moe_ovf_cap: usize = 262144;
 pub fn moeAccNbSlice(rows: usize, d: usize) usize {
     const nb_tot = d / 128;
     if (rows <= 2048) return nb_tot;
-    if (rows <= 4096) return @min(nb_tot, 8);
-    if (rows <= 8192) return @min(nb_tot, 4);
+    if (rows <= 8192) return @min(nb_tot, 8);
     return @min(nb_tot, 2);
 }
 
@@ -392,7 +391,7 @@ pub fn moeDownCombineI32SubMs(
         slice_idx += 1;
     }) {
         const cur = @min(nb_slice, nb_tot - nb0);
-        const islice = w4a8.subMsItemSlice(max_items, pairs, cur * 128, @intCast(down.k), halves, 1, 4, w4a8.sub_ms_target);
+        const islice = w4a8.subMsItemSlice(max_items, pairs, cur * 128, @intCast(down.k), halves, 1, 1, w4a8.sub_ms_target);
         var start: usize = @intCast(down.item_start);
         const stop = start + max_items;
         while (start < stop) : (start += islice) {

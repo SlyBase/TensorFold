@@ -15,7 +15,7 @@ const invalid = util.invalid;
 
 /// Widest K, most rows a screen launch takes, most blocks a row's pick holds, and most blocks a pick ranks.
 pub const most_k: usize = 4096;
-pub const most_rows: usize = 8;
+pub const most_rows: usize = 64;
 /// Most rows the drafter's 2-bit screen and its pick take in one launch (gfx12 WMMA past 4 rows).
 pub const most_rows_2b: usize = 32;
 pub const most_hot: usize = 64;
@@ -61,6 +61,7 @@ pub const MarkArgs = extern struct {
     best_val: u64,
     need_s2: u64,
     k_req: u64 = 0,
+    flags: u64 = 0,
     y_kind: c_int,
     m: c_int,
     n: c_int,
@@ -114,31 +115,44 @@ pub const Fns = struct {
     /// Stage 1 4-bit screen: [1 row, up to 4 rows, up to 8 rows] (SIMT) + gfx12 FP16 WMMA (1..8 rows)
     screen: [3]Function,
     screen_w12: Function,
+    screen_w12_m32: Function,
+    screen_w12_m64: Function,
     pick: Function,
     mark: Function,
-    /// Stage 2 +2-bit refinement: [1 row, up to 4 rows, up to 8 rows]
-    refine: [3]Function,
+    /// Stage 2 +2-bit refinement: [1, 4, 8, 16, 32, 64 rows]
+    refine: [6]Function,
     pack2b: Function,
     /// Fast 2-bit drafter-only screen: [1 row, up to 4 rows, up to 8 rows]
     screen2b: [3]Function,
     /// The same on the matrix cores: [up to 16 rows, up to 32 rows]
     screen2b_w12: [2]Function,
+    draft_topk: Function,
+    argmax: Function,
     list: [mm16.widths.len]Function,
+    list8: [mm16.widths.len]Function,
 
     pub fn load(m: Module) Error!Fns {
         var f: Fns = .{
             .pack = try m.function("tf_exl3_head_screen_pack"),
             .screen = .{ try m.function("tf_exl3_head_screen_m1"), try m.function("tf_exl3_head_screen_m4"), try m.function("tf_exl3_head_screen_m8") },
             .screen_w12 = try m.function("tf_exl3_head_screen_w12"),
+            .screen_w12_m32 = try m.function("tf_exl3_head_screen_w12_m32"),
+            .screen_w12_m64 = try m.function("tf_exl3_head_screen_w12_m64"),
             .pick = try m.function("tf_exl3_head_screen_pick"),
             .mark = try m.function("tf_exl3_head_screen_mark"),
-            .refine = .{ try m.function("tf_exl3_head_screen_refine_m1"), try m.function("tf_exl3_head_screen_refine_m4"), try m.function("tf_exl3_head_screen_refine_m8") },
+            .refine = .{ try m.function("tf_exl3_head_screen_refine_m1"), try m.function("tf_exl3_head_screen_refine_m4"), try m.function("tf_exl3_head_screen_refine_m8"), try m.function("tf_exl3_head_screen_refine_m16"), try m.function("tf_exl3_head_screen_refine_m32"), try m.function("tf_exl3_head_screen_refine_m64") },
             .pack2b = try m.function("tf_exl3_head_screen_2b_pack"),
             .screen2b = .{ try m.function("tf_exl3_head_screen_2b_m1"), try m.function("tf_exl3_head_screen_2b_m4"), try m.function("tf_exl3_head_screen_2b_m8") },
             .screen2b_w12 = .{ try m.function("tf_exl3_head_screen_2b_w12_m16"), try m.function("tf_exl3_head_screen_2b_w12_m32") },
+            .draft_topk = try m.function("tf_exl3_head_screen_draft_topk"),
+            .argmax = try m.function("tf_exl3_head_screen_argmax"),
             .list = undefined,
+            .list8 = undefined,
         };
-        inline for (mm16.widths, 0..) |k2, i| f.list[i] = try m.function(std.fmt.comptimePrint("tf_exl3_mm16_list_k{d}_w4", .{k2}));
+        inline for (mm16.widths, 0..) |k2, i| {
+            f.list[i] = try m.function(std.fmt.comptimePrint("tf_exl3_mm16_list_k{d}_w4", .{k2}));
+            f.list8[i] = try m.function(std.fmt.comptimePrint("tf_exl3_mm8_list_k{d}_w4", .{k2}));
+        }
         return f;
     }
 };
@@ -240,6 +254,7 @@ pub fn buildEx(l: *const Launcher, eye: u64, w: u64, wsq: u64, head: mm16.Member
 
 /// Stage 1 4-bit screen (SIMT default for M=1..8 bandwidth efficiency; `screenW12` exposes gfx12 WMMA variant).
 pub fn screen(l: *const Launcher, a: ScreenArgs, s: S) Error!void {
+    if (a.m > 4) return screenW12(l, a, s);
     return screenSimt(l, a, s);
 }
 
@@ -252,8 +267,9 @@ pub fn screenW12(l: *const Launcher, a: ScreenArgs, s: S) Error!void {
     }
     var args: Args = .{};
     try args.add(a);
-    const f = l.exl3.mm16.screen.screen_w12;
-    try l.go(f, dim(@as(usize, @intCast(a.n)) / 128, 1, 1), dim(128, 1, 1), 0, s, &args);
+    const f = if (rows > 32) l.exl3.mm16.screen.screen_w12_m64 else if (rows > 16) l.exl3.mm16.screen.screen_w12_m32 else l.exl3.mm16.screen.screen_w12;
+    const thr: usize = if (rows > 32) 256 else 128;
+    try l.go(f, dim(@as(usize, @intCast(a.n)) / 128, 1, 1), dim(thr, 1, 1), 0, s, &args);
 }
 
 /// Stage 1 SIMT 4-bit screen.
@@ -272,7 +288,7 @@ pub fn screenSimt(l: *const Launcher, a: ScreenArgs, s: S) Error!void {
 /// Each row's `hot` best blocks of bmax [rows, nb] into list [rows, hot].
 pub fn pick(l: *const Launcher, bmax: u64, list: u64, rows: usize, nb: usize, hot: usize, s: S) Error!void {
     if (!l.dense.wmma12) return invalid("exl3 head screen arch");
-    if (rows == 0 or rows > most_rows_2b or nb == 0 or nb > most_blocks or hot == 0 or hot > most_hot) return invalid("exl3 head screen pick");
+    if (rows == 0 or rows > @max(most_rows, most_rows_2b) or nb == 0 or nb > most_blocks or hot == 0 or hot > most_hot) return invalid("exl3 head screen pick");
     var a: Args = .{};
     try a.add(bmax);
     try a.add(list);
@@ -289,7 +305,8 @@ pub fn mark(l: *const Launcher, a: MarkArgs, s: S) Error!void {
     }
     var args: Args = .{};
     try args.add(a);
-    try l.go(l.exl3.mm16.screen.mark, dim(1, 1, 1), dim(512, 1, 1), 0, s, &args);
+    const grid_x: usize = if (a.flags != 0) @max(@as(usize, @intCast(a.m)), 32) else 1;
+    try l.go(l.exl3.mm16.screen.mark, dim(grid_x, 1, 1), dim(512, 1, 1), 0, s, &args);
 }
 
 /// Stage 2: refine only blocks with need_s2[b] == 1 using Plane 2 (+2-bit residual), writing surv_list[b] = b or -1.
@@ -301,7 +318,7 @@ pub fn refine(l: *const Launcher, a: RefineArgs, s: S) Error!void {
     }
     var args: Args = .{};
     try args.add(a);
-    const f = l.exl3.mm16.screen.refine[if (rows == 1) 0 else if (rows <= 4) 1 else 2];
+    const f = l.exl3.mm16.screen.refine[if (rows == 1) 0 else if (rows <= 4) 1 else if (rows <= 8) 2 else if (rows <= 16) 3 else if (rows <= 32) 4 else 5];
     try l.go(f, dim(@as(usize, @intCast(a.n)) / 128, 1, 1), dim(128, 1, 1), 0, s, &args);
 }
 
@@ -412,13 +429,14 @@ pub fn projectEx(l: *const Launcher, xh: u64, member: mm16.Member, y_kind: c_int
     var args: Args = .{};
     try args.add(a);
     try args.add(list);
-    try l.go(l.exl3.mm16.screen.list[wi], dim(blocks, 1, 1), dim(256, 1, 1), 0, s, &args);
+    const fn_h = if (rows <= 8) l.exl3.mm16.screen.list8[wi] else l.exl3.mm16.screen.list[wi];
+    try l.go(fn_h, dim(blocks, 1, 1), dim(256, 1, 1), 0, s, &args);
 }
 
 test "exl3 head screen: argument structs match the kernel layouts and Qwen4's head fits" {
     try std.testing.expectEqual(@as(usize, 8 * 8 + 4 * 4), @sizeOf(PackArgs));
     try std.testing.expectEqual(@as(usize, 9 * 8 + 4 * 4), @sizeOf(ScreenArgs));
-    try std.testing.expectEqual(@as(usize, 6 * 8 + 4 * 4), @sizeOf(MarkArgs));
+    try std.testing.expectEqual(@as(usize, 7 * 8 + 4 * 4), @sizeOf(MarkArgs));
     try std.testing.expectEqual(@as(usize, 11 * 8 + 4 * 4), @sizeOf(RefineArgs));
     try std.testing.expectEqual(@as(usize, 5 * 8 + 4 * 4), @sizeOf(Screen2bArgs));
     try std.testing.expect(fits(2048, 248320) and takes(8, 2048, 248320) and !takes(8, 1152, 1024) and takes(4, 1152, 1024));
@@ -426,4 +444,33 @@ test "exl3 head screen: argument structs match the kernel layouts and Qwen4's he
     try std.testing.expect(!fits(2048, 248320 + 64) and !fits(8192, 1024) and !fits(2048, 128 * 2049));
     try std.testing.expectEqual(@as(usize, 2048 / 32 * 248320 * 16), code4Bytes(2048, 248320));
     try std.testing.expectEqual(@as(usize, 2048 / 64 * 248320 * 16), code2Bytes(2048, 248320));
+}
+
+/// Fast 1-launch top-k over the `hot` exact-rescored BF16 blocks from `list` (rows <= 32, hot <= 32, topk <= 32).
+pub fn draftTopk(l: *const Launcher, y: u64, list: u64, rows: usize, vocab: usize, hot: usize, topk: usize, out_ids: u64, out_vals: u64, s: S) Error!void {
+    if (!l.dense.wmma12 or rows == 0 or hot == 0 or hot > 32 or topk == 0 or topk > 32) return invalid("exl3 draft_topk");
+    var args: Args = .{};
+    try args.add(y);
+    try args.add(list);
+    try args.add(@as(c_int, @intCast(vocab)));
+    try args.add(@as(c_int, @intCast(hot)));
+    try args.add(@as(c_int, @intCast(topk)));
+    try args.add(out_ids);
+    try args.add(out_vals);
+    try l.go(l.exl3.mm16.screen.draft_topk, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &args);
+}
+
+/// Fast 1-launch exact argmax over the rescored blocks (`list0` + non-negative `surv_list`).
+pub fn argmax(l: *const Launcher, y: u64, list0: u64, surv_list: u64, y_kind: c_int, rows: usize, vocab: usize, hot: usize, out: u64, s: S) Error!void {
+    if (!l.dense.wmma12 or rows == 0 or vocab == 0 or vocab % 128 != 0 or vocab / 128 > most_blocks or hot == 0) return invalid("exl3 head_screen_argmax");
+    var args: Args = .{};
+    try args.add(y);
+    try args.add(list0);
+    try args.add(surv_list);
+    try args.add(y_kind);
+    try args.add(@as(c_int, @intCast(vocab)));
+    try args.add(@as(c_int, @intCast(vocab / 128)));
+    try args.add(@as(c_int, @intCast(hot)));
+    try args.add(out);
+    try l.go(l.exl3.mm16.screen.argmax, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &args);
 }

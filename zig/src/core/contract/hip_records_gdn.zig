@@ -26,7 +26,7 @@ pub const records = [_]Record{
             .{ .vgprs = 97, .sgprs = 61, .lds = 0, .private = 0, .bound = 64, .wave = 32 },
             .{ .vgprs = 95, .sgprs = 61, .lds = 0, .private = 0, .bound = 64, .wave = 32 },
             .{ .vgprs = 95, .sgprs = 61, .lds = 0, .private = 0, .bound = 64, .wave = 32 },
-            .{ .vgprs = 97, .sgprs = 62, .lds = 0, .private = 0, .bound = 64, .wave = 32 },
+            .{ .vgprs = 97, .sgprs = 63, .lds = 0, .private = 0, .bound = 64, .wave = 32 },
         },
     },
     .{
@@ -228,6 +228,15 @@ pub const records = [_]Record{
         },
     },
     .{
+        .launch = .{ .name = "DeltaNet tf_gdn_conv_plan1_128_b1", .symbol = "tf_gdn_conv_plan1_128_b1", .image = "gated_delta", .threads = 256 },
+        .usage = .{
+            .{ .vgprs = 46, .sgprs = 62, .lds = 2612, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 46, .sgprs = 62, .lds = 2612, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 46, .sgprs = 62, .lds = 2612, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 46, .sgprs = 61, .lds = 2612, .private = 0, .bound = 256, .wave = 32 },
+        },
+    },
+    .{
         .launch = .{ .name = "DeltaNet tf_gdn_conv_plan1_128_f16", .symbol = "tf_gdn_conv_plan1_128_f16", .image = "gated_delta", .threads = 256 },
         .usage = .{
             .{ .vgprs = 51, .sgprs = 62, .lds = 2228, .private = 0, .bound = 256, .wave = 32 },
@@ -237,12 +246,30 @@ pub const records = [_]Record{
         },
     },
     .{
+        .launch = .{ .name = "DeltaNet tf_gdn_conv_plan1_128_f16_b1", .symbol = "tf_gdn_conv_plan1_128_f16_b1", .image = "gated_delta", .threads = 256 },
+        .usage = .{
+            .{ .vgprs = 54, .sgprs = 62, .lds = 2612, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 54, .sgprs = 62, .lds = 2612, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 54, .sgprs = 62, .lds = 2612, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 56, .sgprs = 61, .lds = 2612, .private = 0, .bound = 256, .wave = 32 },
+        },
+    },
+    .{
         .launch = .{ .name = "DeltaNet tf_gdn_conv_anchor_128", .symbol = "tf_gdn_conv_anchor_128", .image = "gated_delta", .threads = 256 },
         .usage = .{
             .{ .vgprs = 89, .sgprs = 99, .lds = 19076, .private = 0, .bound = 256, .wave = 32 },
             .{ .vgprs = 88, .sgprs = 101, .lds = 19076, .private = 0, .bound = 256, .wave = 32 },
             .{ .vgprs = 88, .sgprs = 101, .lds = 19076, .private = 0, .bound = 256, .wave = 32 },
             .{ .vgprs = 88, .sgprs = 98, .lds = 19076, .private = 0, .bound = 256, .wave = 32 },
+        },
+    },
+    .{
+        .launch = .{ .name = "DeltaNet tf_gdn_conv_anchor_128_m8", .symbol = "tf_gdn_conv_anchor_128_m8", .image = "gated_delta", .threads = 256 },
+        .usage = .{
+            .{ .vgprs = 89, .sgprs = 99, .lds = 10628, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 88, .sgprs = 101, .lds = 10628, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 88, .sgprs = 101, .lds = 10628, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 88, .sgprs = 98, .lds = 10628, .private = 0, .bound = 256, .wave = 32 },
         },
     },
 };

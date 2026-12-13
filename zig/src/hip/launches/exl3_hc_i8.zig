@@ -86,6 +86,8 @@ pub const HcDownI8Args = extern struct {
     eps: f32,
     m0: c_int,
     m_count: c_int,
+    h_row_stride: c_int = 0,
+    h_stream_stride: c_int = 0,
 };
 
 pub const HcUpI8Args = extern struct {
@@ -109,6 +111,8 @@ pub const HcUpI8Args = extern struct {
     low: c_int,
     m0: c_int,
     m_count: c_int,
+    h_row_stride: c_int = 0,
+    h_stream_stride: c_int = 0,
 };
 
 pub const HcDownI8Mode = enum { auto, n128, n256, m64 };

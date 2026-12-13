@@ -207,3 +207,19 @@ pub fn planGdnConvAnchor(l: *const Launcher, arg: GdnConvAnchorArgs, s: S) Error
     const gz = @as(usize, @intCast(arg.slots));
     try l.go(l.plan.gdn_conv_anchor, dim(gx, gy, gz), dim(256, 1, 1), 0, s, &a);
 }
+
+/// 1-launch fused conv-split + optional FP16 a/b dot + deferred anchor GDN (DK=128, M<=8, prev_n<=16, 256 WGs).
+pub fn planGdnConvAnchorM8(l: *const Launcher, arg: GdnConvAnchorArgs, s: S) Error!void {
+    if ((arg.kind != 1 and arg.kind != 2) or arg.flags == 0 or arg.dv <= 0 or @rem(arg.dv, 32) != 0)
+        return invalid("planned gdn conv anchor m8");
+    if (arg.key_heads < 1 or arg.value_heads <= 0 or arg.value_heads > 65535 or @rem(arg.value_heads, arg.key_heads) != 0)
+        return invalid("planned gdn conv anchor m8");
+    if (arg.slots <= 0 or arg.slots > 65535 or arg.max_window <= 0 or arg.max_window > 16 or arg.kernel < 1 or arg.kernel > 8)
+        return invalid("planned gdn conv anchor m8");
+    var a: Args = .{};
+    try a.add(arg);
+    const gx = @as(usize, @intCast(@divExact(arg.dv, 32)));
+    const gy = @as(usize, @intCast(arg.value_heads));
+    const gz = @as(usize, @intCast(arg.slots));
+    try l.go(l.plan.gdn_conv_anchor_m8, dim(gx, gy, gz), dim(256, 1, 1), 0, s, &a);
+}

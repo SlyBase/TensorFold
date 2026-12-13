@@ -36,12 +36,32 @@ pub fn colTiles(m: usize, n: usize, k: usize) usize {
 /// Rows a gate and up pair takes in one launch with silu(gate) * up as its epilogue.
 pub const pair_rows = 32;
 
+pub const RmsDynConvPrev = extern struct {
+    x: u64,
+    dyn: u64,
+    base: u64,
+    res: u64,
+    norm_w: u64,
+    h_out: u64,
+    flags: u64,
+    eps: f32,
+    pad: i32 = 0,
+};
+
 pub const Functions = struct {
     f: [4][col_tiles.len][groups.len]?Function,
     pair: [2][groups.len]Function,
+    dynconv: [groups.len]Function,
+    rms_dynconv: [groups.len]Function,
+    n1_rms_dynconv: [groups.len]Function,
 
     pub fn load(m: Module) Error!Functions {
-        var fs: Functions = .{ .f = @splat(@splat(@splat(null))), .pair = undefined };
+        var fs: Functions = .{ .f = @splat(@splat(@splat(null))), .pair = undefined, .dynconv = undefined, .rms_dynconv = undefined, .n1_rms_dynconv = undefined };
+        inline for (groups, 0..) |g, gi| {
+            fs.dynconv[gi] = try m.function(std.fmt.comptimePrint("tf_affine_wmma12_m1_dynconv_g{d}", .{g}));
+            fs.rms_dynconv[gi] = try m.function(std.fmt.comptimePrint("tf_affine_wmma12_m1_rms_dynconv_g{d}", .{g}));
+            fs.n1_rms_dynconv[gi] = try m.function(std.fmt.comptimePrint("tf_affine_wmma12_m1_n1_rms_dynconv_g{d}", .{g}));
+        }
         inline for (1..3) |mt| inline for (groups, 0..) |g, gi| {
             fs.pair[mt - 1][gi] = try m.function(std.fmt.comptimePrint("tf_affine_wmma12_m{d}_pair_g{d}", .{ mt, g }));
         };
@@ -88,6 +108,68 @@ pub const Functions = struct {
         try args.add(sides);
         const blocks: u32 = @intCast(@divTrunc(sides.n[0] + 15, 16));
         try hl.launch(f, .{ .grid = .{ .x = blocks }, .block = .{ .x = 32 * waves } }, .{ .r = r, .handle = s }, &args);
+    }
+
+    /// Fused conv projection + dyn_conv(branch=0) -> `xin` and branch=1 -> `a.out16` (`dyn`) in one launch (M <= 16).
+    pub fn goDynConv(fs: *const Functions, r: *const runtime.Runtime, a: affine.Arg, base: u64, xin: u64, conv_group: usize, block_rows: usize, s: abi.Stream) Error!void {
+        const m: usize = @intCast(a.m);
+        const k: usize = @intCast(a.k);
+        const conv_groups = @divExact(k, conv_group);
+        if (m == 0 or m > 16 or conv_groups % 16 != 0 or @as(usize, @intCast(a.n)) != 4 * conv_groups) return error.Invalid;
+        const gi = std.mem.indexOfScalar(u16, &groups, @intCast(a.group)) orelse return error.Invalid;
+        if (s == util.counting) return;
+        var args: hl.Args = .{};
+        try args.add(a);
+        try args.add(base);
+        try args.add(xin);
+        try args.add(@as(c_int, @intCast(conv_group)));
+        try args.add(@as(c_int, @intCast(block_rows)));
+        const blocks: u32 = @intCast(2 * (conv_groups / 16));
+        try hl.launch(fs.dynconv[gi], .{ .grid = .{ .x = blocks }, .block = .{ .x = 32 * waves } }, .{ .r = r, .handle = s }, &args);
+    }
+
+    /// Fused prev dyn_conv(branch=1)+res+RMSNorm -> `a.x` + conv projection + dyn_conv(branch=0) -> `xin` in one launch.
+    pub fn goRmsDynConv(fs: *const Functions, r: *const runtime.Runtime, a: affine.Arg, p: RmsDynConvPrev, base: u64, xin: u64, conv_group: usize, block_rows: usize, s: abi.Stream) Error!void {
+        const m: usize = @intCast(a.m);
+        const k: usize = @intCast(a.k);
+        const conv_groups = @divExact(k, conv_group);
+        const blocks = 4 * (conv_groups / 16);
+        if (m == 0 or m > 16 or m > blocks or blocks > 32 or k > 2048 or conv_groups % 16 != 0 or @as(usize, @intCast(a.n)) != 4 * conv_groups or p.flags == 0) return error.Invalid;
+        const gi = std.mem.indexOfScalar(u16, &groups, @intCast(a.group)) orelse return error.Invalid;
+        if (s == util.counting) return;
+        var args: hl.Args = .{};
+        try args.add(a);
+        try args.add(p);
+        try args.add(base);
+        try args.add(xin);
+        try args.add(@as(c_int, @intCast(conv_group)));
+        try args.add(@as(c_int, @intCast(block_rows)));
+        try hl.launch(fs.rms_dynconv[gi], .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = 32 * waves } }, .{ .r = r, .handle = s }, &args);
+    }
+
+    /// Fused m1_n1 BF16 projection + (rms_dynconv when `conv.words != 0`, else rms / dyn_conv_rms tail) in one launch.
+    pub fn goN1RmsDynConv(fs: *const Functions, r: *const runtime.Runtime, proj: affine.Arg, conv: affine.Arg, p: RmsDynConvPrev, base: u64, xin: u64, conv_group: usize, block_rows: usize, s: abi.Stream) Error!void {
+        const m: usize = @intCast(proj.m);
+        const n: usize = @intCast(proj.n);
+        const blocks = (n + 15) / 16;
+        if (m == 0 or m > 16 or n == 0 or n > 2048 or blocks > 128 or p.flags == 0) return error.Invalid;
+        if (conv.words != 0) {
+            const k: usize = @intCast(conv.k);
+            const conv_groups = @divExact(k, conv_group);
+            const tail = 4 * (conv_groups / 16);
+            if (k != n or conv_groups % 16 != 0 or m > tail or tail > 32 or tail > blocks or @as(usize, @intCast(conv.n)) != 4 * conv_groups or conv.group != proj.group) return error.Invalid;
+        } else if (m > blocks) return error.Invalid;
+        const gi = std.mem.indexOfScalar(u16, &groups, @intCast(proj.group)) orelse return error.Invalid;
+        if (s == util.counting) return;
+        var args: hl.Args = .{};
+        try args.add(proj);
+        try args.add(conv);
+        try args.add(p);
+        try args.add(base);
+        try args.add(xin);
+        try args.add(@as(c_int, @intCast(conv_group)));
+        try args.add(@as(c_int, @intCast(block_rows)));
+        try hl.launch(fs.n1_rms_dynconv[gi], .{ .grid = .{ .x = @intCast(blocks) }, .block = .{ .x = 32 * waves } }, .{ .r = r, .handle = s }, &args);
     }
 };
 

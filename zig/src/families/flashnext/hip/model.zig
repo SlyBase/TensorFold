@@ -127,7 +127,7 @@ pub const Mixer = union(enum) { linear: Linear, sparse: Sparse };
 pub const Layer = struct { ahc: Hc, mhc: Hc, mixer: Mixer, moe: Routed };
 
 /// The n-gram layer: key and value projections stacked, three norms' fp32 scales (W), the conv's fp32 taps (W, taps).
-pub const Ple = struct { layer: usize, kv: Projection, key_scale: u64, query_scale: u64, conv_scale: u64, conv: u64 };
+pub const Ple = struct { layer: usize, kv: Projection, kv_q: u64 = 0, kv_sc: u64 = 0, kv_w12: bool = false, key_scale: u64, query_scale: u64, conv_scale: u64, conv: u64 };
 
 /// The MTP head, whole on the drafting rank: input norms, projections, one sparse layer, its mixer, draft-vocab rows.
 pub const Head = struct {

@@ -578,3 +578,9 @@ __device__ __forceinline__ void hc_mix_i8_body(const void* act, int x_kind, cons
 }
 
 }  // namespace tf_exl3
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_exl3_plain_col_i8_m8(const void* __restrict__ x, int x_kind, const int8_t* __restrict__ w_q,
+                        const float* __restrict__ w_sc, void* __restrict__ y, int y_kind, int rows, int n, int k) {
+    tf_exl3::plain_col_i8_body<8, 2>(x, x_kind, w_q, w_sc, y, y_kind, rows, n, k);
+}

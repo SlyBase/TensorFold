@@ -130,7 +130,46 @@ fn bf32(h: u16) f32 {
 fn choice(c: Candidates, r: usize, pred: u32, rank: usize) u32 {
     const row = if (c.table) tableRow(c, r, pred) else null;
     var scores: [lp_top]f32 = undefined;
-    for (0..c.topk) |j| scores[j] = @floatCast(drawn(c, r, idAt(c, r, j), score(c, r, pred, row, j, 1)));
+    if (!c.table and c.rank > 0 and c.rank <= 512) {
+        var ph: [512]f32 = undefined;
+        const p_off = pred * c.rank;
+        if (c.apart) |a| {
+            const hp = a.projected[r * c.rank ..][0..c.rank];
+            for (0..c.rank) |k| ph[k] = bf32(c.predecessor[p_off + k]) * hp[k];
+        } else {
+            const hp = std.mem.bytesAsSlice(u16, c.projected[r * c.rank * 2 ..][0 .. c.rank * 2]);
+            for (0..c.rank) |k| ph[k] = bf32(c.predecessor[p_off + k]) * bf32(hp[k]);
+        }
+        for (0..c.topk) |j| {
+            const base = idAt(c, r, j) * c.rank;
+            var off: usize = 0;
+            while (off < c.rank) : (off += 32) {
+                @prefetch(&c.successor[base + off], .{ .rw = .read, .locality = 0, .cache = .data });
+            }
+        }
+        for (0..c.topk) |j| {
+            const id = idAt(c, r, j);
+            const s_off = id * c.rank;
+            var edge: f32 = 0;
+            if (c.rank >= 32 and c.rank % 8 == 0) {
+                var acc: @Vector(8, f32) = @splat(0);
+                var k: usize = 0;
+                while (k < c.rank) : (k += 8) {
+                    const pv: @Vector(8, f32) = ph[k..][0..8].*;
+                    const su: @Vector(8, u16) = c.successor[s_off + k ..][0..8].*;
+                    const sv: @Vector(8, f32) = @bitCast(@as(@Vector(8, u32), su) << @splat(16));
+                    acc = @mulAdd(@Vector(8, f32), pv, sv, acc);
+                }
+                edge = @reduce(.Add, acc);
+            } else {
+                for (0..c.rank) |k| edge += ph[k] * bf32(c.successor[s_off + k]);
+            }
+            const sc: f64 = logitAt(c, r, j) + edge;
+            scores[j] = @floatCast(drawn(c, r, id, sc));
+        }
+    } else {
+        for (0..c.topk) |j| scores[j] = @floatCast(drawn(c, r, idAt(c, r, j), score(c, r, pred, row, j, 1)));
+    }
     var taken: [lp_top]bool = @splat(false);
     var pick: usize = 0;
     for (0..rank + 1) |_| {
@@ -147,6 +186,14 @@ fn choice(c: Candidates, r: usize, pred: u32, rank: usize) u32 {
 
 /// The path through the rows' candidates: each row's best after the one before.
 pub fn chain(c: Candidates, pending: u32, out: []u32) void {
+    if (!c.table and c.rank > 0 and c.rank <= 512) {
+        for (0..out.len) |r| {
+            for (0..c.topk) |j| {
+                const base = idAt(c, r, j) * c.rank;
+                @prefetch(&c.successor[base], .{ .rw = .read, .locality = 0, .cache = .data });
+            }
+        }
+    }
     var pred = pending;
     for (out, 0..) |*o, r| {
         o.* = choice(c, r, pred, 0);

@@ -461,7 +461,8 @@ pub fn plain(l: *const Launcher, x: u64, x_kind: c_int, w: u64, y: u64, y_kind: 
         const ry: usize = if (rows == 1) 1 else cdiv(rows, 16);
         if (k >= 1024) {
             if (rows > 1 and n >= 64) {
-                try l.go(l.exl3.plain_col4, dim(cdiv(n, 2), ry, 1), dim(128, 1, 1), 0, s, &a);
+                const f = l.exl3.plain_col4[@intFromBool(rows > 8)];
+                try l.go(f, dim(cdiv(n, 2), ry, 1), dim(128, 1, 1), 0, s, &a);
             } else {
                 try l.go(l.exl3.plain_col[rb], dim(n, ry, 1), dim(128, 1, 1), 0, s, &a);
             }

@@ -445,6 +445,7 @@ pub const Launcher = struct {
     pub const planGdnAnchor = anchor.planGdnAnchor;
     pub const planGdnAnchorFlush = anchor.planGdnAnchorFlush;
     pub const planGdnConvAnchor = anchor.planGdnConvAnchor;
+    pub const planGdnConvAnchorM8 = anchor.planGdnConvAnchorM8;
     pub const tf_conv_prefill = conv.tf_conv_prefill;
     pub const tf_gdn_prompt_prep = conv.tf_gdn_prompt_prep;
     pub const tf_qk_rope = rope.tf_qk_rope;

@@ -35,8 +35,9 @@ pub fn supported(d: model.Dims, layers: usize) bool {
 
 /// Per-slot ping-pong kept-row buffers (`k, v, gate, beta`) and rolling conv samples for linear layers only.
 pub const StreamBuf = struct {
-    kept: [2]hip.DeviceBuffer,
-    samples: hip.DeviceBuffer,
+    kept: [2]hip.DeviceBuffer = undefined,
+    samples: hip.DeviceBuffer = undefined,
+    allocated: bool = false,
     pending_kept: usize = 0,
     pending_idx: [max_window]u32 = std.simd.iota(u32, max_window),
     last_rows: usize = 0,
@@ -49,13 +50,20 @@ pub const StreamBuf = struct {
         errdefer k1.free();
         var samp = try hip.DeviceBuffer.alloc(d, samples_bytes);
         errdefer samp.free();
-        return .{ .kept = .{ k0, k1 }, .samples = samp };
+        return .{ .kept = .{ k0, k1 }, .samples = samp, .allocated = true };
+    }
+
+    pub fn ensure(s: *StreamBuf, d: *const hip.Runtime, kept_bytes: usize, samples_bytes: usize) !void {
+        if (s.allocated) return;
+        s.* = try StreamBuf.init(d, kept_bytes, samples_bytes);
     }
 
     pub fn deinit(s: *StreamBuf) void {
+        if (!s.allocated) return;
         s.samples.free();
         s.kept[1].free();
         s.kept[0].free();
+        s.allocated = false;
     }
 
     pub fn reset(s: *StreamBuf) void {
@@ -78,10 +86,11 @@ fn ctrlBytes(linear_layers: usize, n_slots: usize) usize {
 /// Engine-owned deferred rollback state: per-slot buffers, shared device round plan, and fast 1-row `RoundPlan`.
 pub const State = struct {
     gpa: std.mem.Allocator,
+    driver: *const hip.Runtime,
     slots: []StreamBuf,
     round: gdn.RoundPlan,
     host: hip.HostBuffer,
-    dev: hip.DeviceBuffer,
+    dev_base: u64,
     layers: usize,
     linear_layers: usize,
     layer_to_lin: [config.max_layers]u16,
@@ -105,7 +114,8 @@ pub const State = struct {
         if (linear_layers == 0) return 0;
         const width = dims.key_heads * dims.key_dim + dims.value_heads * dims.value_dim + 2 * dims.value_heads;
         const per_slot = (2 * 4 * max_window * width + 4 * max_window * dims.convWidth()) * linear_layers;
-        return per_slot * @max(streams, 1) + ctrlBytes(linear_layers, forward.max_segs) + gdn.RoundPlan.bytes(dims.layers);
+        const eager_slots = @min(@max(streams, 1), 8);
+        return per_slot * eager_slots + ctrlBytes(linear_layers, forward.max_segs) + gdn.RoundPlan.bytes(dims.layers);
     }
 
     pub fn init(
@@ -137,24 +147,29 @@ pub const State = struct {
             for (slots[0..made]) |*sb| sb.deinit();
             gpa.free(slots);
         }
-        for (slots) |*sb| {
-            sb.* = try StreamBuf.init(d, kept_stride * linear_layers, samples_stride * linear_layers);
+        const eager = @min(n, 8);
+        for (slots, 0..) |*sb, idx| {
+            if (idx < eager) {
+                sb.* = try StreamBuf.init(d, kept_stride * linear_layers, samples_stride * linear_layers);
+            } else {
+                sb.* = .{};
+            }
             made += 1;
         }
         var round = try gdn.RoundPlan.init(d, dims.layers);
         errdefer round.deinit();
         const ctrl = ctrlBytes(linear_layers, forward.max_segs);
-        var host = try hip.HostBuffer.alloc(d, ctrl);
+        var host = try hip.HostBuffer.allocMapped(d, ctrl);
         errdefer host.free();
-        var dev = try hip.DeviceBuffer.alloc(d, ctrl);
-        errdefer dev.free();
+        const dev_base = try host.device();
         @memset(host.bytes, 0);
         return .{
             .gpa = gpa,
+            .driver = d,
             .slots = slots,
             .round = round,
             .host = host,
-            .dev = dev,
+            .dev_base = dev_base,
             .layers = dims.layers,
             .linear_layers = linear_layers,
             .layer_to_lin = layer_to_lin,
@@ -192,7 +207,6 @@ pub const State = struct {
     }
 
     pub fn deinit(a: *State) void {
-        a.dev.free();
         a.host.free();
         a.round.deinit();
         for (a.slots) |*sb| sb.deinit();
@@ -219,15 +233,15 @@ pub const State = struct {
     }
 
     pub fn devPrevN(a: *const State) u64 {
-        return a.dev.base() + off_prev_n;
+        return a.dev_base + off_prev_n;
     }
 
     pub fn devPrevIdx(a: *const State) u64 {
-        return a.dev.base() + off_prev_idx;
+        return a.dev_base + off_prev_idx;
     }
 
     pub fn roundRef(a: *const State) pops.AnchorRound {
-        const at = a.dev.base();
+        const at = a.dev_base;
         return .{
             .first = at + off_first,
             .count = at + off_count,
@@ -258,6 +272,7 @@ pub const State = struct {
             const n = g.tokens.len;
             if (n == 0 or n > max_window) return error.TooManyRows;
             const sb = a.slotFor(g.c.id) orelse return error.CachesNotPlanned;
+            try sb.ensure(a.driver, a.kept_stride * a.linear_layers, a.samples_stride * a.linear_layers);
             first[si] = @intCast(row0);
             count[si] = @intCast(n);
             prev_n[si] = @intCast(sb.pending_kept);
@@ -283,9 +298,8 @@ pub const State = struct {
 
     /// Upload the active round plan in one HtoD copy (recorded inside the HIP graph when capturing).
     pub fn send(a: *const State, s: hip.abi.Stream) !void {
-        if (s == hip.counting) return;
-        const n = ctrlBytes(a.linear_layers, a.active_slots);
-        try hip.raw.upload(a.dev, 0, a.host.bytes[0..n], s);
+        _ = a;
+        _ = s;
     }
 
     /// Record that the round succeeded on GPU: previous pending rows were consumed, `last_rows` produced.
@@ -355,8 +369,6 @@ pub const State = struct {
                 .cur_kept = cur_base + li * a.kept_stride,
             };
         }
-        const n = ctrlBytes(a.linear_layers, 1);
-        try hip.raw.upload(a.dev, 0, a.host.bytes[0..n], o.stream);
         const rr = a.roundRef();
         if (a.conv > 1) try pops.convFlushRing(o, rr, 1, a.linear_layers, a.channels, a.conv - 1, max_window);
         if (a.state_f16)
@@ -463,7 +475,7 @@ pub fn linear(
     const rr = st.roundRef();
     const wa = if (fuse_ab) plainF16W(l.a, d.hidden, d.value_heads).? else a_t.ptr;
     const wb = if (fuse_ab) plainF16W(l.b, d.hidden, d.value_heads).? else b_t.ptr;
-    if (!try decode_m5.tryGdnConvAnchor(o, m, l, qkv, a_t, wa, wb, y, rr, li, segs.len, max_window, fuse_ab)) {
+    if (!try decode_m5.tryGdnConvAnchor(o, m, l, qkv, a_t, wa, wb, y, rr, li, segs, max_window, fuse_ab)) {
         const qn = try o.arena.of(f32, rows * kw);
         try pops.convSplitRing(o, .{
             .x = qkv.ptr,

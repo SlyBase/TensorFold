@@ -168,8 +168,9 @@ pub fn stage(m: *const model.Model, host: *Host, segs: []const Seg, window: bool
     var rows: usize = 0;
     for (segs) |g| rows += g.tokens.len;
     const pinned = host.ple_pin != null;
+    if (window and !pinned) if (host.ple_pipe) |pp| pp.settleAhead();
     const n16 = if (pinned) 0 else rows * ngram.heads;
-    host.late.on = window and !pinned and rows <= host.late.ids.len and ple_late.fits(m);
+    host.late.on = window and !pinned and !t.workers.resident and rows <= host.late.ids.len and ple_late.fits(m);
     var n_qsa: usize = 0;
     var batch_qsa = window and segs.len > 1 and m.kv_tier == .device;
     if (batch_qsa) {
@@ -519,24 +520,22 @@ pub fn runWithPrefetch(
             }
         }
         if (hf.on) {
-            try hf.preAttn(o, m, layer.ahc, rows);
-            if (cap_taps) {
-                if (m.taps.at(i)) |slot| {
-                    const use_prompt = !window and m.taps.prompt_ring != 0 and m.taps.prompt_rows > 0;
-                    const ring_rows = if (use_prompt) m.taps.prompt_rows else m.taps.rows;
-                    const r0: usize = if (use_prompt) rows -| ring_rows else 0;
-                    try hip.plan_ops.tapRingRows(o, at(hf.mix, r0 * d.hidden), in.rings + 8 * r0, in.pos + 4 * r0, rows - r0, d.hidden, slot, m.taps.n, ring_rows);
-                }
-            }
+            const tap_slot = if (cap_taps) m.taps.at(i) else null;
+            const use_p = !window and m.taps.prompt_ring != 0 and m.taps.prompt_rows > 0;
+            const ring_r = if (use_p) m.taps.prompt_rows else m.taps.rows;
+            const r0: usize = if (use_p) rows -| ring_r else 0;
+            const tap: hc.FuseState.TapOut = if (tap_slot != null and r0 == 0) .{ .rings = in.rings, .pos = in.pos, .slot = @intCast(tap_slot.?), .n = @intCast(m.taps.n), .rows = @intCast(ring_r) } else .{};
+            const tapped = try hf.preAttn(o, m, layer.ahc, rows, tap);
+            if (tap_slot) |slot| if (!tapped) try hip.plan_ops.tapRingRows(o, at(hf.mix, r0 * d.hidden), in.rings + 8 * r0, in.pos + 4 * r0, rows - r0, d.hidden, slot, m.taps.n, ring_r);
             const mix_mark = o.arena.mark();
             const branch = switch (layer.mixer) {
                 .linear => |l| try mixers.linear(o, m, l, segs, i, hf.mix, rows, window),
                 .sparse => |s| try mixers.sparse(o, m, d, s, segs, i, hf.mix, rows, dev_pos, host, .{ .ends = in.ends, .complete = in.complete, .bound = in.bound, .sparse_slots = qsa_slots }),
             };
-            try hf.preMoe(o, m, layer.mhc, branch, rows);
+            const pre_r = try hf.preMoe(o, m, layer.mhc, layer.moe, branch, rows);
             o.arena.release(mix_mark);
             const moe_mark = o.arena.mark();
-            hf.pending_y = try hip.moe.run(o, m.act, layer.moe, hf.mix, rows, !window);
+            hf.pending_y = try hip.moe.runPreRouted(o, m.act, layer.moe, hf.mix, rows, !window, pre_r);
             hf.pending_mark = moe_mark;
             if (i + 1 == m.ple.layer) try hf.flushPending(o, m, m.layers[i + 1].ahc.scale, rows);
             continue;

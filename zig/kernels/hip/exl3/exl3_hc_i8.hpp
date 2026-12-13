@@ -48,6 +48,8 @@ struct Exl3HcDownI8Args {
     float eps;
     int m0;
     int m_count;
+    int h_row_stride;
+    int h_stream_stride;
 };
 
 struct Exl3HcUpI8Args {
@@ -71,6 +73,8 @@ struct Exl3HcUpI8Args {
     int low;
     int m0;
     int m_count;
+    int h_row_stride;
+    int h_stream_stride;
 };
 
 // 1-instruction hardware v_rcp_f32 sigmoid/silu (~1 ULP fp32 >> bf16 7-bit; avoids 15-inst IEEE fp32 divide).

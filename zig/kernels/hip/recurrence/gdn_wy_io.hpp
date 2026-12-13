@@ -41,8 +41,8 @@ tf_gdn_wy_conv(tf::rocm::WyConvArgs a) {
     const uint16_t* qkv16 = static_cast<const uint16_t*>(a.qkv);
 
     if (blk < nMain) {
-        const int c_idx = blk / wgs_h;
-        const int hd = (blk % wgs_h) * 4 + hw;
+        const int c_idx = blk % chunks;
+        const int hd = ((blk / chunks + c_idx) % wgs_h) * 4 + hw;
         if (hd >= total_heads) return;
         const int r0_sub = c_idx * BT;
         const int c0 = hd * D + l16 * 8;

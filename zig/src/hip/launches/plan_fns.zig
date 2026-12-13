@@ -32,10 +32,12 @@ pub const PlanFns = struct {
     gdn: [2]Function, // dk 128, 16
     gdn1: Function, // dk 128, single-token multi-slot (0 LDS)
     gdn_conv1: Function, // dk 128, fused conv + a/b + single-token multi-slot
+    gdn_conv1_b1: Function, // dk 128, 1 WG per value head for batched multi-slot (>=4)
     gdn_replay: [2]Function, // dk 128, 16
     gdn_anchor: Function,
     gdn_anchor_flush: Function,
     gdn_conv_anchor: Function,
+    gdn_conv_anchor_m8: Function,
     page_write: Function,
     page_gather: Function,
 
@@ -65,10 +67,12 @@ pub const PlanFns = struct {
             .gdn = .{ try gd.function("tf_gdn_plan_128"), try gd.function("tf_gdn_plan_16") },
             .gdn1 = try gd.function("tf_gdn_plan1_128"),
             .gdn_conv1 = try gd.function("tf_gdn_conv_plan1_128"),
+            .gdn_conv1_b1 = try gd.function("tf_gdn_conv_plan1_128_b1"),
             .gdn_replay = .{ try gd.function("tf_gdn_replay_128"), try gd.function("tf_gdn_replay_16") },
             .gdn_anchor = try gd.function("tf_gdn_anchor_128"),
             .gdn_anchor_flush = try gd.function("tf_gdn_anchor_flush_128"),
             .gdn_conv_anchor = try gd.function("tf_gdn_conv_anchor_128"),
+            .gdn_conv_anchor_m8 = try gd.function("tf_gdn_conv_anchor_128_m8"),
             .page_write = try pl.function("tf_page_write"),
             .page_gather = try pl.function("tf_page_gather"),
         };

@@ -22,6 +22,8 @@ pub const HcFns = struct {
     norm_gates_mix_i8_wmma_m1: Function,
     mix_i8: [2]Function,
     plain_col_i8: [2]Function,
+    plain_col_i8_m8: Function,
+    plain_wmma_i8: Function,
     gates_q6: [2]Function,
     norm_gates_q6: [2]Function,
     mix_q6: [2]Function,
@@ -30,6 +32,9 @@ pub const HcFns = struct {
     mix_i8_wmma: Function,
     gates_mix_i8_wmma: Function,
     norm_gates_mix_i8_wmma: Function,
+    norm_gates_mix_i8_wmma_m64: Function,
+    norm_gates_mix_router_i8_wmma: Function,
+    norm_gates_mix_router_i8_wmma_m64: Function,
 
     pub fn load(m: Module) Error!HcFns {
         const buckets = [_]u32{ 1, 16 };
@@ -53,6 +58,11 @@ pub const HcFns = struct {
         f.mix_i8_wmma = try m.function("tf_exl3_hc_mix_i8_wmma_b");
         f.gates_mix_i8_wmma = try m.function("tf_exl3_hc_gates_mix_i8_wmma_b");
         f.norm_gates_mix_i8_wmma = try m.function("tf_exl3_hc_norm_gates_mix_i8_wmma_b");
+        f.norm_gates_mix_i8_wmma_m64 = try m.function("tf_exl3_hc_norm_gates_mix_i8_wmma_m64_b");
+        f.norm_gates_mix_router_i8_wmma = try m.function("tf_exl3_hc_norm_gates_mix_router_i8_wmma_b");
+        f.norm_gates_mix_router_i8_wmma_m64 = try m.function("tf_exl3_hc_norm_gates_mix_router_i8_wmma_m64_b");
+        f.plain_col_i8_m8 = try m.function("tf_exl3_plain_col_i8_m8");
+        f.plain_wmma_i8 = try m.function("tf_exl3_plain_wmma_i8_b");
         return f;
     }
 };
@@ -124,6 +134,10 @@ pub fn plainColI8(
     try a.add(@as(c_int, @intCast(rows)));
     try a.add(@as(c_int, @intCast(n)));
     try a.add(@as(c_int, @intCast(k)));
+    if (rows >= 2 and rows <= 8) {
+        try l.go(l.exl3.hc.plain_col_i8_m8, dim(cdiv(n, 2), 1, 1), dim(128, 1, 1), 0, s, &a);
+        return;
+    }
     const rb: usize = @intFromBool(rows > 1);
     const gx: usize = if (rb == 0) n else cdiv(n, 4);
     const ry: usize = if (rb == 0) 1 else cdiv(rows, 16);
@@ -409,7 +423,7 @@ pub fn hcMixQ6(
 }
 
 /// Zeroed device workspace bytes for zero-spin-wait HC fusion (512B self-clearing flags + 2*16*4128 fp32 partials).
-pub const hc_fuse_work_bytes: usize = 512 + 2 * 16 * (4096 + 32) * @sizeOf(f32);
+pub const hc_fuse_work_bytes: usize = 512 + (68 * 1024 + 68 * 1024) * @sizeOf(f32);
 
 /// Maximum rows tiled in one hcGatesI8Wmma call (7 tiles * 17 flags = 119 <= 128 flags, 488 KB <= hc_fuse_work_bytes).
 pub const hc_wmma_max_rows: usize = 7 * 16;
@@ -450,6 +464,12 @@ pub const HcGatesMixWmmaArgs = extern struct {
     up_q: u64,
     up_sc: u64,
     mixed: u64,
+    tap_rings: u64 = 0,
+    tap_pos: u64 = 0,
+    tap_slot: c_int = 0,
+    tap_n: c_int = 0,
+    tap_rows: c_int = 0,
+    tap_pad: c_int = 0,
 };
 
 /// hcGatesI8Wmma then hcMixI8Wmma (mixing `gates.x`) in one launch for M=1..16: the same bytes, one launch fewer.
@@ -469,7 +489,7 @@ pub fn hcGatesMixI8Wmma(l: *const Launcher, arg: HcGatesMixWmmaArgs, s: S) Error
 
 /// The gates+mix launch's blocks: 4 streams of cdiv(n_down, 16) gates tiles, then 64 mix blocks of 32 dims.
 pub fn gatesMixBlocks(n_down: c_int) usize {
-    return 4 * cdiv(@as(usize, @intCast(n_down)), 16) + 64;
+    return 4 * cdiv(@as(usize, @intCast(n_down)), 16);
 }
 
 /// GFX12 BF16 WMMA INT8 W_up + sigmoid mix tiled by 16 rows (dims=2048, streams=4, low=256, 44 VGPRs).
@@ -546,4 +566,29 @@ test "exl3 plain: the WMMA tile takes wide prompt products only" {
     try std.testing.expect(!usePlainW12(true, 0x1000, 0x2000, 1024, 40, 8192));
     try std.testing.expect(!usePlainW12(true, 0x1000, 0x2000, 1024, 10240, 96));
     try std.testing.expect(!usePlainW12(true, 0x1008, 0x2000, 1024, 10240, 2048));
+}
+
+pub fn plainColWmmaI8(l: *const Launcher, x: u64, w_q: u64, w_sc: u64, y: u64, rows: usize, n: usize, k: usize, s: S) Error!void {
+    if (!l.dense.wmma12 or !l.hc_i8 or rows == 0 or rows > 128 or n == 0 or n % 16 != 0 or k == 0 or k % 256 != 0)
+        return invalid("exl3 plain_wmma_i8");
+    var a: Args = .{};
+    try a.add(x);
+    try a.add(w_q);
+    try a.add(w_sc);
+    try a.add(y);
+    try a.add(@as(c_int, @intCast(rows)));
+    try a.add(@as(c_int, @intCast(n)));
+    try a.add(@as(c_int, @intCast(k)));
+    try l.go(l.exl3.hc.plain_wmma_i8, dim(n / 16, cdiv(rows, 16), 1), dim(256, 1, 1), 0, s, &a);
+}
+
+pub fn packColW12(src: []const u8, dst: []u8, rows: usize, k: usize) void {
+    std.debug.assert(rows % 16 == 0 and k % 32 == 0 and src.len == rows * k and dst.len == rows * k);
+    for (0..(rows / 16)) |p| for (0..(k / 32)) |k32| for (0..32) |lane| {
+        const row = p * 16 + (lane & 15);
+        const out = p * k * 16 + (k32 * 32 + lane) * 16;
+        const in0 = row * k + k32 * 32 + 8 * (lane >> 4);
+        @memcpy(dst[out..][0..8], src[in0..][0..8]);
+        @memcpy(dst[out + 8 ..][0..8], src[in0 + 16 ..][0..8]);
+    };
 }

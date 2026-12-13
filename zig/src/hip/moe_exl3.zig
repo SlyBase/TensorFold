@@ -6,6 +6,7 @@ const fus = @import("launches/exl3_fused.zig");
 const pre = @import("launches/exl3_prefill.zig");
 const w4a8 = @import("launches/exl3_w4a8.zig");
 const int8 = @import("ops/exl3_int8.zig");
+const storedMatrix = @import("ops/exl3.zig").storedMatrix;
 const dec = @import("moe_exl3_decode.zig");
 const mul24 = @import("moe_exl3_mul24.zig");
 const w4a8_rot = @import("launches/exl3_w4a8_rot.zig");
@@ -47,16 +48,16 @@ pub fn fitsGrouped(e: Set, experts: usize, d: usize) bool {
     return exl3_launch.fits(1, d, w) and exl3_launch.fits(1, w, d);
 }
 
-/// `x` (rows, D) to (rows, D) in `kind`: grouped prefill (FP16-WMMA or W4A8), fused decode at 1..128 rows, else scalar.
 pub fn run(o: Ops, kind: Kind, r: Routed, s: Stacks, x: Tensor, rows: usize) ops.Error!Tensor {
-    if (r.remap != 0) return error.BadShape; // one rank holds every expert
-    if (s.routed.gate.exl3) |hg| if (hg.mul24) return mul24.run(o, kind, r, s, x, rows);
-    const d = r.experts.dims;
-    if (o.prefill and !o.window and rows >= grouped_min_rows and fitsGrouped(s.routed, r.count(), d)) {
-        if (o.l.exl3_adapter.moeInt8()) return runW4A8(o, kind, r, s, x, rows);
-        return runGrouped(o, kind, r, s, x, rows);
+    return runPreRouted(o, kind, r, s, x, rows, null);
+}
+pub fn runPreRouted(o: Ops, kind: Kind, r: Routed, s: Stacks, x: Tensor, rows: usize, pre_r: ?@import("moe.zig").PreRouted) ops.Error!Tensor {
+    if (r.remap != 0) return error.BadShape;
+    if (s.routed.gate.exl3) |hg| if (hg.mul24) return mul24.runPreRouted(o, kind, r, s, x, rows, pre_r);
+    if (o.prefill and !o.window and rows >= grouped_min_rows and fitsGrouped(s.routed, r.count(), r.experts.dims)) {
+        return if (o.l.exl3_adapter.moeInt8()) runW4A8(o, kind, r, s, x, rows) else runGrouped(o, kind, r, s, x, rows);
     }
-    if (try dec.run(o, kind, r, s.table, s.routed.gate.n, x, rows)) |out| return out;
+    if (try dec.runPreRouted(o, kind, r, s.table, s.routed.gate.n, x, rows, pre_r)) |out| return out;
     return runScalar(o, kind, r, s, x, rows);
 }
 
@@ -183,7 +184,7 @@ fn routedGrouped(o: Ops, e: Set, x: Tensor, pick: u64, pairs: usize, slots: usiz
     const xu = try o.arena.take(pairs * d * 2);
     _ = try pre.moeRotInSubMs(o.l, x.ptr, @backingInt(x.kind), items, item_count, members, hg.suh, hu.suh, xg, xu, d, slots, cap, pairs, o.stream);
     const xd = try o.arena.take(pairs * w * 2);
-    const gu_st = exl3_launch.stored(0, hg.halves, w);
+    const gu_st = storedMatrix(hg, d, w);
     const gu_se = exl3_launch.expertWords(hg.halves, d, w);
     _ = try pre.moeGateUpSubMs(o.l, hg.halves, .{
         .xg = xg,
@@ -207,7 +208,7 @@ fn routedGrouped(o: Ops, e: Set, x: Tensor, pick: u64, pairs: usize, slots: usiz
         .act_mode = 3,
         .item_start = 0,
     }, cap, pairs, o.stream);
-    const dn_st = exl3_launch.stored(0, hd.halves, d);
+    const dn_st = storedMatrix(hd, w, d);
     const dn_se = exl3_launch.expertWords(hd.halves, w, d);
     _ = try pre.moeDownSubMs(o.l, hd.halves, .{
         .xd = xd,
@@ -250,7 +251,7 @@ fn sharedGrouped(o: Ops, e: Set, x: Tensor, rows: usize, d: usize, limit: f32) o
         .k = @intCast(d),
         .m0 = 0,
     }, o.stream);
-    const gu_st = exl3_launch.stored(0, hg.halves, w);
+    const gu_st = storedMatrix(hg, d, w);
     _ = try pre.denseGateUpSubMs(o.l, hg.halves, .{
         .xg = xg,
         .xu = xu,
@@ -271,7 +272,7 @@ fn sharedGrouped(o: Ops, e: Set, x: Tensor, rows: usize, d: usize, limit: f32) o
         .m_count = @intCast(rows),
         .nb0 = 0,
     }, o.stream);
-    const dn_st = exl3_launch.stored(0, hd.halves, d);
+    const dn_st = storedMatrix(hd, w, d);
     _ = try pre.denseSubMs(o.l, hd.halves, .{
         .mat = .{
             .xh = xd,
@@ -337,7 +338,7 @@ fn routedW4A8Impl(o: Ops, e: Set, x: Tensor, pick: u64, pairs: usize, slots: usi
     const cap = pre.moeCapacity(pairs, experts, w4a8.moe_tile);
     const scratch = try o.arena.take(w4a8.routeScratchBytes(experts));
     const members = try o.arena.of(i32, pairs);
-    const use_tok_rot = x.kind == .bf16 and d <= 2048 and d % 128 == 0;
+    const use_tok_rot = x.kind == .bf16 and d <= 2048 and d % 128 == 0 and (d != 2048 or pairs / slots < 512);
     const inv_pos = if (use_tok_rot) try o.arena.of(i32, pairs) else 0;
     const items = try o.arena.of(i32, cap * 3);
     const item_count = try o.arena.of(i32, 1);
@@ -393,7 +394,7 @@ fn routedW4A8Impl(o: Ops, e: Set, x: Tensor, pick: u64, pairs: usize, slots: usi
                 .item_start = 0,
             }, cap, pairs, o.stream);
         }
-        const gu_st = exl3_launch.stored(0, hg.halves, w);
+        const gu_st = storedMatrix(hg, d, w);
         const gu_se = exl3_launch.expertWords(hg.halves, d, w);
         _ = try w4a8_rot.moeGateUpSplitSubMs(o.l, hg.halves, .{
             .xg_q = xg_q,
@@ -438,10 +439,10 @@ fn routedW4A8Impl(o: Ops, e: Set, x: Tensor, pick: u64, pairs: usize, slots: usi
         .item_start = 0,
     }, cap, pairs, o.stream);
     if (acc_hc) |ctx| {
-        try route.downCombineAccHc(o, hd.halves, hd.trellis, hd.svh, xd_q, xd_sc, xd_sm, items, item_count, members, cap, pairs, slots, w, d, ctx);
+        try route.downCombineAccHc(o, hd, xd_q, xd_sc, xd_sm, items, item_count, members, cap, pairs, slots, w, d, ctx);
         return 0;
     }
-    const dn_st = exl3_launch.stored(0, hd.halves, d);
+    const dn_st = storedMatrix(hd, w, d);
     const dn_se = exl3_launch.expertWords(hd.halves, w, d);
     _ = try w4a8.moeDownSubMs(o.l, hd.halves, .{
         .xd_q = xd_q,
@@ -493,7 +494,7 @@ fn sharedW4A8(o: Ops, e: Set, x: Tensor, rows: usize, d: usize, y_kind: c_int) o
     }, o.stream);
     const g_out: Tensor = .{ .ptr = try o.arena.take(rows * w * 2), .kind = .bf16 };
     const u_out: Tensor = .{ .ptr = try o.arena.take(rows * w * 2), .kind = .bf16 };
-    const gu_st = exl3_launch.stored(0, hg.halves, w);
+    const gu_st = storedMatrix(hg, d, w);
     try int8.denseGroup(o, hg.halves, .{
         .mats = .{
             .{ .xq = xg_q, .x_scale = xg_sc, .x_sum = xg_sm, .t = hg.trellis, .stride_k = @intCast(gu_st.stride_k), .stride_nb = @intCast(gu_st.stride_nb), .svh = hg.svh, .y = g_out.ptr, .y_kind = 2, .n = @intCast(w) },
@@ -512,7 +513,7 @@ fn sharedW4A8(o: Ops, e: Set, x: Tensor, rows: usize, d: usize, y_kind: c_int) o
     const xd_sc = try o.arena.of(f32, rows);
     const xd_sm = try o.arena.of(f32, rows);
     _ = try w4a8.siluRotInSubMs(o.l, g_out.ptr, u_out.ptr, 2, hd.suh, xd_q, xd_sc, xd_sm, rows, w, o.stream);
-    const dn_st = exl3_launch.stored(0, hd.halves, d);
+    const dn_st = storedMatrix(hd, w, d);
     try int8.dense(o, hd.halves, .{
         .mat = .{
             .xq = xd_q,

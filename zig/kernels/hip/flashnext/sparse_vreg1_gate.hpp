@@ -31,6 +31,16 @@ namespace {
 
 #if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12_generic__)
 
+__device__ __forceinline__ void svg_lds_barrier() {
+#if defined(__GFX11__) || defined(__GFX12__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    svg_lds_barrier();
+#endif
+}
+
 template <int kKind>
 __device__ __forceinline__ uint32_t vreg_gate_pack2(float y0, float y1, uint32_t gw) {
     if constexpr (kKind == 2) {
@@ -49,7 +59,7 @@ __device__ __forceinline__ uint32_t vreg_gate_pack2(float y0, float y1, uint32_t
 template <int kKind>
 __device__ __forceinline__ void sparse_vreg1_gate_impl(FnSparseVreg1GateArgs a) {
     constexpr int kDim = 256, kGqa = 8, kNks = 16, kW = 8;
-    constexpr int kPassDt = 8, kPassDim = kPassDt * 16;  // 128 dims/pass -> 32 KiB LDS, 2 passes
+    constexpr int kPassDt = 4, kPassDim = kPassDt * 16;  // 64 dims/pass -> 16 KiB LDS, 4 passes (fixes >32 KiB LDS cliff)
     constexpr float kGrow = 14.0f;
 
     const int tid = threadIdx.x;
@@ -102,7 +112,7 @@ __device__ __forceinline__ void sparse_vreg1_gate_impl(FnSparseVreg1GateArgs a) 
             sm.qf[t][3][lane] = vreg_pk_f16(hi4.z * mul, hi4.w * mul);
         }
     }
-    __syncthreads();
+    svg_lds_barrier();
 
     // 2. Tile-aligned sub-split across eff_parts * 8 waves
     const int total_sub = eff_parts * kW;
@@ -225,7 +235,7 @@ __device__ __forceinline__ void sparse_vreg1_gate_impl(FnSparseVreg1GateArgs a) 
         sm_m[wave][c] = m_ref;
         sm_l[wave][c] = lrow;
     }
-    __syncthreads();
+    svg_lds_barrier();
 
     const int hl = wave;
     float top = -INFINITY;
@@ -259,42 +269,39 @@ __device__ __forceinline__ void sparse_vreg1_gate_impl(FnSparseVreg1GateArgs a) 
                 *reinterpret_cast<vreg_v8f*>(&sm.o[wave][c][dt * 16 + 8 * h]) = acc[p0 + dt];
             }
         }
-        __syncthreads();
-        const int dbase = lane * 4;
-        float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+        svg_lds_barrier();
+        const int dbase = lane * 2;
+        float2 sum = make_float2(0.f, 0.f);
 #pragma unroll 1
         for (int w = 0; w < kW; ++w) {
-            const float4 v = *reinterpret_cast<const float4*>(&sm.o[w][hl][dbase]);
+            const float2 v = *reinterpret_cast<const float2*>(&sm.o[w][hl][dbase]);
             sum.x += v.x * ww[w];
             sum.y += v.y * ww[w];
-            sum.z += v.z * ww[w];
-            sum.w += v.w * ww[w];
         }
         const int col = p0 * 16 + dbase;
         if (eff_parts == 1) {
-            const uint2 gv2 = *reinterpret_cast<const uint2*>(qg16 + row_head * 512 + 256 + col);
-            const uint32_t o0 = vreg_gate_pack2<kKind>(sum.x * inv_l, sum.y * inv_l, gv2.x);
-            const uint32_t o1 = vreg_gate_pack2<kKind>(sum.z * inv_l, sum.w * inv_l, gv2.y);
-            *reinterpret_cast<uint2*>(out16 + row_head * kDim + col) = make_uint2(o0, o1);
+            const uint32_t gw = *reinterpret_cast<const uint32_t*>(qg16 + row_head * 512 + 256 + col);
+            *reinterpret_cast<uint32_t*>(out16 + row_head * kDim + col) =
+                vreg_gate_pack2<kKind>(sum.x * inv_l, sum.y * inv_l, gw);
         } else {
             const long long out = row_head * a.parts + part;
-            *reinterpret_cast<float4*>(a.parts_o + out * kDim + col) = sum;
+            *reinterpret_cast<float2*>(a.parts_o + out * kDim + col) = sum;
         }
-        if (p0 + kPassDt < kNks) __syncthreads();
+        if (p0 + kPassDt < kNks) svg_lds_barrier();
     }
     if (eff_parts == 1) return;
 
     // 4. Last-Split merge across 0..eff_parts-1 (all 8 heads in parallel, 1 head per wave)
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-    __syncthreads();
+    svg_lds_barrier();
     if (tid == 0) {
         const int fidx = r * a.kv_heads + g;
         const unsigned int prev =
-            __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+            __scoped_atomic_fetch_add(&a.flags[fidx], 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
         is_last_s = (static_cast<int>(prev) == eff_parts - 1) ? 1 : 0;
         if (is_last_s) __scoped_atomic_store_n(&a.flags[fidx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
     }
-    __syncthreads();
+    svg_lds_barrier();
     if (!is_last_s) return;
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
 

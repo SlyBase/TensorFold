@@ -362,3 +362,134 @@ test "exl3 mul24: decI8Group, mm16F16Group (mixed K4+K6), and decI8Gnorm are bit
         try std.testing.expectEqualSlices(u16, g0[0..n0], g1);
     }
 }
+
+test "exl3 mul24: packMul24Nb (stride_k==0) is 0-ULP bit-exact vs raw for decI8, mm16F16, denseI8, denseF16, and prepack" {
+    const t = try Rig.open(1 << 20);
+    defer t.close();
+    if (!t.on.dense.wmma12) return error.SkipZigTest;
+    var rng: rig.Rng = .{ .state = 0x2499 };
+    const m: usize = 16;
+    const k: usize = 512;
+    const n: usize = 256;
+
+    const x_bf = try gpa.alloc(u16, m * k);
+    defer gpa.free(x_bf);
+    for (x_bf) |*v| v.* = @intCast(@as(u32, @bitCast(@as(f32, @floatCast(rng.normal() * 0.5)))) >> 16);
+    const suh = try gpa.alloc(u16, k);
+    defer gpa.free(suh);
+    const svh = try gpa.alloc(u16, n);
+    defer gpa.free(svh);
+    for (suh) |*v| v.* = @bitCast(@as(f16, if (rng.next() & 1 == 0) 1.0 else -1.0));
+    for (svh) |*v| v.* = @bitCast(@as(f16, if (rng.next() & 1 == 0) 1.0 else -1.0));
+
+    var dx = try t.upload(x_bf);
+    defer dx.free();
+    var dsuh = try t.upload(suh);
+    defer dsuh.free();
+    var dsvh = try t.upload(svh);
+    defer dsvh.free();
+    var dy_raw = try t.alloc(m * n * 2);
+    defer dy_raw.free();
+    var dy_pk = try t.alloc(m * n * 2);
+    defer dy_pk.free();
+    var dz = try t.alloc(8 * m * n * 4);
+    defer dz.free();
+    var dxq = try t.alloc(m * k);
+    defer dxq.free();
+    var dxsc = try t.alloc(m * 4);
+    defer dxsc.free();
+    var dxsm = try t.alloc(m * 4);
+    defer dxsm.free();
+    var dxh = try t.alloc(m * k * 2);
+    defer dxh.free();
+
+    _ = try w4a8.rotInGroupSubMs(&t.on, .{
+        .x = at(dx),
+        .x_kind = 2,
+        .suh = .{ at(dsuh), 0, 0, 0 },
+        .xq = .{ at(dxq), 0, 0, 0 },
+        .x_scale = .{ at(dxsc), 0, 0, 0 },
+        .x_sum = .{ at(dxsm), 0, 0, 0 },
+        .count = 1,
+        .m = m,
+        .k = k,
+        .m0 = 0,
+    }, t.stream.handle);
+    try exl3.rotIn(&t.on, at(dx), 2, at(dsuh), at(dxh), m, k, t.stream.handle);
+
+    for ([_]u8{ 8, 12 }) |halves| {
+        const w = fmt.Width{ .halves = halves };
+        const raw_words = try gpa.alloc(u32, (k / 16) * (n / 16) * (w.halves * 4));
+        defer gpa.free(raw_words);
+        for (raw_words) |*v| v.* = @truncate(rng.next());
+        const pk_words = try gpa.alloc(u32, raw_words.len);
+        defer gpa.free(pk_words);
+        @import("core").quant.exl3.packMul24Nb(std.mem.sliceAsBytes(raw_words), std.mem.sliceAsBytes(pk_words), k, n, halves);
+
+        var dt_raw = try t.upload(raw_words);
+        defer dt_raw.free();
+        var dt_pk = try t.upload(pk_words);
+        defer dt_pk.free();
+        const st_raw = exl3.stored(at(dt_raw), halves, n);
+        const mult: usize = if (halves == 8) 16 else 24;
+        const pk_snb: c_longlong = @intCast(k * mult);
+
+        // 1. decI8 (SK=2)
+        try m24.decI8(&t.on, halves, .{ .x = at(dx), .suh = at(dsuh), .t = st_raw.words, .stride_k = @intCast(st_raw.stride_k), .stride_nb = @intCast(st_raw.stride_nb), .svh = at(dsvh), .y = at(dy_raw), .z = at(dz), .flags = t.on.exl3.flags, .n = n, .x_kind = 2, .y_kind = 2, .m = m, .k = k, .sk = 2, .rot = 1 }, t.stream.handle);
+        try m24.decI8(&t.on, halves, .{ .x = at(dx), .suh = at(dsuh), .t = at(dt_pk), .stride_k = @intCast(8 * 4 * @as(usize, halves)), .stride_nb = pk_snb, .svh = at(dsvh), .y = at(dy_pk), .z = at(dz), .flags = t.on.exl3.flags, .n = n, .x_kind = 2, .y_kind = 2, .m = m, .k = k, .sk = 2, .rot = 1 }, t.stream.handle);
+        try t.stream.synchronize();
+        const r1 = try rig.download(u16, dy_raw);
+        defer gpa.free(r1);
+        const g1 = try rig.download(u16, dy_pk);
+        defer gpa.free(g1);
+        try std.testing.expectEqualSlices(u16, r1, g1);
+
+        // 2. mm16F16 (SK=2)
+        try m24.mm16F16(&t.on, halves, .{ .x = at(dx), .suh = at(dsuh), .t = st_raw.words, .stride_k = @intCast(st_raw.stride_k), .stride_nb = @intCast(st_raw.stride_nb), .svh = at(dsvh), .y = at(dy_raw), .z = at(dz), .flags = t.on.exl3.flags, .n = n, .x_kind = 2, .y_kind = 2, .m = m, .k = k, .sk = 2, .rot = 1 }, t.stream.handle);
+        try m24.mm16F16(&t.on, halves, .{ .x = at(dx), .suh = at(dsuh), .t = at(dt_pk), .stride_k = @intCast(8 * 4 * @as(usize, halves)), .stride_nb = pk_snb, .svh = at(dsvh), .y = at(dy_pk), .z = at(dz), .flags = t.on.exl3.flags, .n = n, .x_kind = 2, .y_kind = 2, .m = m, .k = k, .sk = 2, .rot = 1 }, t.stream.handle);
+        try t.stream.synchronize();
+        const r2 = try rig.download(u16, dy_raw);
+        defer gpa.free(r2);
+        const g2 = try rig.download(u16, dy_pk);
+        defer gpa.free(g2);
+        try std.testing.expectEqualSlices(u16, r2, g2);
+
+        // 3. denseI8
+        try m24.denseI8SubMs(&t.on, halves, .{ .mat = .{ .xq = at(dxq), .x_scale = at(dxsc), .x_sum = at(dxsm), .t = st_raw.words, .stride_k = @intCast(st_raw.stride_k), .stride_nb = @intCast(st_raw.stride_nb), .svh = at(dsvh), .y = at(dy_raw), .y_kind = 2, .n = n }, .m = m, .k = k, .m0 = 0, .m_count = m, .nb0 = 0 }, t.stream.handle);
+        try m24.denseI8SubMs(&t.on, halves, .{ .mat = .{ .xq = at(dxq), .x_scale = at(dxsc), .x_sum = at(dxsm), .t = at(dt_pk), .stride_k = @intCast(8 * 4 * @as(usize, halves)), .stride_nb = pk_snb, .svh = at(dsvh), .y = at(dy_pk), .y_kind = 2, .n = n }, .m = m, .k = k, .m0 = 0, .m_count = m, .nb0 = 0 }, t.stream.handle);
+        try t.stream.synchronize();
+        const r3 = try rig.download(u16, dy_raw);
+        defer gpa.free(r3);
+        const g3 = try rig.download(u16, dy_pk);
+        defer gpa.free(g3);
+        try std.testing.expectEqualSlices(u16, r3, g3);
+
+        // 4. denseF16
+        try m24.denseF16SubMs(&t.on, halves, .{ .xh = at(dxh), .t = st_raw.words, .stride_k = @intCast(st_raw.stride_k), .stride_nb = @intCast(st_raw.stride_nb), .svh = at(dsvh), .y = at(dy_raw), .y_kind = 2, .m = m, .k = k, .n = n, .m0 = 0, .m_count = m, .nb0 = 0 }, t.stream.handle);
+        try m24.denseF16SubMs(&t.on, halves, .{ .xh = at(dxh), .t = at(dt_pk), .stride_k = @intCast(8 * 4 * @as(usize, halves)), .stride_nb = pk_snb, .svh = at(dsvh), .y = at(dy_pk), .y_kind = 2, .m = m, .k = k, .n = n, .m0 = 0, .m_count = m, .nb0 = 0 }, t.stream.handle);
+        try t.stream.synchronize();
+        const r4 = try rig.download(u16, dy_raw);
+        defer gpa.free(r4);
+        const g4 = try rig.download(u16, dy_pk);
+        defer gpa.free(g4);
+        try std.testing.expectEqualSlices(u16, r4, g4);
+
+        // 5. prepackNbGroup
+        var dq_raw = try t.alloc(k * n);
+        defer dq_raw.free();
+        var dq_pk = try t.alloc(k * n);
+        defer dq_pk.free();
+        try m24.prepackNbGroup(&t.on, halves, .{ .t = .{ st_raw.words, 0, 0, 0 }, .q = .{ at(dq_raw), 0, 0, 0 }, .stride_k = .{ @intCast(st_raw.stride_k), 0, 0, 0 }, .n_nb = .{ n / 128, 0, 0, 0 }, .n_k32 = k / 32, .count = 1 }, t.stream.handle);
+        try m24.prepackNbGroup(&t.on, halves, .{ .t = .{ at(dt_pk), 0, 0, 0 }, .q = .{ at(dq_pk), 0, 0, 0 }, .stride_k = .{ @intCast(8 * 4 * @as(usize, halves)), 0, 0, 0 }, .n_nb = .{ n / 128, 0, 0, 0 }, .n_k32 = k / 32, .count = 1 }, t.stream.handle);
+        try t.stream.synchronize();
+        const r5 = try rig.download(u8, dq_raw);
+        defer gpa.free(r5);
+        const g5 = try rig.download(u8, dq_pk);
+        defer gpa.free(g5);
+        try std.testing.expectEqualSlices(u8, r5, g5);
+    }
+}
+
+comptime {
+    _ = @import("exl3_mul24_pf_test.zig");
+}

@@ -128,12 +128,14 @@ __device__ __forceinline__ void screen_2b_body(const HeadScreen2bArgs& a) {
         if (r < M) {
             const float v = out[r];
             const long long at = (long long)r * N + j;
-            if (a.y_kind == 2) {
-                static_cast<uint16_t*>(a.y)[at] = float_to_bf16(v);
-            } else if (a.y_kind == 0) {
-                static_cast<float*>(a.y)[at] = v;
-            } else {
-                static_cast<__half*>(a.y)[at] = __float2half_rn(v);
+            if (a.y != nullptr) {
+                if (a.y_kind == 2) {
+                    static_cast<uint16_t*>(a.y)[at] = float_to_bf16(v);
+                } else if (a.y_kind == 0) {
+                    static_cast<float*>(a.y)[at] = v;
+                } else {
+                    static_cast<__half*>(a.y)[at] = __float2half_rn(v);
+                }
             }
             float m = a.y_kind == 2 ? __uint_as_float(static_cast<uint32_t>(float_to_bf16(v)) << 16) : v;
 #pragma unroll
@@ -253,12 +255,11 @@ __device__ __forceinline__ void screen_2b_w12_body(const HeadScreen2bArgs& a) {
                 if (r < M) {
                     if (a.y_kind == 2) {
                         const uint16_t b = float_to_bf16(v);
-                        static_cast<uint16_t*>(a.y)[at] = b;
+                        if (a.y != nullptr) static_cast<uint16_t*>(a.y)[at] = b;
                         kept = __uint_as_float(static_cast<uint32_t>(b) << 16);
-                    } else if (a.y_kind == 0) {
-                        static_cast<float*>(a.y)[at] = v;
-                    } else {
-                        static_cast<__half*>(a.y)[at] = __float2half_rn(v);
+                    } else if (a.y != nullptr) {
+                        if (a.y_kind == 0) static_cast<float*>(a.y)[at] = v;
+                        else static_cast<__half*>(a.y)[at] = __float2half_rn(v);
                     }
                 }
                 m = fmaxf(m, kept);
@@ -316,3 +317,118 @@ extern "C" __global__ void __launch_bounds__(128) tf_exl3_head_screen_2b_w12_m32
     TF_EXL3_SCREEN2B_W12_BODY(2)
 }
 #undef TF_EXL3_SCREEN2B_W12_BODY
+
+namespace tf_exl3 {
+
+__device__ __forceinline__ uint32_t draft_bf16_ord16(uint16_t b) {
+    if ((b & 0x7fffu) > 0x7f80u) return 0u;
+    const uint32_t u = b;
+    return (u & 0x8000u) ? (0x7fffu - (u & 0x7fffu)) : (0x8000u + u);
+}
+
+__device__ __forceinline__ uint32_t draft_wave_max32(uint32_t v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = max(v, __shfl_xor(v, o, 32));
+    return v;
+}
+
+__device__ __forceinline__ void screen_draft_topk_body(const uint16_t* __restrict__ y, const int* __restrict__ list,
+                                                       int vocab, int hot, int topk, int* __restrict__ out_ids,
+                                                       uint16_t* __restrict__ out_vals) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ int s_blk[32];
+    __shared__ uint32_t s_cand[256];
+    // Sort hot <= 32 block IDs ascending in wave 0 (15-cycle bitonic sort!) & deduplicate -> smaller local idx == smaller tok_id!
+    if (wave == 0) {
+        int b = (lane < hot) ? list[row * hot + lane] : 0x7fffffff;
+#pragma unroll
+        for (int k = 2; k <= 32; k <<= 1) {
+#pragma unroll
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const int other = __shfl_xor(b, j, 32);
+                const bool asc = ((lane & k) == 0);
+                const bool swap = asc ? (((lane & j) == 0) ? (b > other) : (b < other))
+                                      : (((lane & j) == 0) ? (b < other) : (b > other));
+                if (swap) b = other;
+            }
+        }
+        const int prev = __shfl_up(b, 1, 32);
+        if (lane > 0 && b == prev) b = 0x7fffffff;
+        s_blk[lane] = (b == 0x7fffffff) ? -1 : b;
+    }
+    lds_barrier();
+
+    const uint16_t* yrow = y + static_cast<long long>(row) * vocab;
+    uint32_t pks[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) pks[i] = 0u;
+    const int b_per_w = (hot + 7) >> 3;
+    for (int bi = 0; bi < b_per_w && bi < 4; ++bi) {
+        const int bidx = wave * b_per_w + bi;
+        const int blk = (bidx < 32) ? s_blk[bidx] : -1;
+        if (blk >= 0) {
+            const int base_id = blk * 128 + lane * 4;
+            const uint2 raw = *gl(reinterpret_cast<const uint2*>(yrow + base_id));
+            const uint32_t lbase = static_cast<uint32_t>(bidx * 128 + lane * 4);
+            pks[bi * 4 + 0] = (draft_bf16_ord16(static_cast<uint16_t>(raw.x & 0xffffu)) << 16) | (0xffffu - (lbase + 0u));
+            pks[bi * 4 + 1] = (draft_bf16_ord16(static_cast<uint16_t>(raw.x >> 16)) << 16) | (0xffffu - (lbase + 1u));
+            pks[bi * 4 + 2] = (draft_bf16_ord16(static_cast<uint16_t>(raw.y & 0xffffu)) << 16) | (0xffffu - (lbase + 2u));
+            pks[bi * 4 + 3] = (draft_bf16_ord16(static_cast<uint16_t>(raw.y >> 16)) << 16) | (0xffffu - (lbase + 3u));
+        }
+    }
+
+    const int n_pks = min(16, b_per_w * 4);
+    for (int k = 0; k < topk; ++k) {
+        uint32_t best = 0u;
+        int best_i = 0;
+        for (int i = 0; i < n_pks; ++i) {
+            if (pks[i] > best) { best = pks[i]; best_i = i; }
+        }
+        const uint32_t wbest = draft_wave_max32(best);
+        if (best == wbest && wbest != 0u) pks[best_i] = 0u;
+        if (lane == 0) s_cand[wave * topk + k] = wbest;
+    }
+    lds_barrier();
+
+    if (wave == 0) {
+        const int total = 8 * topk;
+        uint32_t c[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int p = lane + j * 32;
+            c[j] = (p < total) ? s_cand[p] : 0u;
+        }
+        for (int k = 0; k < topk; ++k) {
+            uint32_t best = 0u;
+            int best_j = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (c[j] > best) { best = c[j]; best_j = j; }
+            }
+            const uint32_t wbest = draft_wave_max32(best);
+            if (best == wbest && wbest != 0u) c[best_j] = 0u;
+            if (lane == 0) {
+                const uint32_t lidx = 0xffffu - (wbest & 0xffffu);
+                const int id = s_blk[lidx >> 7] * 128 + static_cast<int>(lidx & 127u);
+                out_ids[row * topk + k] = id;
+                const uint16_t ord = static_cast<uint16_t>(wbest >> 16);
+                out_vals[row * topk + k] = (ord & 0x8000u) ? static_cast<uint16_t>(ord ^ 0x8000u) : static_cast<uint16_t>(~ord);
+            }
+        }
+    }
+}
+
+}  // namespace tf_exl3
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_exl3_head_screen_draft_topk(const uint16_t* __restrict__ y, const int* __restrict__ list, int vocab, int hot,
+                               int topk, int* __restrict__ out_ids, uint16_t* __restrict__ out_vals) {
+#if TF_DEVICE_WMMA_GFX12
+    tf_exl3::screen_draft_topk_body(y, list, vocab, hot, topk, out_ids, out_vals);
+#else
+    (void)y; (void)list; (void)vocab; (void)hot; (void)topk; (void)out_ids; (void)out_vals; __builtin_trap();
+#endif
+}

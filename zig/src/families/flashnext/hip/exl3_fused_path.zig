@@ -79,7 +79,6 @@ pub fn canFuseLinear(l: model.Linear, d: model.Dims, rows: usize) bool {
     const hz = l.z.exl3 orelse return false;
     const ho = l.out.exl3 orelse return false;
     if (hq.experts != 1 or hz.experts != 1 or ho.experts != 1) return false;
-    if (hq.mul24 or hz.mul24 or ho.mul24) return false;
     if (l.qkv.partial or l.z.partial or l.out.partial) return false;
     if (hq.halves != hz.halves or l.qkv.k != d.hidden or l.z.k != d.hidden) return false;
     if (!exl3.fits(rows, l.qkv.k, l.qkv.n) or !exl3.fits(rows, l.z.k, l.z.n) or !exl3.fits(rows, l.out.k, l.out.n))
@@ -97,8 +96,8 @@ pub fn canFuseSparse(s: model.Sparse, d: model.Dims, rows: usize) bool {
     const hi = s.index.exl3 orelse return false;
     const ho = s.o.exl3 orelse return false;
     if (hq.experts != 1 or hk.experts != 1 or hv.experts != 1 or hi.experts != 1 or ho.experts != 1) return false;
-    if (hq.mul24 or hk.mul24 or hv.mul24 or hi.mul24 or ho.mul24) return false;
     if (s.q.partial or s.k.partial or s.v.partial or s.index.partial or s.o.partial) return false;
+    if (hq.mul24 or hk.mul24 or hv.mul24 or hi.mul24 or ho.mul24) return false;
     if (hq.halves != hk.halves or hq.halves != hv.halves or hq.halves != hi.halves) return false;
     if (s.q.k != d.hidden or s.k.k != d.hidden or s.v.k != d.hidden or s.index.k != d.hidden) return false;
     if (d.head_dim == 0 or d.head_dim % 128 != 0) return false;
@@ -160,9 +159,8 @@ pub fn hcPreFused(
         .h_row_stride = @intCast(hl.row_stride),
         .h_stream_stride = @intCast(hl.stream_stride),
     };
-    try fus.hcDownGates(o.l, w_kind, dn_args, o.stream);
-
     if (use_fp8) {
+        try fus.hcDownGates(o.l, w_kind, dn_args, o.stream);
         for (suhs, 0..) |su, idx| {
             suh_arr[idx] = su;
             xh_arr[idx] = try o.arena.take(rows * d.hidden);
@@ -221,6 +219,7 @@ pub fn hcPreFused(
         .h_row_stride = @intCast(hl.row_stride),
         .h_stream_stride = @intCast(hl.stream_stride),
     };
+    try fus.hcDownGates(o.l, w_kind, dn_args, o.stream);
     if (fus.hc_pre.useUp(w_kind, kind, @intCast(d.streams), @intCast(d.hidden), @intCast(d.low))) {
         try fus.hc_pre.launchUp(o.l, up_args, o.stream);
     } else {

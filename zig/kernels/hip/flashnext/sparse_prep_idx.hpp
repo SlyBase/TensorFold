@@ -50,6 +50,16 @@ struct FnSparsePrepIdxArgs {
     const FnSparseSlot* slots;  // null: every row is of the stream kv_k/kv_v/raw/pooled/cap/raw_cap name
 };
 
+__device__ __forceinline__ void sp_lds_barrier() {
+#if defined(__GFX11__) || defined(__GFX12__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    sp_lds_barrier();
+#endif
+}
+
 __device__ __forceinline__ int sp_scan256(int v, int* waves) {
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     int x = v;
@@ -58,9 +68,9 @@ __device__ __forceinline__ int sp_scan256(int v, int* waves) {
         const int y = __shfl_up(x, off, 32);
         if (lane >= off) x += y;
     }
-    __syncthreads();
+    sp_lds_barrier();
     if (lane == 31) waves[wave] = x;
-    __syncthreads();
+    sp_lds_barrier();
     if (wave == 0) {
         int w = lane < 8 ? waves[lane] : 0;
 #pragma unroll
@@ -70,7 +80,7 @@ __device__ __forceinline__ int sp_scan256(int v, int* waves) {
         }
         if (lane < 8) waves[lane] = w;
     }
-    __syncthreads();
+    sp_lds_barrier();
     return x - v + (wave > 0 ? waves[wave - 1] : 0);
 }
 
@@ -87,7 +97,7 @@ __device__ __forceinline__ void sp_sort512_256t(int* s, int t) {
                 s[i] = b;
                 s[ix] = a;
             }
-            __syncthreads();
+            sp_lds_barrier();
         }
     }
 }
@@ -100,7 +110,7 @@ __device__ __forceinline__ void sp_select_fallback256(const float* sc, int nb, u
     int need = need11;
     for (int shift = 14; shift >= 0; shift -= 7) {
         if (t < 128) hist[t] = 0;
-        __syncthreads();
+        sp_lds_barrier();
         for (int i = t; i < nb4; i += 256) {
             const FnF32x4 v = fn_ld_g_f4(sc + (i << 2));
 #pragma unroll
@@ -113,14 +123,14 @@ __device__ __forceinline__ void sp_select_fallback256(const float* sc, int nb, u
             const unsigned k = fn_order(fn_ld_g(sc + (nb4 << 2) + t));
             if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 127u], 1);
         }
-        __syncthreads();
+        sp_lds_barrier();
         if (t == 0) {
             int above = 0, bin = 127;
             while (bin > 0 && above + hist[bin] < need) above += hist[bin--];
             *s_cut = prefix | (static_cast<unsigned>(bin) << shift);
             *s_need = need - above;
         }
-        __syncthreads();
+        sp_lds_barrier();
         prefix = *s_cut;
         need = *s_need;
         mask |= 127u << shift;
@@ -142,7 +152,7 @@ __device__ __forceinline__ void sp_select_fallback256(const float* sc, int nb, u
         if (k == prefix) take = pe++ < need;
         if (take) s_out[out++] = b;
     }
-    __syncthreads();
+    sp_lds_barrier();
 }
 
 // Compute bf16 pooled+normed+rotated block `b` on the fly for tail blocks completed inside this batch (b*4 + 3 >= p0).
@@ -319,7 +329,7 @@ tf_fn_sparse_prep_idx_sel_bf16(const FnSparsePrepIdxArgs a) {
         sp_norm_rope<2, 4>(a.idx, at, a.iq_norm, a.eps, a.pos[r], a.theta, sq[wave], nullptr, 0);
     }
     for (int i = tid; i < 2048; i += 256) sh[i] = 0;
-    __syncthreads();
+    sp_lds_barrier();
 
     float q0[4], q1[4], q2[4], q3[4];
 #pragma unroll
@@ -370,7 +380,7 @@ tf_fn_sparse_prep_idx_sel_bf16(const FnSparsePrepIdxArgs a) {
             atomicAdd(&sh[fn_order(val) >> 21], 1);
         }
     }
-    __syncthreads();
+    sp_lds_barrier();
 
     // 3. Flush local histogram to work[r].hist and arrive on work[r].pad[0] (zero spin-wait).
     FnSelWork* work = static_cast<FnSelWork*>(a.work);
@@ -380,14 +390,14 @@ tf_fn_sparse_prep_idx_sel_bf16(const FnSparsePrepIdxArgs a) {
         if (c) atomicAdd(&gh[i], c);
     }
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-    __syncthreads();
+    sp_lds_barrier();
     if (tid == 0) {
         unsigned int* done = reinterpret_cast<unsigned int*>(&work[r].pad[0]);
-        const unsigned int prev = __scoped_atomic_fetch_add(done, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+        const unsigned int prev = __scoped_atomic_fetch_add(done, 1u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
         s_is_last = (static_cast<int>(prev) == a.nwg - 1) ? 1 : 0;
         if (s_is_last) __scoped_atomic_store_n(done, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
     }
-    __syncthreads();
+    sp_lds_barrier();
     if (!s_is_last) return;
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
 
@@ -419,7 +429,7 @@ tf_fn_sparse_prep_idx_sel_bf16(const FnSparsePrepIdxArgs a) {
         s_gt_cnt = 0;
         s_eq_cnt = 0;
     }
-    __syncthreads();
+    sp_lds_barrier();
 
     const unsigned t11 = static_cast<unsigned>(s_t11);
     const int eq_total = s_eq_total;
@@ -457,37 +467,37 @@ tf_fn_sparse_prep_idx_sel_bf16(const FnSparsePrepIdxArgs a) {
                 eq_b[idx] = b;
             }
         }
-        __syncthreads();
+        sp_lds_barrier();
 
         unsigned prefix = t11 << 21, mask = 0xFFE00000u;
         int need = need11;
         for (int shift = 14; shift >= 0; shift -= 7) {
             if (tid < 128) sh[tid] = 0;
-            __syncthreads();
+            sp_lds_barrier();
             for (int i = tid; i < eq_total; i += 256) {
                 const unsigned k = eq_k[i];
                 if ((k & mask) == prefix) atomicAdd(&sh[(k >> shift) & 127u], 1);
             }
-            __syncthreads();
+            sp_lds_barrier();
             if (tid == 0) {
                 int above = 0, bin = 127;
                 while (bin > 0 && above + sh[bin] < need) above += sh[bin--];
                 s_cut = prefix | (static_cast<unsigned>(bin) << shift);
                 s_need = need - above;
             }
-            __syncthreads();
+            sp_lds_barrier();
             prefix = s_cut;
             need = s_need;
             mask |= 127u << shift;
         }
         if (tid == 0) s_eq_cnt = 0;
-        __syncthreads();
+        sp_lds_barrier();
         for (int i = tid; i < eq_total; i += 256) {
             const unsigned k = eq_k[i];
             if (k > prefix) s_out[atomicAdd(&s_gt_cnt, 1)] = eq_b[i];
             else if (k == prefix) sh[atomicAdd(&s_eq_cnt, 1)] = eq_b[i];
         }
-        __syncthreads();
+        sp_lds_barrier();
         const int tie_cnt = s_eq_cnt;
         if (need > 0) {
             if (tie_cnt <= need) {
@@ -501,7 +511,7 @@ tf_fn_sparse_prep_idx_sel_bf16(const FnSparsePrepIdxArgs a) {
                 }
             }
         }
-        __syncthreads();
+        sp_lds_barrier();
     } else {
         sp_select_fallback256(sc, nb, t11, need11, sh, s_out, s_waves, &s_cut, &s_need, tid);
     }

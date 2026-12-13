@@ -11,6 +11,7 @@ const Error = t.Error;
 const Tensor = t.Tensor;
 const Projection = quant.Projection;
 const Matrix = quant.exl3.Matrix;
+const storedMatrix = @import("exl3.zig").storedMatrix;
 
 /// Rows the low-M decode kernels take at most, in 16-row slices; a pass past it takes the prompt kernels' rounding.
 pub const max_rows: usize = launch.verify_most_rows;
@@ -31,7 +32,7 @@ fn mmPlan(o: Ops, halves: u32, count: usize, k: usize, total_nb: usize) ?MmPlan 
     if (!o.l.dense.wmma12 or o.l.exl3.flags == 0 or std.mem.indexOfScalar(u32, &mm.widths, halves) == null) return null;
     const rot = total_nb <= launch.Fns.flags_cap;
     if (!rot and count != 1) return null;
-    const sk: usize = if (rot) mm.splitK(k) else @intFromBool(mm.sliceFits(k, 1));
+    const sk: usize = if (rot) mm.splitKFor(k, total_nb) else @intFromBool(mm.sliceFits(k, 1));
     return if (sk == 0) null else .{ .rot = rot, .sk = sk };
 }
 
@@ -46,10 +47,10 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out
     const n: usize = proj.n;
     const kind: t.Kind = if (f32_out or x.kind != .bf16) .f32 else .bf16;
     const out: Tensor = .{ .ptr = try o.arena.take(m * n * kind.size()), .kind = kind };
-    const tr = launch.stored(h.trellis, h.halves, n);
+    const tr = storedMatrix(h, k, n);
     const one = [_]launch.mm16.Member{.{ .suh = h.suh, .t = tr, .svh = h.svh, .y = out.ptr, .n = n }};
     const wide = n / 128 >= 64;
-    if (wide and try projectMany(o, x, &one, kind, m, k, n / 128)) return finishCast(o, x, out, m * n, f32_out);
+    if ((wide or (m > slice_rows and n / 128 >= 16)) and try projectMany(o, x, &one, kind, m, k, n / 128)) return finishCast(o, x, out, m * n, f32_out);
     const sk = launch.splitK(n / 128, k);
     const dense32 = !wide and o.l.exl3.flags != 0 and mrows.denseTakes(h.halves, k, n, sk);
     const step: usize = if (wide) sliceRows(o, h.halves, 1, k, n / 128) else if (dense32) mrows.dense_rows else slice_rows;
@@ -69,11 +70,11 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out
 }
 
 fn projectRows(o: Ops, x: Tensor, h: Matrix, kind: t.Kind, y: u64, m: usize, k: usize, n: usize) Error!void {
-    const tr = launch.stored(h.trellis, h.halves, n);
+    const tr = storedMatrix(h, k, n);
     const nb = n / 128;
     const one = [_]launch.mm16.Member{.{ .suh = h.suh, .t = tr, .svh = h.svh, .y = y, .n = n }};
     // narrow single projections (out_proj) stay on Last-Split: 4 us ahead at 1..4 rows on the R9700
-    if (nb >= 64 and try projectMm(o, x, &one, kind, m, k, nb)) return;
+    if ((nb >= 64 or (nb >= 16 and k >= 4096)) and try projectMm(o, x, &one, kind, m, k, nb)) return;
     if (nb < 64) {
         const sk = launch.splitK(nb, k);
         const max_slice: usize = if (m <= 4) 2048 else 1024;
@@ -115,7 +116,7 @@ fn projectMany(o: Ops, x: Tensor, members: []const launch.mm16.Member, kind: t.K
     const mm = launch.mm16;
     if (m <= slice_rows or m > mrows.most_rows or !o.l.dense.wmma12 or o.l.exl3.flags == 0) return false;
     if (std.mem.indexOfScalar(u32, &mm.widths, members[0].t.halves) == null or total_nb > launch.Fns.flags_cap) return false;
-    const sk = mm.splitK(k);
+    const sk: usize = if (total_nb >= 128) 1 else mm.splitK(k);
     if (sk == 0) return false;
     var suhs: [4]u64 = undefined;
     var xhs: [4]u64 = undefined;
@@ -189,7 +190,7 @@ pub fn projectGroup(o: Ops, x: Tensor, ps: []const Projection, m: usize, outs: [
         const n: usize = pr.n;
         const out: Tensor = .{ .ptr = try o.arena.take(m * n * kind.size()), .kind = kind };
         outs[idx] = out;
-        members[grouped] = .{ .suh = h.suh, .t = launch.stored(h.trellis, halves, n), .svh = h.svh, .y = out.ptr, .n = n };
+        members[grouped] = .{ .suh = h.suh, .t = storedMatrix(h, k, n), .svh = h.svh, .y = out.ptr, .n = n };
         idxs[grouped] = idx;
         total_nb += n / 128;
         grouped += 1;
@@ -276,9 +277,37 @@ pub fn denseGnormOutM1(
     const nb = proj.n / 128;
     const sk = launch.splitK(nb, proj.k);
     if (nb >= 64 or sk <= 1 or proj.k % (sk * 128) != 0 or proj.k / sk > 2048 or nb > launch.Fns.flags_cap) return null;
-    const tr = launch.stored(h.trellis, h.halves, proj.n);
+    const tr = storedMatrix(h, proj.k, proj.n);
     const kind: t.Kind = if (z_gate.kind != .bf16) .f32 else .bf16;
     const out: Tensor = .{ .ptr = try o.arena.take(proj.n * kind.size()), .kind = kind };
+    if (o.l.dense.wmma12 and (h.halves == 12 or h.halves == 16)) {
+        const mm_sk = sk;
+        if (mm_sk > 0 and launch.mm16.sliceFits(proj.k, mm_sk) and proj.k / mm_sk <= launch.mm16.most_slice) {
+            const z_mm: u64 = if (mm_sk > 1) try o.arena.take(mm_sk * proj.n * 4) else 0;
+            try launch.m5.denseRotSkGnormMm16(o.l, h.halves, .{
+                .gnorm_y = y_gdn,
+                .gnorm_w = norm_w,
+                .gnorm_z = z_gate.ptr,
+                .suh = h.suh,
+                .t = tr.words,
+                .stride_k = @intCast(tr.stride_k),
+                .stride_nb = @intCast(tr.stride_nb),
+                .svh = h.svh,
+                .y = out.ptr,
+                .z = z_mm,
+                .flags = o.l.exl3.flags,
+                .x_kind = @backingInt(z_gate.kind),
+                .y_kind = @backingInt(kind),
+                .gnorm_sig = @intFromBool(gate == .sigmoid),
+                .gnorm_eps = eps,
+                .m = 1,
+                .k = @intCast(proj.k),
+                .n = @intCast(proj.n),
+                .sk = @intCast(mm_sk),
+            }, o.stream);
+            return out;
+        }
+    }
     const z_part = try o.arena.take(sk * proj.n * 4);
     try launch.m5.denseRotSkGnormM1(o.l, h.halves, .{
         .gnorm_y = y_gdn,
@@ -321,9 +350,37 @@ pub fn denseGnormOutM16(
     const nb = proj.n / 128;
     const sk = launch.splitK(nb, proj.k);
     if (nb >= 64 or sk <= 1 or proj.k % (sk * 128) != 0 or rows * (proj.k / sk) > 8192 or nb > launch.Fns.flags_cap) return null;
-    const tr = launch.stored(h.trellis, h.halves, proj.n);
+    const tr = storedMatrix(h, proj.k, proj.n);
     const kind: t.Kind = if (z_gate.kind != .bf16) .f32 else .bf16;
     const out: Tensor = .{ .ptr = try o.arena.take(rows * proj.n * kind.size()), .kind = kind };
+    if (o.l.dense.wmma12) {
+        const mm_sk = sk;
+        if (mm_sk > 0 and launch.mm16.sliceFits(proj.k, mm_sk) and proj.k / mm_sk <= launch.mm16.most_slice) {
+            const z_mm: u64 = if (mm_sk > 1) try o.arena.take(mm_sk * rows * proj.n * 4) else 0;
+            try launch.m5.denseRotSkGnormMm16(o.l, h.halves, .{
+                .gnorm_y = y_gdn,
+                .gnorm_w = norm_w,
+                .gnorm_z = z_gate.ptr,
+                .suh = h.suh,
+                .t = tr.words,
+                .stride_k = @intCast(tr.stride_k),
+                .stride_nb = @intCast(tr.stride_nb),
+                .svh = h.svh,
+                .y = out.ptr,
+                .z = z_mm,
+                .flags = o.l.exl3.flags,
+                .x_kind = @backingInt(z_gate.kind),
+                .y_kind = @backingInt(kind),
+                .gnorm_sig = @intFromBool(gate == .sigmoid),
+                .gnorm_eps = eps,
+                .m = @intCast(rows),
+                .k = @intCast(proj.k),
+                .n = @intCast(proj.n),
+                .sk = @intCast(mm_sk),
+            }, o.stream);
+            return out;
+        }
+    }
     const z_part = try o.arena.take(sk * rows * proj.n * 4);
     try launch.m5.denseRotSkGnormM16(o.l, h.halves, .{
         .gnorm_y = y_gdn,
@@ -356,12 +413,12 @@ pub fn projectM1WithFlags(o: Ops, x: Tensor, proj: Projection, flags: u64) Error
     if (launch.groupWidthIndex(h.halves) == null or !launch.fits(1, proj.k, proj.n)) return null;
     const nb = proj.n / 128;
     if (nb >= 64 or nb > launch.Fns.flags_cap) return null;
-    const tr = launch.stored(h.trellis, h.halves, proj.n);
+    const tr = storedMatrix(h, proj.k, proj.n);
     const kind: t.Kind = if (x.kind != .bf16) .f32 else .bf16;
     const out: Tensor = .{ .ptr = try o.arena.take(proj.n * kind.size()), .kind = kind };
     const mm = launch.mm16;
     if (o.l.dense.wmma12 and std.mem.indexOfScalar(u32, &mm.widths, h.halves) != null) {
-        const sk = mm.splitK(proj.k);
+        const sk = mm.splitKFor(proj.k, nb);
         if (sk > 0) {
             const z: u64 = if (sk > 1) try o.arena.take(mm.partialBytes(sk, 1, nb)) else 0;
             const one = [_]mm.Member{.{ .suh = h.suh, .t = tr, .svh = h.svh, .y = out.ptr, .n = proj.n }};
@@ -430,8 +487,8 @@ pub fn projectGroupGdn(
     const nb_total = nb0 + vw / 128;
     if (nb_total + 2 * spec.rows * vh > launch.Fns.flags_cap) return null;
 
-    const tr_q = launch.stored(hq.trellis, hq.halves, qkv.n);
-    const tr_z = launch.stored(hz.trellis, hz.halves, z_proj.n);
+    const tr_q = storedMatrix(hq, k, qkv.n);
+    const tr_z = storedMatrix(hz, k, z_proj.n);
     const z_out: Tensor = .{ .ptr = try o.arena.take(spec.rows * vw * x.kind.size()), .kind = x.kind };
     const z_sk: u64 = if (sk > 1) try o.arena.take(mm.partialBytes(sk, spec.rows, nb_total)) else 0;
     const qkv_norm = try o.arena.take(spec.rows * ch * 4);

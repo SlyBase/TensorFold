@@ -9,7 +9,9 @@ const Error = t.Error;
 const Tensor = t.Tensor;
 const Projection = quant.Projection;
 const Matrix = quant.exl3.Matrix;
-const w4a8_min_rows = @import("exl3.zig").w4a8_min_rows;
+const exl3_ops = @import("exl3.zig");
+const w4a8_min_rows = exl3_ops.w4a8_min_rows;
+const storedMatrix = exl3_ops.storedMatrix;
 
 /// Rows from which a dense prompt GEMM decodes its trellis once into an int8 scratch instead of per 256-row tile.
 pub const prepack_min_rows: usize = 512;
@@ -18,11 +20,15 @@ pub const prepack_min_rows: usize = 512;
 const B = struct { t: u64, stride_k: i64, stride_nb: i64, pre: bool };
 
 fn weights(o: Ops, h: Matrix, k: usize, n: usize, m: usize) Error!B {
-    const st = launch.stored(h.trellis, h.halves, n);
+    const st = storedMatrix(h, k, n);
     const stored: B = .{ .t = st.words, .stride_k = @intCast(st.stride_k), .stride_nb = @intCast(st.stride_nb), .pre = false };
     if (m < prepack_min_rows or n % 128 != 0 or k % 64 != 0) return stored;
     const q = o.arena.take(k * n) catch return stored;
     try ptw1.prepack(o.l, h.halves, h.trellis, q, k, n, o.stream);
+    if (h.packed_nb) {
+        const sk: i64 = 8 * 64;
+        return .{ .t = q, .stride_k = sk, .stride_nb = @as(i64, @intCast(k / 16)) * sk, .pre = true };
+    }
     const pst = ptw1.prepackedStrides(n);
     return .{ .t = q, .stride_k = pst.stride_k, .stride_nb = pst.stride_nb, .pre = true };
 }
@@ -46,7 +52,7 @@ fn prepackNbMats(o: Ops, halves: u32, hs: []const Matrix, mats: []w4a8.DenseMat,
             o.arena.release(mark);
             return false;
         };
-        const st = launch.stored(h.trellis, h.halves, n);
+        const st = storedMatrix(h, k, n);
         p_args.t[idx] = st.words;
         p_args.q[idx] = q;
         p_args.stride_k[idx] = @intCast(st.stride_k);
@@ -105,7 +111,7 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out
             .k = @intCast(k),
             .m0 = 0,
         }, o.stream);
-        const st = launch.stored(h.trellis, h.halves, n);
+        const st = storedMatrix(h, k, n);
         try dense(o, h.halves, .{
             .mat = .{
                 .xq = xq,
@@ -187,7 +193,7 @@ pub fn projectGroupDirect(o: Ops, x: Tensor, ps: []const Projection, m: usize, o
         rot.x_scale[idx] = xsc;
         rot.x_sum[idx] = xsm;
         hs[idx] = h;
-        const st = launch.stored(h.trellis, h.halves, pr.n);
+        const st = storedMatrix(h, k, pr.n);
         grp.mats[idx] = .{
             .xq = xq,
             .x_scale = xsc,

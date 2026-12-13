@@ -81,6 +81,7 @@ fn target(e: *Engine) qwen.draft.Target {
         // the full head: the 32K draft rows hold their drafts less often than they save (k6); the screen when on
         .head = m.head,
         .screened_head = if (m.head_screen != null) screenedHead else null,
+        .screened_topk = if (m.head_screen != null) screenedTopk else null,
         .act = m.act,
         .shape = .{ .hidden = m.dims.hidden, .layers = m.layers.len, .vocab = m.dims.vocab },
         .taps = m.taps.list(),
@@ -96,6 +97,11 @@ fn target(e: *Engine) qwen.draft.Target {
 fn screenedHead(ctx: *anyopaque, o: hip.ops.Ops, x: hip.ops.Tensor, rows: usize) anyerror!?hip.ops.Tensor {
     const e: *Engine = @ptrCast(@alignCast(ctx));
     return @import("head_screen.zig").screenedDraft(o, &e.weights.model, x, rows);
+}
+
+fn screenedTopk(ctx: *anyopaque, o: hip.ops.Ops, x: hip.ops.Tensor, rows: usize, topk: usize, oid: u64, ovl: u64) anyerror!bool {
+    const e: *Engine = @ptrCast(@alignCast(ctx));
+    return @import("head_screen.zig").screenedDraftTopk(o, &e.weights.model, x, rows, topk, oid, ovl);
 }
 
 fn ops(ctx: *anyopaque, arena: *hip.Arena) hip.ops.Ops {

@@ -53,7 +53,8 @@ pub const Late = struct {
         const base = o.arena.used;
         const kv = try ple_layer.pleKv(dry, m, host, in, &.{}, 0, rows);
         var on = o;
-        if (o.stream != hip.counting) if (o.l.exl3.m5.aux_stream) |aux| {
+        const use_aux = true;
+        if (use_aux and o.stream != hip.counting) if (o.l.exl3.m5.aux_stream) |aux| {
             on.stream = aux;
         };
         return .{ .host = host, .o = on, .m = m, .in = in, .rows = rows, .base = base, .end = o.arena.used, .kv = kv };

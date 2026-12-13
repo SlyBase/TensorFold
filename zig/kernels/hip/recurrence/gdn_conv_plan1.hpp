@@ -35,6 +35,11 @@ struct GdnConvPlan1Args {
     int value_heads;
     int dv;
     int x_k;
+    const float* norm_w;  // optional fused gnorm_out RMS weight [128] (null -> no weight)
+    const void* z_gate;   // optional fused gnorm_out gate [rows, value_heads, 128]
+    void* out;            // optional fused gnorm_out output [rows, value_heads, 128] (non-null -> fused epilogue, ROWS_PER_WG==128)
+    float norm_eps;
+    int sigmoid_gate;
 };
 
 __device__ __forceinline__ float gcp_bf16_up(uint16_t u) {
@@ -59,8 +64,23 @@ __device__ __forceinline__ float gcp_load_kind(const void* p, int kind, long lon
     return gcp_bf16_up(static_cast<const uint16_t*>(p)[i]);
 }
 
+__device__ __forceinline__ void gcp_store_kind(void* p, int kind, long long i, float v) {
+    if (kind == 1) {
+        static_cast<__half*>(p)[i] = __float2half_rn(v);
+        return;
+    }
+    uint16_t h;
+    if (v != v) {
+        h = 0x7fc0u;
+    } else {
+        const uint32_t u = __float_as_uint(v);
+        h = static_cast<uint16_t>((u + (((u >> 16) & 1u) + 0x7fffu)) >> 16);
+    }
+    static_cast<uint16_t*>(p)[i] = h;
+}
+
 // Grid = (dv / 32, value_heads, slots), 256T (8 waves): 100% bit-exact to tf_conv_split + tf_gdn_plan1_128(_f16).
-template <bool F16_STATE = false>
+template <bool F16_STATE = false, int ROWS_PER_WG = 32>
 __device__ __forceinline__ void gdn_conv_plan1_128_body(const GdnConvPlan1Args a) {
     const int slot = blockIdx.z;
     if (a.plan.count[slot] == 0) return;
@@ -82,7 +102,7 @@ __device__ __forceinline__ void gdn_conv_plan1_128_body(const GdnConvPlan1Args a
 
     __shared__ __attribute__((aligned(16))) float q_sh[128];
     __shared__ __attribute__((aligned(16))) float k_sh[128];
-    __shared__ float v_sh[32];
+    __shared__ float v_sh[ROWS_PER_WG];
     __shared__ float sq_q[128];
     __shared__ float sq_k[128];
     __shared__ float sh_a[4];
@@ -107,9 +127,9 @@ __device__ __forceinline__ void gdn_conv_plan1_128_body(const GdnConvPlan1Args a
         if (is_q) sq_q[d] = yv * yv;
         else sq_k[d] = yv * yv;
 
-        // 2. Depthwise conv + SiLU + conv_state update for this WG's 32 value rows of v[hv].
-        if (tid < 32) {
-            const int v_row = bx * 32 + tid;
+        // 2. Depthwise conv + SiLU + conv_state update for this WG's ROWS_PER_WG value rows of v[hv].
+        if (tid < ROWS_PER_WG) {
+            const int v_row = bx * ROWS_PER_WG + tid;
             const int v_ch = 2 * kw + hv * a.dv + v_row;
             const float* vtaps = a.weight + static_cast<long long>(v_ch) * a.kernel;
             float vhist[7];
@@ -182,14 +202,14 @@ __device__ __forceinline__ void gdn_conv_plan1_128_body(const GdnConvPlan1Args a
             const int half = lane >> 4;
             f16_lr0 = wave * 2 + half;
             f16_lr1 = 16 + f16_lr0;
-            f16_r0 = bx * 32 + f16_lr0;
-            f16_r1 = bx * 32 + f16_lr1;
+            f16_r0 = bx * ROWS_PER_WG + f16_lr0;
+            f16_r1 = bx * ROWS_PER_WG + f16_lr1;
             f16_sr0 = (static_cast<size_t>(hv) * a.dv + f16_r0) * 128;
             f16_sr1 = (static_cast<size_t>(hv) * a.dv + f16_r1) * 128;
             f16_raw0 = gdn_f16_raw_load8_nt(st16 + f16_sr0, hlane);
             f16_raw1 = gdn_f16_raw_load8_nt(st16 + f16_sr1, hlane);
         } else {
-            const int row_p0 = bx * 32 + wave;
+            const int row_p0 = bx * ROWS_PER_WG + wave;
             const size_t sr0 = (static_cast<size_t>(hv) * a.dv + row_p0) * 128;
             __attribute__((address_space(1))) float* gs0 =
                 (__attribute__((address_space(1))) float*)(reinterpret_cast<float*>(gdn_state_raw) + sr0);
@@ -276,10 +296,11 @@ __device__ __forceinline__ void gdn_conv_plan1_128_body(const GdnConvPlan1Args a
         __syncthreads();
     }
 
-    // 4. Exact tf_gdn_plan1_128 / tf_gdn_plan1_128_f16 recurrence over 32 value rows using LDS q_sh/k_sh/v_sh.
+    // 4. Exact tf_gdn_plan1_128 / tf_gdn_plan1_128_f16 recurrence over ROWS_PER_WG value rows + optional fused gnorm_out.
     const float decay = decay_sh;
     const float step_beta = beta_sh;
     const size_t step = static_cast<size_t>(row0) * a.value_heads + hv;
+    const bool fuse_gnorm = (ROWS_PER_WG == 128 && a.out != nullptr);
     if constexpr (F16_STATE) {
         uint16_t* __restrict__ gdn_state_f16 = reinterpret_cast<uint16_t*>(gdn_state_raw);
         const int hlane = lane & 15;
@@ -287,62 +308,105 @@ __device__ __forceinline__ void gdn_conv_plan1_128_body(const GdnConvPlan1Args a
         const float4 k1 = *reinterpret_cast<const float4*>(&k_sh[8 * hlane + 4]);
         const float4 q0 = *reinterpret_cast<const float4*>(&q_sh[8 * hlane]);
         const float4 q1 = *reinterpret_cast<const float4*>(&q_sh[8 * hlane + 4]);
+        constexpr int kPF16 = ROWS_PER_WG / 16;
+        gdn_u32x4 r_cur = f16_raw0;
+        gdn_u32x4 r_nxt = f16_raw1;
         float s[8];
-        gdn_f16_unpack8(f16_raw0, s);
-        gdn_f16_step8(s, k0, k1, decay, step_beta, v_sh[f16_lr0]);
-        gdn_f16_store8_nt(gdn_state_f16 + f16_sr0, hlane, s);
-        const float ro0 = gdn_f16_readout8(s, q0, q1);
-        if (hlane == 0) a.y[step * a.dv + f16_r0] = ro0;
-        gdn_f16_unpack8(f16_raw1, s);
-        gdn_f16_step8(s, k0, k1, decay, step_beta, v_sh[f16_lr1]);
-        gdn_f16_store8_nt(gdn_state_f16 + f16_sr1, hlane, s);
-        const float ro1 = gdn_f16_readout8(s, q0, q1);
-        if (hlane == 0) a.y[step * a.dv + f16_r1] = ro1;
-        return;
-    }
-    float* __restrict__ gdn_state = reinterpret_cast<float*>(gdn_state_raw);
-    float qv[4], kv_r[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int idx = lane + i * 32;
-        kv_r[i] = k_sh[idx];
-        qv[i] = q_sh[idx];
-    }
-#pragma unroll
-    for (int p = 0; p < 4; ++p) {
-        const int local_r = p * 8 + wave;
-        const int row = bx * 32 + local_r;
-        const float value = v_sh[local_r];
-        const size_t state_row = (static_cast<size_t>(hv) * a.dv + row) * 128;
-        __attribute__((address_space(1))) float* gstate =
-            (__attribute__((address_space(1))) float*)(gdn_state + state_row);
-        float s_nxt[4];
-        if (p + 1 < 4) {
-            const size_t nxt_row = (static_cast<size_t>(hv) * a.dv + (row + 8)) * 128;
-            __attribute__((address_space(1))) float* gnxt =
-                (__attribute__((address_space(1))) float*)(gdn_state + nxt_row);
-#pragma unroll
-            for (int i = 0; i < 4; ++i) s_nxt[i] = __builtin_nontemporal_load(gnxt + lane + i * 32);
+#pragma unroll 2
+        for (int p = 0; p < kPF16; ++p) {
+            const int lr = p * 16 + f16_lr0;
+            const int row = bx * ROWS_PER_WG + lr;
+            const size_t sr = (static_cast<size_t>(hv) * a.dv + row) * 128;
+            gdn_u32x4 r_pf = {0u, 0u, 0u, 0u};
+            if (p + 2 < kPF16) {
+                const size_t sr_pf = (static_cast<size_t>(hv) * a.dv + (row + 32)) * 128;
+                r_pf = gdn_f16_raw_load8_nt(gdn_state_f16 + sr_pf, hlane);
+            }
+            gdn_f16_unpack8(r_cur, s);
+            gdn_f16_step8(s, k0, k1, decay, step_beta, v_sh[lr]);
+            gdn_f16_store8_nt(gdn_state_f16 + sr, hlane, s);
+            const float ro = gdn_f16_readout8(s, q0, q1);
+            if (hlane == 0) {
+                if (fuse_gnorm) sq_q[lr] = ro;
+                else a.y[step * a.dv + row] = ro;
+            }
+            r_cur = r_nxt;
+            r_nxt = r_pf;
         }
-        float remembered = 0.f;
+    } else {
+        float* __restrict__ gdn_state = reinterpret_cast<float*>(gdn_state_raw);
+        float qv[4], kv_r[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            f32_s_cur[i] = f32_s_cur[i] * decay;
-            remembered = remembered + f32_s_cur[i] * kv_r[i];
+            const int idx = lane + i * 32;
+            kv_r[i] = k_sh[idx];
+            qv[i] = q_sh[idx];
         }
-        const float delta = (value - gcp_lane0_sum(remembered)) * step_beta;
-        float readout = 0.f;
+        constexpr int kP = ROWS_PER_WG / 8;
+#pragma unroll 4
+        for (int p = 0; p < kP; ++p) {
+            const int local_r = p * 8 + wave;
+            const int row = bx * ROWS_PER_WG + local_r;
+            const float value = v_sh[local_r];
+            const size_t state_row = (static_cast<size_t>(hv) * a.dv + row) * 128;
+            __attribute__((address_space(1))) float* gstate =
+                (__attribute__((address_space(1))) float*)(gdn_state + state_row);
+            float s_nxt[4];
+            if (p + 1 < kP) {
+                const size_t nxt_row = (static_cast<size_t>(hv) * a.dv + (row + 8)) * 128;
+                __attribute__((address_space(1))) float* gnxt =
+                    (__attribute__((address_space(1))) float*)(gdn_state + nxt_row);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            f32_s_cur[i] = f32_s_cur[i] + kv_r[i] * delta;
-            __builtin_nontemporal_store(f32_s_cur[i], gstate + lane + i * 32);
-            readout = readout + f32_s_cur[i] * qv[i];
+                for (int i = 0; i < 4; ++i) s_nxt[i] = __builtin_nontemporal_load(gnxt + lane + i * 32);
+            }
+            float remembered = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                f32_s_cur[i] = f32_s_cur[i] * decay;
+                remembered = remembered + f32_s_cur[i] * kv_r[i];
+            }
+            const float delta = (value - gcp_lane0_sum(remembered)) * step_beta;
+            float readout = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                f32_s_cur[i] = f32_s_cur[i] + kv_r[i] * delta;
+                __builtin_nontemporal_store(f32_s_cur[i], gstate + lane + i * 32);
+                readout = readout + f32_s_cur[i] * qv[i];
+            }
+            readout = gcp_lane0_sum(readout);
+            if (lane == 0) {
+                if (fuse_gnorm) sq_q[local_r] = readout;
+                else a.y[step * a.dv + row] = readout;
+            }
+            if (p + 1 < kP) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) f32_s_cur[i] = s_nxt[i];
+            }
         }
-        readout = gcp_lane0_sum(readout);
-        if (lane == 0) a.y[step * a.dv + row] = readout;
-        if (p + 1 < 4) {
+    }
+    if constexpr (ROWS_PER_WG == 128) {
+        if (a.out != nullptr) {
+            __syncthreads();
+            if (wave == 0) {
+                float sum = 0.f;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) f32_s_cur[i] = s_nxt[i];
+                for (int j = 0; j < 4; ++j) {
+                    const float vj = sq_q[lane + 32 * j];
+                    sum += vj * vj;
+                }
+#pragma unroll
+                for (int mask = 16; mask > 0; mask >>= 1) sum += __shfl_xor(sum, mask, 32);
+                if (lane == 0) inv_q = rsqrtf(sum / 128.f + a.norm_eps);
+            }
+            __syncthreads();
+            if (tid < 128) {
+                float val = sq_q[tid] * inv_q;
+                if (a.norm_w != nullptr) val *= a.norm_w[tid];
+                const long long at = static_cast<long long>(step) * 128 + tid;
+                const float zv = gcp_load_kind(a.z_gate, a.kind, at);
+                const float gate = a.sigmoid_gate ? (1.f / (1.f + expf(-zv))) : (zv / (1.f + expf(-zv)));
+                gcp_store_kind(a.out, a.kind, at, val * gcp_round_kind(gate, a.kind));
+            }
         }
     }
 }

@@ -8,7 +8,7 @@ const sample = @import("sample.zig");
 /// Most candidates a row downloads; wider requests (top_k 0, or past this) download the row and draw on the host.
 pub const max_candidates = 512;
 /// Most rows a screened decode round uploads per-row exact top-k thresholds for.
-pub const max_screen_rows: usize = 8;
+pub const max_screen_rows: usize = 32;
 
 /// One row's draw: its sampling (null is greedy), the position that keys it, the grammar's allowed bits, a host copy.
 pub const Request = struct {
@@ -79,14 +79,16 @@ pub const Drawer = struct {
     dtype: sample.Dtype,
     vocab: usize,
     rows: usize,
-    /// Per row: the candidate count, the argmax, then (rows, stride) candidate ids and value patterns.
+    /// Per row: the candidate count, the argmax, then (rows, stride) candidate ids and value patterns (mapped zero-copy).
     host: hip.HostBuffer,
-    dev: hip.DeviceBuffer,
+    host_dev: u64,
     row: hip.HostBuffer,
     /// Grammar bits of a round's greedy masked rows, pinned and on the device (made at the first such round).
     bits: ?struct { host: hip.HostBuffer, dev: hip.DeviceBuffer } = null,
     /// The next round needs full logits (head_screen.stageK); its screen is skipped.
     full_round: bool = false,
+    /// Every row in the next screened round is greedy-only (`screenK == 1`), so pruned `y` writes can be skipped.
+    greedy_round: bool = false,
 
     /// Device bytes a drawer of `rows` rows holds: each row's argmax and its sampling candidates.
     pub fn deviceBytes(rows: usize) usize {
@@ -96,12 +98,11 @@ pub const Drawer = struct {
     pub fn init(gpa: std.mem.Allocator, d: *const hip.Runtime, dtype: sample.Dtype, vocab: usize, rows: usize) !Drawer {
         const bytes = deviceBytes(rows);
         const screen_off = std.mem.alignForward(usize, bytes, 4);
-        var host = try hip.HostBuffer.alloc(d, screen_off + max_screen_rows * 4);
+        var host = try hip.HostBuffer.allocMapped(d, screen_off + max_screen_rows * 4);
         errdefer host.free();
         @memset(host.bytes[screen_off..][0 .. max_screen_rows * 4], 0);
-        var dev = try hip.DeviceBuffer.alloc(d, bytes);
-        errdefer dev.free();
-        return .{ .gpa = gpa, .d = d, .dtype = dtype, .vocab = vocab, .rows = rows, .host = host, .dev = dev, .row = try hip.HostBuffer.alloc(d, vocab * 2) };
+        const host_dev = try host.device();
+        return .{ .gpa = gpa, .d = d, .dtype = dtype, .vocab = vocab, .rows = rows, .host = host, .host_dev = host_dev, .row = try hip.HostBuffer.alloc(d, vocab * 2) };
     }
 
     /// Pinned host slice of per-row exact top-k thresholds for `head_screen` (untouched by `drawImpl`).
@@ -117,7 +118,6 @@ pub const Drawer = struct {
             b.host.free();
         }
         w.row.free();
-        w.dev.free();
         w.host.free();
     }
 
@@ -131,14 +131,13 @@ pub const Drawer = struct {
 
     /// Where the argmax of a logits block's first rows goes on the device (a graph can hold the launch).
     pub fn argmaxAt(w: *const Drawer) u64 {
-        return w.dev.base() + w.layout(0, 0).arg;
+        return w.host_dev + w.layout(0, 0).arg;
     }
 
     /// Queue the pinned DtoH copy of `rows` argmax ids (capturable inside a HIP graph after `argmaxRows`).
     pub fn downloadArgmax(w: *const Drawer, rows: usize, s: hip.abi.Stream) !void {
         if (rows > w.rows) return error.WindowTooWide;
-        const at = w.layout(0, 0);
-        try hip.raw.download(w.dev, at.arg, w.host.bytes[at.arg..][0 .. rows * 4], s);
+        _ = s;
     }
 
     /// `out[r]` the token of row r of `logits` per `reqs[r]`, stream synchronized; `argmaxed`: argmax is at `argmaxAt`.
@@ -171,18 +170,16 @@ pub const Drawer = struct {
             }
         }
         const at = w.layout(rows, stride);
-        const base = w.dev.base();
+        const base = w.host_dev;
         if (any_masked) {
             try w.argmaxMasked(o, stream, logits, reqs, base + at.arg);
         } else if (any_greedy and !argmaxed) try o.argmaxRows(logits, rows, w.vocab, base + at.arg);
         if (stride > 0) {
-            try hip.raw.upload(w.dev, 0, std.mem.sliceAsBytes(ks), stream.handle);
             try o.topkRows(logits, rows, w.vocab, base, stride, base + at.ids, base + at.vals);
         }
         const host = w.host.bytes;
-        if ((any_greedy and !argmax_copied) or any_masked) try hip.raw.download(w.dev, at.arg, host[at.arg..][0 .. rows * 4], stream.handle);
-        if (stride > 0) try hip.raw.download(w.dev, at.ids, host[at.ids..at.total], stream.handle);
-        try stream.synchronize();
+        _ = argmax_copied;
+        try stream.synchronizeSpin();
         const arg = view(i32, host[at.arg..][0 .. rows * 4]);
         for (reqs, 0..) |r, i| {
             if (deviceMasked(r)) {

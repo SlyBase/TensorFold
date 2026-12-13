@@ -92,6 +92,7 @@ pub const Pipe = struct {
     /// The mapped table's longest n-grams' shards being read into free host memory since load, and when that began.
     ahead: core.checkpoint.Ahead = .{},
     ahead_since: i96 = 0,
+    ahead_all: bool = false,
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -148,19 +149,27 @@ pub const Pipe = struct {
 
     /// Prefetches tail n-gram shards that fit free host RAM into the page cache off-thread before layer 0 gathers.
     pub fn readAhead(p: *Pipe, ck: *const core.checkpoint.Checkpoint) void {
-        const h = &p.tables.hasher;
-        const first = (ngram.n - 2) * h.per; // the first head hashing all `n` tokens
-        if (first >= ngram.heads) return;
-        const slices = p.tables.rows.tail(p.gpa, @intCast(h.ref.offsets[first]), ple_pin.hostFree()) catch return;
+        const room = ple_pin.hostFree();
+        const all_slices = p.tables.rows.tail(p.gpa, 0, room) catch return;
+        const all_fit = all_slices.len == p.tables.rows.shards.len * 3 and all_slices.len > 0;
+        const slices = if (all_fit) all_slices else blk: {
+            p.gpa.free(all_slices);
+            const h = &p.tables.hasher;
+            const first = (ngram.n - 2) * h.per;
+            if (first >= ngram.heads) return;
+            break :blk p.tables.rows.tail(p.gpa, @intCast(h.ref.offsets[first]), room) catch return;
+        };
         defer p.gpa.free(slices);
+        p.ahead_all = all_fit;
         p.ahead_since = std.Io.Timestamp.now(p.io, .awake).nanoseconds;
         p.ahead = ck.prefetchBytes(slices, core.checkpoint.max_readers);
     }
 
     /// Waits for `readAhead`'s readers, once: the first gather starts with those rows in memory, not beside the read.
-    fn settleAhead(p: *Pipe) void {
+    pub fn settleAhead(p: *Pipe) void {
         if (p.ahead.work == null) return;
         const n = p.ahead.join();
+        if (p.ahead_all and n > 0) p.tables.workers.resident = true;
         const s = @as(f64, @floatFromInt(std.Io.Timestamp.now(p.io, .awake).nanoseconds - p.ahead_since)) / 1e9;
         std.log.info("n-gram table: {d:.1} GiB of its longest n-grams' rows read into free host memory in {d:.1} s", .{ @as(f64, @floatFromInt(n)) / (1 << 30), s });
     }

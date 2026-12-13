@@ -52,7 +52,7 @@ fn runFused(
     const hd = d.head_dim;
     const nb = staged.bound;
     const key_stride = d.index_top * d.index_ratio + d.index_ratio;
-    const parts: usize = 16;
+    const parts: usize = @max(1, @min(16, 64 / (rows * d.kv_heads)));
     const scores = try o.arena.of(f32, rows * nb);
     const list = try o.arena.of(i32, rows * key_stride);
     const counts = try o.arena.of(i32, rows);
@@ -201,7 +201,7 @@ pub fn runBatch(
         count = counts;
     }
 
-    const parts: usize = 16;
+    const parts: usize = @max(1, @min(16, 64 / (rows * d.kv_heads)));
     const po = try o.arena.of(f32, rows * d.heads * parts * hd);
     const pm = try o.arena.of(f32, rows * d.heads * parts * 2);
     const scale: f32 = @floatCast(1.0 / std.math.sqrt(@as(f64, @floatFromInt(hd))));

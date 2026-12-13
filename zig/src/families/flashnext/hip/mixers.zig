@@ -63,10 +63,9 @@ pub fn linearFused(
     fused_io: ?FusedIo,
 ) !Tensor {
     const d = m.dims;
-    if (window and fused_io == null and decode_m5.canConvPlan1(o, m, l, segs, x, rows)) {
-        return decode_m5.linearConvPlan1(o, m, l, segs, index, x, rows);
-    }
+    if (window and fused_io == null and decode_m5.canConvPlan1(o, m, l, segs, x, rows)) return decode_m5.linearConvPlan1(o, m, l, segs, index, x, rows);
     if (window and fused_io == null) if (m.anchor) |st| if (anchor.canFuseAb(o, m, l, segs, index, x, rows, st)) {
+        if (try decode_m5.tryLinearAnchorFused(o, m, l, segs, index, x, rows, st)) |res| return res;
         var qz: [2]Tensor = undefined;
         if (!try o.projectGroup(x, &.{ l.qkv, l.z }, rows, &qz)) {
             qz[0] = try o.project(x, l.qkv, rows, false);
