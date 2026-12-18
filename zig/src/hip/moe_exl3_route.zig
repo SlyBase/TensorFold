@@ -19,8 +19,8 @@ pub fn routeAndSelect(o: Ops, r: Routed, x: Tensor, rows: usize, d: usize, pick:
     const experts = r.count();
     const slots = r.top_k + 1;
     if (canRouterSelect(o, x, experts, d, r.top_k)) {
-        if (rows > 16 and r.bf16_exact and d % 128 == 0) {
-            // prefill split (logits GEMM + select), bit-exact with the 1-term bf16 kernel.
+        if (rows > 16 and rows <= 512 and r.bf16_exact and d % 128 == 0) {
+            // prefill split (logits GEMM + select), bit-exact with the 1-term bf16 kernel. Measured faster only for M <= 512 (M=2048: 157 us vs 81 us).
             const logits = try o.arena.of(f32, rows * (experts + 1));
             try w4a8_rot.routerSelectSplit(o.l, .{
                 .x = x.ptr,
