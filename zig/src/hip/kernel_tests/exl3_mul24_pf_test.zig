@@ -552,6 +552,119 @@ test "exl3 mul24: moeDecGu/moeDecDn mix (93/75 VGPRs, Wave-0 shared) is 0-ULP ex
     try std.testing.expectEqualSlices(u16, r4, r1);
 }
 
+test "exl3 mul24: small-M moe down acc kernel (256T, 1 nb/WG) is bit-exact vs the wide 512T kernel" {
+    const t = try Rig.open(1 << 20);
+    defer t.close();
+    if (!t.on.dense.wmma12) return error.SkipZigTest;
+    var rng: rig.Rng = .{ .state = 0x2626 };
+    for ([_]u8{ 8, 12 }) |halves| {
+        const k: usize = 512; // down: K = w
+        const d: usize = 512; // 4 nb blocks, nb_slice 4 -> wide kernel gets 2 WGs in x
+        const tw: usize = 4 * @as(usize, halves);
+        const full: usize = 256;
+        const m_tok: usize = full / 8;
+        const xq = try gpa.alloc(i8, full * k);
+        defer gpa.free(xq);
+        for (xq) |*v| v.* = @intCast(@as(i32, @intCast(rng.next() % 255)) - 127);
+        const xsc = try gpa.alloc(f32, full);
+        defer gpa.free(xsc);
+        for (xsc) |*v| v.* = @floatCast(0.01 + @abs(rng.normal() * 0.01));
+        const mem = try gpa.alloc(i32, full);
+        defer gpa.free(mem);
+        for (mem, 0..) |*v, i| v.* = @intCast(i);
+        const wts = try gpa.alloc(f32, m_tok * 8);
+        defer gpa.free(wts);
+        for (wts) |*v| v.* = @floatCast(0.1 + @abs(rng.normal() * 0.2));
+        const svh = try gpa.alloc(u16, d);
+        defer gpa.free(svh);
+        for (svh) |*v| v.* = @bitCast(@as(f16, if (rng.next() & 1 == 0) 1.0 else -1.0));
+        const raw_w = try gpa.alloc(u32, (k / 16) * (d / 16) * tw);
+        defer gpa.free(raw_w);
+        for (raw_w) |*v| v.* = @truncate(rng.next());
+        const pk_w = try gpa.alloc(u32, raw_w.len);
+        defer gpa.free(pk_w);
+        @import("core").quant.exl3.packMul24Nb(std.mem.sliceAsBytes(raw_w), std.mem.sliceAsBytes(pk_w), k, d, halves);
+
+        var dxq = try t.upload(xq);
+        defer dxq.free();
+        var dxsc = try t.upload(xsc);
+        defer dxsc.free();
+        var dmem = try t.upload(mem);
+        defer dmem.free();
+        var dwts = try t.upload(wts);
+        defer dwts.free();
+        var dsvh = try t.upload(svh);
+        defer dsvh.free();
+        var dw = try t.upload(pk_w);
+        defer dw.free();
+        var dic = try t.upload(&[_]i32{1});
+        defer dic.free();
+
+        const nb_tot = d / 128;
+        const acc_n = nb_tot * m_tok * 128;
+        const zeros = try gpa.alloc(i32, acc_n);
+        defer gpa.free(zeros);
+        @memset(zeros, 0);
+        const ovf_row_n = nb_tot * m_tok;
+        const zrow = try gpa.alloc(u8, ovf_row_n + 64);
+        defer gpa.free(zrow);
+        @memset(zrow, 0);
+
+        const cnts = [_]usize{ 1, 3, 16, 17, 64, 65, 100, 192, 255, 256 };
+        for (cnts) |cnt| {
+            var di = try t.upload(&[_]i32{ 0, 0, @intCast(cnt) });
+            defer di.free();
+            var res: [2][]i32 = undefined;
+            for ([_]bool{ false, true }, 0..) |small, ri| {
+                var dacc = try t.upload(zeros);
+                defer dacc.free();
+                var dovr = try t.upload(zrow);
+                defer dovr.free();
+                var dovc = try t.upload(&[_]u32{ 0, 0, 0, 0 });
+                defer dovc.free();
+                var dovl = try t.alloc(1 << 20);
+                defer dovl.free();
+                try m24.moeDnAccDirect(&t.on, halves, small, .{
+                    .xd_q = at(dxq),
+                    .xd_scale = at(dxsc),
+                    .xd_sum = 0,
+                    .td_base = at(dw),
+                    .td_ptrs = 0,
+                    .stride_e = @intCast(raw_w.len),
+                    .stride_k = @intCast(8 * tw),
+                    .stride_nb = @intCast((k / 16) * 8 * tw),
+                    .items = at(di),
+                    .item_count = at(dic),
+                    .members = at(dmem),
+                    .wts = at(dwts),
+                    .svh_d = at(dsvh),
+                    .acc = at(dacc),
+                    .ovf_log = at(dovl),
+                    .ovf_row = at(dovr),
+                    .ovf_count = at(dovc),
+                    .k = @intCast(k),
+                    .d = @intCast(d),
+                    .m = @intCast(m_tok),
+                    .top_k = 8,
+                    .wts_stride = 8,
+                    .nb0 = 0,
+                    .nb_slice = @intCast(nb_tot),
+                    .item_start = 0,
+                    .slice_idx = 0,
+                }, 1, t.stream.handle);
+                try t.stream.synchronize();
+                res[ri] = try rig.download(i32, dacc);
+            }
+            defer gpa.free(res[0]);
+            defer gpa.free(res[1]);
+            var nz: usize = 0;
+            for (res[0]) |v| nz += @intFromBool(v != 0);
+            try std.testing.expect(nz > 0);
+            try std.testing.expectEqualSlices(i32, res[0], res[1]);
+        }
+    }
+}
+
 comptime {
     _ = @import("exl3_mul24_audit_test.zig");
 }

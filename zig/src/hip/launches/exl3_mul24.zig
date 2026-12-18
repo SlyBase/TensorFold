@@ -378,6 +378,7 @@ pub const Fns = struct {
     moe_gu_split_i8: [2]Function,
     moe_dn_i8_q: [2]Function,
     moe_dn_acc_i8: [2]Function,
+    moe_dn_acc_small: [2]Function,
     moe_silu_rot_in_bf16: Function,
     moe_gu_fused_i8_k8: Function,
     moe_rot_in_tok: Function,
@@ -431,6 +432,7 @@ pub const Fns = struct {
             .moe_gu_split_i8 = .{ try mod.function("tf_exl3_m24_moe_gu_split_i8_k8"), try mod.function("tf_exl3_m24_moe_gu_split_i8_k12") },
             .moe_dn_i8_q = .{ try mod.function("tf_exl3_m24_moe_dn_i8_q_k8"), try mod.function("tf_exl3_m24_moe_dn_i8_q_k12") },
             .moe_dn_acc_i8 = .{ try mod.function("tf_exl3_m24_moe_dn_acc_i8_k8"), try mod.function("tf_exl3_m24_moe_dn_acc_i8_k12") },
+            .moe_dn_acc_small = .{ try mod.function("tf_exl3_m24_moe_dn_acc_small_k8"), try mod.function("tf_exl3_m24_moe_dn_acc_small_k12") },
             .moe_silu_rot_in_bf16 = try mod.function("tf_exl3_m24_moe_silu_rot_in_bf16"),
             .moe_gu_fused_i8_k8 = try mod.function("tf_exl3_m24_moe_gu_fused_i8_k8"),
             .moe_rot_in_tok = try mod.function("tf_exl3_m24_moe_rot_in_tok"),
@@ -470,6 +472,7 @@ pub const moeGuSplitI8SubMs = pf.moeGuSplitI8SubMs;
 pub const moeSiluRotInBf16SubMs = pf.moeSiluRotInBf16SubMs;
 pub const moeDnI8QSubMs = pf.moeDnI8QSubMs;
 pub const moeDnCombineI32SubMs = pf.moeDnCombineI32SubMs;
+pub const moeDnAccDirect = pf.moeDnAccDirect;
 
 pub fn mm16F16(l: *const Launcher, halves: u32, a: MmArgs, s: S) Error!void {
     if (!l.dense.wmma12) return invalid("exl3_mul24 arch");

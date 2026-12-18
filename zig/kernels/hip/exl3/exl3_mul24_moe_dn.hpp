@@ -258,3 +258,195 @@ __device__ __forceinline__ void m24_moe_dn_i8_q_body(const Exl3W4A8MoeDownArgs& 
     __builtin_trap();
 #endif
 }
+
+// small-M MoE Down (int32-acc) for prefill with few rows per expert (e.g. 96 tokens -> ~3 rows/expert).
+// 256T = 8 waves, ONE 128-wide nb block per WG, each wave owns one 16-col tile for <=64 rows (up to 4 WMMA row blocks):
+// no LDS weight/activation staging and no barriers in the K loop (B decoded straight into registers, A read from global/L2),
+// so ~8 KiB LDS per WG (vs 64 KiB for the 512T 2-nb wide kernel). Integer accumulation => bit-identical to the wide kernel.
+template <int K2>
+__device__ __forceinline__ void m24_moe_dn_acc_small_body(const Exl3W4A8MoeDownAccArgs& a) {
+#if TF_DEVICE_WMMA_GFX12
+    constexpr int TW = 4 * K2;
+    const int item = a.item_start + static_cast<int>(blockIdx.y);
+    if (item >= uniform_i32(a.item_count[0])) return;
+    const int e = uniform_i32(a.items[3 * item]);
+    const int first = uniform_i32(a.items[3 * item + 1]);
+    const int cnt = min(kW8MoeBM, uniform_i32(a.items[3 * item + 2]));
+    if (cnt <= 0) return;
+    const int nb_rel = static_cast<int>(blockIdx.x);
+    if (nb_rel >= a.nb_slice) return;
+    const int nb = a.nb0 + nb_rel;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = uniform_i32(tid >> 5);
+    const int lane = tid & 31, h = lane >> 4, c = lane & 15;
+    const float fast_lim = (a.top_k <= 8) ? kW8FastLim8
+                                          : static_cast<float>((0x7fffffff / (a.top_k > 1 ? a.top_k : 1)) - 256);
+
+    __shared__ __attribute__((aligned(16))) float s_epi[16][kW8LDE];
+    __shared__ float s_sc[256];
+    __shared__ float s_wt[256];
+    __shared__ int s_tok[256];
+
+    {
+        const bool rok = tid < cnt;
+        s_sc[tid] = rok ? (kW8Scale * a.xd_scale[first + tid]) : 0.f;
+        if (rok) {
+            const int pair = a.members[first + tid];
+            const int tok = (a.top_k == 8) ? (pair >> 3) : (pair / a.top_k);
+            const int slot = (a.top_k == 8) ? (pair & 7) : (pair - tok * a.top_k);
+            s_tok[tid] = tok;
+            s_wt[tid] = a.wts[static_cast<long long>(tok) * a.wts_stride + slot] * kW8AccScale;
+        } else {
+            s_tok[tid] = 0;
+            s_wt[tid] = 0.f;
+        }
+    }
+
+    auto emit_acc = [&](int tok, float ws, const float (&v)[4], const float (&sv0)[4]) {
+        const long long row_id = static_cast<long long>(nb_rel) * a.M + tok;
+        const long long off = row_id * 128 + 4 * lane;
+        float sc[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sc[j] = bf16r(v[j] * sv0[j]) * ws;
+        const float ssum = (fabsf(sc[0]) + fabsf(sc[1])) + (fabsf(sc[2]) + fabsf(sc[3]));
+        int* dst = a.acc + off;
+        if (__builtin_expect(__ballot(!(ssum <= fast_lim)) == 0u, 1)) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                __hip_atomic_fetch_add(dst + j, __float2int_rn(sc[j]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        } else {
+            bool wrote_ovf = false;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (fabsf(sc[j]) <= fast_lim) {
+                    __hip_atomic_fetch_add(dst + j, __float2int_rn(sc[j]), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                } else {
+                    const float cl = fminf(fmaxf(sc[j], -kW8AccClamp), kW8AccClamp);
+                    const long long q = static_cast<long long>(rintf(cl));
+                    const uint32_t idx = __hip_atomic_fetch_add(&a.ovf_count[a.slice_idx], 1u, __ATOMIC_RELAXED,
+                                                                __HIP_MEMORY_SCOPE_AGENT);
+                    if (idx < kW8OvfCap) a.ovf_log[idx] = {q, static_cast<uint32_t>(off + j), 0u};
+                    wrote_ovf = true;
+                }
+            }
+            if (__ballot(wrote_ovf) != 0u && lane == 0) {
+                __hip_atomic_store(&a.ovf_row[row_id], static_cast<uint8_t>(1u), __ATOMIC_RELAXED,
+                                   __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+    };
+
+    const uint32_t* t_exp = uniform_ptr(a.td_ptrs ? reinterpret_cast<const uint32_t*>(a.td_ptrs[e])
+                                                  : a.td_base + static_cast<long long>(e) * a.stride_e);
+    const uint32_t* t_w = uniform_ptr(t_exp + static_cast<long long>(nb) * a.stride_nb + wave * TW);
+    const uint32_t lhi_off = static_cast<uint32_t>(32 + (lane & 15));
+    const long long stride_k = a.stride_k;
+    const int K = a.K;
+    const int n_k32 = K >> 5;
+    const int n_chunk = n_k32 >> 2;  // host guarantees K % 128 == 0
+
+    const h4 sv_h = *gl(reinterpret_cast<const h4*>(a.svh_d + static_cast<long long>(e) * a.D + nb * 128 + 4 * lane));
+    const float sv0[4] = {static_cast<float>(sv_h[0]) * kHadScale, static_cast<float>(sv_h[1]) * kHadScale,
+                          static_cast<float>(sv_h[2]) * kHadScale, static_cast<float>(sv_h[3]) * kHadScale};
+
+    const int8_t* xbase = a.xd_q + static_cast<long long>(first) * K;
+
+    for (int g = 0; g * 64 < cnt; ++g) {
+        const int rows_g = min(64, cnt - g * 64);
+        const int active_i = uniform_i32((rows_g + 15) >> 4);
+        const int8_t* xp[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = min(g * 64 + 16 * i + c, cnt - 1);
+            xp[i] = xbase + static_cast<long long>(row) * K + 8 * h;
+        }
+        i32x8 acc[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[i] = i32x8{};
+
+        uint32_t we[2][4], wo[2][4];
+        uint32_t we1[2][4], wo1[2][4];
+        auto load_chunk = [&](int buf, int ch) {
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int k32 = ch * 4 + s;
+                const uint32_t* w0 = uniform_ptr(t_w + static_cast<long long>(2 * k32) * stride_k);
+                const uint32_t* w1 = uniform_ptr(w0 + stride_k);
+                we[buf][s] = __builtin_nontemporal_load(gl(w0 + static_cast<uint32_t>(lane)));
+                wo[buf][s] = __builtin_nontemporal_load(gl(w1 + static_cast<uint32_t>(lane)));
+                if constexpr (K2 == 12) {
+                    we1[buf][s] = __builtin_nontemporal_load(gl(w0 + lhi_off));
+                    wo1[buf][s] = __builtin_nontemporal_load(gl(w1 + lhi_off));
+                }
+            }
+        };
+        auto compute_chunk = [&](int buf, int ch) {
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int k32 = ch * 4 + s;
+                i32x2 b0, b1;
+                if constexpr (K2 == 8) {
+                    b0 = decode_mul24_i8_k8_words(__shfl(we[buf][s], (lane - 1) & 31, 32), we[buf][s]);
+                    b1 = decode_mul24_i8_k8_words(__shfl(wo[buf][s], (lane - 1) & 31, 32), wo[buf][s]);
+                } else {
+                    int l_k12 = lane;
+                    asm volatile("" : "+v"(l_k12));
+                    b0 = decode_mul24_i8_k12_words(we[buf][s], we1[buf][s], l_k12);
+                    b1 = decode_mul24_i8_k12_words(wo[buf][s], wo1[buf][s], l_k12);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (i < active_i) {
+                        const int8_t* xk = xp[i] + k32 * 32;
+                        const u32x2 a0 = *gl(reinterpret_cast<const u32x2*>(xk));
+                        const u32x2 a1 = *gl(reinterpret_cast<const u32x2*>(xk + 16));
+                        const i32x2 ak0 = {static_cast<int>(a0[0]), static_cast<int>(a0[1])};
+                        const i32x2 ak1 = {static_cast<int>(a1[0]), static_cast<int>(a1[1])};
+                        acc[i] = WmmaI8Mul24::mma(ak0, b0, acc[i]);
+                        acc[i] = WmmaI8Mul24::mma(ak1, b1, acc[i]);
+                    }
+                }
+            }
+        };
+
+        load_chunk(0, 0);
+        for (int ch = 0; ch < n_chunk; ch += 2) {
+            if (ch + 1 < n_chunk) load_chunk(1, ch + 1);
+            compute_chunk(0, ch);
+            if (ch + 1 < n_chunk) {
+                if (ch + 2 < n_chunk) load_chunk(0, ch + 2);
+                compute_chunk(1, ch + 1);
+            }
+        }
+
+#pragma unroll
+        for (int ti = 0; ti < 4; ++ti) {
+            if (ti >= active_i) break;
+            lds_barrier();
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int rl = 8 * h + r;
+                s_epi[rl][wave * 16 + c] = s_sc[g * 64 + 16 * ti + rl] * static_cast<float>(acc[ti][r]);
+            }
+            lds_barrier();
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int rl = wave + 8 * p;
+                const int row = g * 64 + 16 * ti + rl;
+                if (row < cnt) {
+                    const f32x4 u4 = *reinterpret_cast<const f32x4*>(&s_epi[rl][4 * lane]);
+                    float v[4] = {u4[0], u4[1], u4[2], u4[3]};
+                    fwht128(v, lane);
+                    emit_acc(s_tok[row], s_wt[row], v, sv0);
+                }
+            }
+        }
+        lds_barrier();
+    }
+#else
+    (void)a;
+    __builtin_trap();
+#endif
+}

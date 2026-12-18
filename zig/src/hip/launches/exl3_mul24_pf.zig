@@ -18,6 +18,8 @@ const most_yz: usize = 65535;
 const dense_bm = m24.dense_bm;
 const dense_nb_slice = m24.dense_nb_slice;
 const moe_bm_q = m24.moe_bm_q;
+/// Prefill pair counts up to this use the small-M down kernel (<= 128 tokens at top-8).
+const moe_dn_small_pairs_max: usize = 1024;
 const widthIdx = m24.widthIdx;
 const DenseF16Args = m24.DenseF16Args;
 const MoeGuF16Args = m24.MoeGuF16Args;
@@ -372,6 +374,11 @@ pub fn moeDnCombineI32SubMs(
             da.slice_idx = @intCast(slice_idx);
             var a: Args = .{};
             try a.add(da);
+            if (pairs <= moe_dn_small_pairs_max and @as(usize, @intCast(down.k)) % 128 == 0) {
+                // small-M down: 1 nb block per WG, 256 threads, ~8 KiB LDS (bit-identical integer accumulation).
+                try l.go(l.exl3_mul24.moe_dn_acc_small[wi], dim(cur, @min(islice, stop - start), 1), dim(256, 1, 1), 0, s, &a);
+                continue;
+            }
             const gx = cdiv(cur, 2);
             const tpb: usize = 512;
             try l.go(l.exl3_mul24.moe_dn_acc_i8[wi], dim(gx, @min(islice, stop - start), 1), dim(tpb, 1, 1), 0, s, &a);
@@ -392,5 +399,18 @@ pub fn moeDnCombineI32SubMs(
             ca.slice_idx = @intCast(slice_idx);
             try w4a8_rot.moeCombineHcI32(l, ca, @min(rslice, rows - r), s);
         }
+    }
+}
+
+/// Test hook: one launch of the wide (512T) or small-M (256T) int32-acc MoE down kernel over `nb_slice` nb blocks and `items` items.
+pub fn moeDnAccDirect(l: *const Launcher, halves: u32, small: bool, down: w4a8_rot.MoeDownAccArgs, items: usize, s: S) Error!void {
+    const wi = widthIdx(halves) orelse return invalid("exl3_mul24 width");
+    var a: Args = .{};
+    try a.add(down);
+    const nbs: usize = @intCast(down.nb_slice);
+    if (small) {
+        try l.go(l.exl3_mul24.moe_dn_acc_small[wi], dim(nbs, items, 1), dim(256, 1, 1), 0, s, &a);
+    } else {
+        try l.go(l.exl3_mul24.moe_dn_acc_i8[wi], dim(cdiv(nbs, 2), items, 1), dim(512, 1, 1), 0, s, &a);
     }
 }
