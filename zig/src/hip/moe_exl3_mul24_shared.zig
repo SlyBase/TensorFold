@@ -66,7 +66,29 @@ pub fn sharedMul24(o: Ops, e: Set, x: Tensor, rows: usize, d: usize, y_kind: c_i
         var mats: [w4a8.max_group]w4a8.DenseMat = @splat(std.mem.zeroes(w4a8.DenseMat));
         mats[0] = .{ .xq = xg_q, .x_scale = xg_sc, .x_sum = xg_sm, .t = tg.words, .stride_k = @intCast(tg.stride_k), .stride_nb = @intCast(tg.stride_nb), .svh = hg.svh, .y = g_out.ptr, .y_kind = 0, .n = @intCast(w) };
         mats[1] = .{ .xq = xu_q, .x_scale = xu_sc, .x_sum = xu_sm, .t = tu.words, .stride_k = @intCast(tu.stride_k), .stride_nb = @intCast(tu.stride_nb), .svh = hu.svh, .y = u_out.ptr, .y_kind = 0, .n = @intCast(w) };
-        if (rows >= prepack_min_rows and hg.halves == hu.halves and d % 64 == 0 and w % 128 == 0) {
+        // split-K (int32 atomics, bit-exact) for small prefill; 16 < rows < 512. Falls back if the arena is short.
+        const sk_shape = rows > 16 and rows < prepack_min_rows and hg.halves == hu.halves and hd.halves == hg.halves and
+            d % 128 == 0 and w % 128 == 0;
+        var sk_acc: u64 = 0;
+        if (sk_shape) {
+            if (o.arena.take(rows * (2 * w + d) * 4)) |slab| {
+                sk_acc = slab;
+            } else |_| {}
+        }
+        if (sk_acc != 0) {
+            try m24.zeroAsync(o.l, sk_acc, rows * (2 * w + d) * 4, o.stream);
+            try m24.denseI8SplitKSubMs(o.l, hg.halves, .{
+                .mats = mats,
+                .count = 2,
+                .m = @intCast(rows),
+                .k = @intCast(d),
+                .m0 = 0,
+                .m_count = @intCast(rows),
+                .splits = 1,
+                .acc = sk_acc,
+                .acc_stride = @intCast(rows * w),
+            }, o.stream);
+        } else if (rows >= prepack_min_rows and hg.halves == hu.halves and d % 64 == 0 and w % 128 == 0) {
             if (o.arena.take(d * w)) |qg| {
                 if (o.arena.take(d * w)) |qu| {
                     try m24.prepackNbGroup(o.l, hg.halves, .{
@@ -102,6 +124,22 @@ pub fn sharedMul24(o: Ops, e: Set, x: Tensor, rows: usize, d: usize, y_kind: c_i
         _ = try w4a8.siluRotInSubMs(o.l, g_out.ptr, u_out.ptr, 0, hd.suh, xd_q, xd_sc, xd_sm, rows, w, o.stream);
         const td = storedM24(hd, w, d);
         var dmat: w4a8.DenseMat = .{ .xq = xd_q, .x_scale = xd_sc, .x_sum = xd_sm, .t = td.words, .stride_k = @intCast(td.stride_k), .stride_nb = @intCast(td.stride_nb), .svh = hd.svh, .y = shared, .y_kind = y_kind, .n = @intCast(d) };
+        if (sk_acc != 0) {
+            var dm: [w4a8.max_group]w4a8.DenseMat = @splat(std.mem.zeroes(w4a8.DenseMat));
+            dm[0] = dmat;
+            try m24.denseI8SplitKSubMs(o.l, hd.halves, .{
+                .mats = dm,
+                .count = 1,
+                .m = @intCast(rows),
+                .k = @intCast(w),
+                .m0 = 0,
+                .m_count = @intCast(rows),
+                .splits = 1,
+                .acc = sk_acc + @as(u64, rows) * 2 * w * 4,
+                .acc_stride = @intCast(rows * d),
+            }, o.stream);
+            return shared;
+        }
         if (rows >= prepack_min_rows) {
             if (try prepackOne(o, hd, w, d)) |qd| {
                 dmat.t = qd;

@@ -393,6 +393,15 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dn_acc_small_k
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dn_acc_small_k12(const Exl3W4A8MoeDownAccArgs a) {
     m24_moe_dn_acc_small_body<12>(a);
 }
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_i8_sk_k8(const Exl3M24SkArgs a) {
+    m24_dense_i8_sk_body<8>(a);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_i8_sk_k12(const Exl3M24SkArgs a) {
+    m24_dense_i8_sk_body<12>(a);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_i8_sk_epi(const Exl3M24SkArgs a) {
+    m24_dense_i8_sk_epi_body(a);
+}
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_silu_rot_in_bf16(const Exl3W4A8MoeSiluRotArgs a) {
     m24_moe_silu_rot_in_bf16_body(a);
 }

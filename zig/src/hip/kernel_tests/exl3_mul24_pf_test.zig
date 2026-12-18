@@ -665,6 +665,137 @@ test "exl3 mul24: small-M moe down acc kernel (256T, 1 nb/WG) is bit-exact vs th
     }
 }
 
+test "exl3 mul24: split-K shared-expert dense (2 mats + 1 mat) is bit-exact vs denseI8SubMs for M in {17,96,256,511}" {
+    const t = try Rig.open(1 << 20);
+    defer t.close();
+    if (!t.on.dense.wmma12) return error.SkipZigTest;
+    var rng: rig.Rng = .{ .state = 0x2929 };
+    const ms = [_]usize{ 17, 96, 256, 511 };
+    // (k, n): gate/up-like (k large, n small) and down-like (k small, n large)
+    const shapes = [_][2]usize{ .{ 1024, 256 }, .{ 512, 512 } };
+    for ([_]u8{ 8, 12 }) |halves| {
+        const tw: usize = 4 * @as(usize, halves);
+        for (shapes) |sh| {
+            const k = sh[0];
+            const n = sh[1];
+            var dw: [2]rig.DeviceBuffer = undefined;
+            var dsv: [2]rig.DeviceBuffer = undefined;
+            for (0..2) |mi| {
+                const raw_w = try gpa.alloc(u32, (k / 16) * (n / 16) * tw);
+                defer gpa.free(raw_w);
+                for (raw_w) |*v| v.* = @truncate(rng.next());
+                const pk_w = try gpa.alloc(u32, raw_w.len);
+                defer gpa.free(pk_w);
+                @import("core").quant.exl3.packMul24Nb(std.mem.sliceAsBytes(raw_w), std.mem.sliceAsBytes(pk_w), k, n, halves);
+                dw[mi] = try t.upload(pk_w);
+                const svh = try gpa.alloc(u16, n);
+                defer gpa.free(svh);
+                for (svh) |*v| v.* = @bitCast(@as(f16, @floatCast(0.5 + @abs(rng.normal()))));
+                dsv[mi] = try t.upload(svh);
+            }
+            defer {
+                for (0..2) |mi| {
+                    dw[mi].free();
+                    dsv[mi].free();
+                }
+            }
+            for (ms) |m| {
+                const xq = try gpa.alloc(i8, 2 * m * k);
+                defer gpa.free(xq);
+                for (xq) |*v| v.* = @intCast(@as(i32, @intCast(rng.next() % 255)) - 127);
+                const xsc = try gpa.alloc(f32, 2 * m);
+                defer gpa.free(xsc);
+                for (xsc) |*v| v.* = @floatCast(0.01 + @abs(rng.normal() * 0.01));
+                var dxq = try t.upload(xq);
+                defer dxq.free();
+                var dxsc = try t.upload(xsc);
+                defer dxsc.free();
+                var dxsm = try t.alloc(2 * m * 4);
+                defer dxsm.free();
+                var dref = try t.alloc(2 * m * n * 4);
+                defer dref.free();
+                var dgot = try t.alloc(2 * m * n * 4);
+                defer dgot.free();
+                const zeros = try gpa.alloc(i32, 2 * m * n);
+                defer gpa.free(zeros);
+                @memset(zeros, 0);
+                var dacc = try t.upload(zeros);
+                defer dacc.free();
+
+                var mats: [w4a8.max_group]w4a8.DenseMat = @splat(std.mem.zeroes(w4a8.DenseMat));
+                for (0..2) |mi| {
+                    mats[mi] = .{
+                        .xq = at(dxq) + mi * m * k,
+                        .x_scale = at(dxsc) + mi * m * 4,
+                        .x_sum = at(dxsm),
+                        .t = at(dw[mi]),
+                        .stride_k = @intCast(8 * tw),
+                        .stride_nb = @intCast((k / 16) * 8 * tw),
+                        .svh = at(dsv[mi]),
+                        .y = at(dref) + mi * m * n * 4,
+                        .y_kind = 0,
+                        .n = @intCast(n),
+                    };
+                    try m24.denseI8SubMs(&t.on, halves, .{ .mat = mats[mi], .m = @intCast(m), .k = @intCast(k), .m0 = 0, .m_count = @intCast(m), .nb0 = 0 }, t.stream.handle);
+                }
+                try t.stream.synchronize();
+                for (0..2) |mi| mats[mi].y = at(dgot) + mi * m * n * 4;
+                try m24.denseI8SplitKSubMs(&t.on, halves, .{
+                    .mats = mats,
+                    .count = 2,
+                    .m = @intCast(m),
+                    .k = @intCast(k),
+                    .m0 = 0,
+                    .m_count = @intCast(m),
+                    .splits = 1,
+                    .acc = at(dacc),
+                    .acc_stride = @intCast(m * n),
+                }, t.stream.handle);
+                try t.stream.synchronize();
+                const ref = try rig.download(u32, dref);
+                defer gpa.free(ref);
+                const got = try rig.download(u32, dgot);
+                defer gpa.free(got);
+                var nz: usize = 0;
+                for (ref) |v| nz += @intFromBool(v != 0);
+                try std.testing.expect(nz > ref.len / 2);
+                try std.testing.expectEqualSlices(u32, ref, got);
+
+                // count = 1 (down-like single matrix, bf16 output kind 2)
+                @memset(zeros, 0);
+                var dacc1 = try t.upload(zeros);
+                defer dacc1.free();
+                var dref2 = try t.alloc(m * n * 2);
+                defer dref2.free();
+                var dgot2 = try t.alloc(m * n * 2);
+                defer dgot2.free();
+                var one = mats;
+                one[0].y_kind = 2;
+                one[0].y = at(dref2);
+                try m24.denseI8SubMs(&t.on, halves, .{ .mat = one[0], .m = @intCast(m), .k = @intCast(k), .m0 = 0, .m_count = @intCast(m), .nb0 = 0 }, t.stream.handle);
+                one[0].y = at(dgot2);
+                try m24.denseI8SplitKSubMs(&t.on, halves, .{
+                    .mats = one,
+                    .count = 1,
+                    .m = @intCast(m),
+                    .k = @intCast(k),
+                    .m0 = 0,
+                    .m_count = @intCast(m),
+                    .splits = 1,
+                    .acc = at(dacc1),
+                    .acc_stride = @intCast(m * n),
+                }, t.stream.handle);
+                try t.stream.synchronize();
+                const r2 = try rig.download(u16, dref2);
+                defer gpa.free(r2);
+                const g2 = try rig.download(u16, dgot2);
+                defer gpa.free(g2);
+                try std.testing.expectEqualSlices(u16, r2, g2);
+            }
+        }
+    }
+}
+
 comptime {
     _ = @import("exl3_mul24_audit_test.zig");
 }

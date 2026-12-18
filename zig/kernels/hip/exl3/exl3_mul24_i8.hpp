@@ -396,3 +396,140 @@ __device__ __forceinline__ void m24_moe_dn_i8_body(const Exl3W4A8MoeDownArgs& a)
     __builtin_trap();
 #endif
 }
+
+
+// split-K shared-expert dense prefill (M = 17..511). The whole K sum is int32 (WMMA i8 -> i32), and integer addition
+// is associative, so partial sums from `splits` WGs added with int32 atomics equal the single-WG sum bit-for-bit.
+// x_scale / svh / FWHT run only AFTER the full K sum, in the epilog kernel (same float expressions as m24_dense_i8_body).
+// acc must be zeroed by the host before the partial kernel. z = mat * splits + split; K/splits must be a multiple of 64.
+struct Exl3M24SkArgs {
+    Exl3W4A8DenseMat mats[kW8MaxGroup];
+    int count; int M; int K; int m0; int m_count; int splits;
+    int* acc; long long acc_stride;
+};
+
+template <int K2>
+__device__ __forceinline__ void m24_dense_i8_sk_body(const Exl3M24SkArgs& a) {
+#if TF_DEVICE_WMMA_GFX12
+    constexpr int TW = 4 * K2;
+    constexpr int kW16Words = 8 * TW;
+    constexpr int kW32Words = 2 * kW16Words;
+    constexpr int kW32Vec4 = kW32Words / 4;
+    const int mi = uniform_i32(static_cast<int>(blockIdx.z) / a.splits);
+    const int split = uniform_i32(static_cast<int>(blockIdx.z) - mi * a.splits);
+    const Exl3W4A8DenseMat& mat = a.mats[mi];
+    const int nb = blockIdx.x;
+    const int row0 = a.m0 + blockIdx.y * kW8BM;
+    const int rows_end = min(a.M, a.m0 + a.m_count);
+    const int cnt = min(kW8BM, rows_end - row0);
+    if (cnt <= 0 || nb * 128 >= mat.N) return;
+    const int k_chunk = a.K / a.splits;
+    const int n_k32 = k_chunk >> 5;
+    const int k32_base = split * n_k32;
+    const int active_mt = uniform_i32((cnt + 15) >> 4);
+
+    __shared__ __attribute__((aligned(16))) struct { int8_t xs[2][kW8BM * 32]; uint32_t ws[2][kW32Words]; } sm;
+
+    const int tid = threadIdx.x;
+    const int wave = uniform_i32(tid >> 5);
+    const int lane = tid & 31;
+    const int xc = tid & 1, xr_base = tid >> 1;
+    const int8_t* x0_p = mat.xq + static_cast<long long>(row0 + min(xr_base, cnt - 1)) * a.K + xc * 16 + k32_base * 32;
+    const int8_t* x1_p = mat.xq + static_cast<long long>(row0 + min(xr_base + 128, cnt - 1)) * a.K + xc * 16 + k32_base * 32;
+    const uint32_t* t_base = mat.T + static_cast<long long>(nb) * mat.stride_nb;
+    const bool w_ok = tid < kW32Vec4;
+    const int w_idx = min(tid, kW32Vec4 - 1);
+    const int wk_t = w_idx / (2 * TW);
+    const int wo_t = (w_idx - wk_t * (2 * TW)) * 4;
+    const uint32_t* w_p = t_base + static_cast<long long>(wk_t) * mat.stride_k + wo_t +
+                          static_cast<long long>(k32_base) * (2 * mat.stride_k);
+
+    u32x4 rx0, rx1, rw;
+    auto fetch_step = [&](int k32) {
+        const long long k_off = static_cast<long long>(k32) * 32;
+        rx0 = *gl(reinterpret_cast<const u32x4*>(x0_p + k_off));
+        rx1 = *gl(reinterpret_cast<const u32x4*>(x1_p + k_off));
+        rw = __builtin_nontemporal_load(gl(reinterpret_cast<const u32x4*>(
+            w_p + static_cast<long long>(k32) * (2 * mat.stride_k))));
+    };
+    auto stash_step = [&](int buf) {
+        store_x32_swiz(sm.xs[buf], xr_base, xc, rx0);
+        store_x32_swiz(sm.xs[buf], xr_base + 128, xc, rx1);
+        if constexpr (kW32Vec4 == 256) *reinterpret_cast<u32x4*>(sm.ws[buf] + tid * 4) = rw;
+        else if (w_ok) *reinterpret_cast<u32x4*>(sm.ws[buf] + tid * 4) = rw;
+    };
+
+    i32x8 dot[kW8MT];
+#pragma unroll
+    for (int i = 0; i < kW8MT; ++i) dot[i] = i32x8{};
+
+    auto step32 = [&](int buf, int ks) {
+        const i32x2 b0 = decode_mul24_i8<K2>(sm.ws[buf] + ks * kW16Words + wave * TW, lane);
+#pragma unroll
+        for (int i = 0; i < kW8MT; ++i) {
+            if (i < active_mt) {
+                const i32x2 av = WmmaI8Mul24::load_a32(sm.xs[buf], 16 * i, ks, lane);
+                dot[i] = WmmaI8Mul24::mma(av, b0, dot[i]);
+            }
+        }
+    };
+
+    fetch_step(0);
+    stash_step(0);
+    lds_barrier();
+    for (int k32 = 0; k32 < n_k32; k32 += 2) {
+        fetch_step(k32 + 1);
+        step32(0, 0);
+        step32(0, 1);
+        stash_step(1);
+        lds_barrier();
+        if (k32 + 2 < n_k32) fetch_step(k32 + 2);
+        step32(1, 0);
+        step32(1, 1);
+        if (k32 + 2 < n_k32) { stash_step(0); lds_barrier(); }
+    }
+
+    const int h = lane >> 4;
+    const int col = nb * 128 + wave * 16 + (lane & 15);
+    int* acc = a.acc + static_cast<long long>(mi) * a.acc_stride;
+#pragma unroll
+    for (int i = 0; i < kW8MT; ++i) {
+        if (i < active_mt) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int rr = 16 * i + 8 * h + r;
+                if (rr < cnt)
+                    __hip_atomic_fetch_add(acc + static_cast<long long>(row0 + rr) * mat.N + col, dot[i][r],
+                                           __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+    }
+#else
+    (void)a;
+    __builtin_trap();
+#endif
+}
+
+// Epilog: one wave per (row, nb, mat): int32 sum -> * (kW8Scale * x_scale) -> FWHT128 -> * kHadScale * svh -> store.
+__device__ __forceinline__ void m24_dense_i8_sk_epi_body(const Exl3M24SkArgs& a) {
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5, lane = tid & 31;
+    const int mi = blockIdx.z, nb = blockIdx.y;
+    const int row = a.m0 + blockIdx.x * 8 + wave;
+    const int rows_end = min(a.M, a.m0 + a.m_count);
+    if (row >= rows_end) return;
+    const Exl3W4A8DenseMat& mat = a.mats[mi];
+    if (nb * 128 >= mat.N) return;
+    const int col_base = nb * 128 + 4 * lane;
+    const float sc = kW8Scale * mat.x_scale[row];
+    const int* p = a.acc + static_cast<long long>(mi) * a.acc_stride + static_cast<long long>(row) * mat.N + col_base;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = sc * static_cast<float>(p[j]);
+    float sv[4];
+    load4_f16(mat.svh, col_base, sv);
+    fwht128(v, lane);
+    float o4[4] = {v[0] * kHadScale * sv[0], v[1] * kHadScale * sv[1],
+                   v[2] * kHadScale * sv[2], v[3] * kHadScale * sv[3]};
+    store4_out(mat.y, mat.y_kind, static_cast<long long>(row) * mat.N + col_base, o4);
+}

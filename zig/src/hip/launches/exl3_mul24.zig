@@ -379,6 +379,8 @@ pub const Fns = struct {
     moe_dn_i8_q: [2]Function,
     moe_dn_acc_i8: [2]Function,
     moe_dn_acc_small: [2]Function,
+    dense_i8_sk: [2]Function,
+    dense_i8_sk_epi: Function,
     moe_silu_rot_in_bf16: Function,
     moe_gu_fused_i8_k8: Function,
     moe_rot_in_tok: Function,
@@ -432,6 +434,8 @@ pub const Fns = struct {
             .moe_gu_split_i8 = .{ try mod.function("tf_exl3_m24_moe_gu_split_i8_k8"), try mod.function("tf_exl3_m24_moe_gu_split_i8_k12") },
             .moe_dn_i8_q = .{ try mod.function("tf_exl3_m24_moe_dn_i8_q_k8"), try mod.function("tf_exl3_m24_moe_dn_i8_q_k12") },
             .moe_dn_acc_i8 = .{ try mod.function("tf_exl3_m24_moe_dn_acc_i8_k8"), try mod.function("tf_exl3_m24_moe_dn_acc_i8_k12") },
+            .dense_i8_sk = .{ try mod.function("tf_exl3_m24_dense_i8_sk_k8"), try mod.function("tf_exl3_m24_dense_i8_sk_k12") },
+            .dense_i8_sk_epi = try mod.function("tf_exl3_m24_dense_i8_sk_epi"),
             .moe_dn_acc_small = .{ try mod.function("tf_exl3_m24_moe_dn_acc_small_k8"), try mod.function("tf_exl3_m24_moe_dn_acc_small_k12") },
             .moe_silu_rot_in_bf16 = try mod.function("tf_exl3_m24_moe_silu_rot_in_bf16"),
             .moe_gu_fused_i8_k8 = try mod.function("tf_exl3_m24_moe_gu_fused_i8_k8"),
@@ -462,6 +466,10 @@ pub const denseGroupWideSubMs = pf.denseGroupWideSubMs;
 pub const denseHcWideSubMs = pf.denseHcWideSubMs;
 pub const denseF16SubMs = pf.denseF16SubMs;
 pub const denseI8SubMs = pf.denseI8SubMs;
+pub const SkArgs = pf.SkArgs;
+pub const denseI8SplitKSubMs = pf.denseI8SplitKSubMs;
+pub const zeroAsync = pf.zeroAsync;
+pub const skSplits = pf.skSplits;
 pub const moeGuF16SubMs = pf.moeGuF16SubMs;
 pub const moeDnF16SubMs = pf.moeDnF16SubMs;
 pub const moeGuI8SubMs = pf.moeGuI8SubMs;

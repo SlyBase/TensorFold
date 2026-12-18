@@ -147,6 +147,52 @@ pub fn denseF16SubMs(l: *const Launcher, halves: u32, a: DenseF16Args, s: S) Err
     }
 }
 
+/// split-K shared-expert dense: int32 partial sums (atomics) + one epilog kernel. Must match Exl3M24SkArgs in exl3_mul24_i8.hpp.
+pub const SkArgs = extern struct {
+    mats: [w4a8.max_group]w4a8.DenseMat,
+    count: c_int,
+    m: c_int,
+    k: c_int,
+    m0: c_int,
+    m_count: c_int,
+    splits: c_int,
+    acc: u64,
+    acc_stride: i64,
+};
+
+/// Wave-fill target (WGs) for the split-K shared-expert dense kernel (64 CUs x 2).
+const sk_target_wgs: usize = 128;
+const sk_max_splits: usize = 16;
+
+/// Largest power-of-two split <= sk_max_splits with k % (64 * split) == 0 that brings `base_wgs` toward sk_target_wgs.
+pub fn skSplits(k: usize, base_wgs: usize) usize {
+    var sk: usize = 1;
+    while (sk < sk_max_splits and base_wgs * sk < sk_target_wgs and k % (64 * sk * 2) == 0) sk *= 2;
+    return sk;
+}
+
+pub fn zeroAsync(l: *const Launcher, ptr: u64, bytes: usize, s: S) Error!void {
+    if (s != util.counting and bytes != 0) try runtime.check(l.r.api.hipMemsetAsync(@ptrFromInt(ptr), 0, bytes, s));
+}
+
+/// Caller zeroes `acc` (count * acc_stride i32) first. All mats share n, k, m; a.splits is chosen here.
+pub fn denseI8SplitKSubMs(l: *const Launcher, halves: u32, a: SkArgs, s: S) Error!void {
+    if (!l.dense.wmma12) return invalid("exl3_mul24 arch");
+    const wi = widthIdx(halves) orelse return invalid("exl3_mul24 width");
+    const n: usize = @intCast(a.mats[0].n);
+    const k: usize = @intCast(a.k);
+    const cnt: usize = @intCast(a.count);
+    if (cnt == 0 or cnt > w4a8.max_group or n % 128 != 0 or k % 64 != 0) return invalid("exl3_mul24 sk shape");
+    const nb = n / 128;
+    const mt = cdiv(@as(usize, @intCast(a.m_count)), dense_bm);
+    var cur = a;
+    cur.splits = @intCast(skSplits(k, nb * mt * cnt));
+    var args: Args = .{};
+    try args.add(cur);
+    try l.go(l.exl3_mul24.dense_i8_sk[wi], dim(nb, mt, cnt * @as(usize, @intCast(cur.splits))), dim(256, 1, 1), 0, s, &args);
+    try l.go(l.exl3_mul24.dense_i8_sk_epi, dim(cdiv(@as(usize, @intCast(cur.m_count)), 8), nb, cnt), dim(256, 1, 1), 0, s, &args);
+}
+
 pub fn denseI8SubMs(l: *const Launcher, halves: u32, a: w4a8.DenseArgs, s: S) Error!void {
     if (!l.dense.wmma12) return invalid("exl3_mul24 arch");
     const wi = widthIdx(halves) orelse return invalid("exl3_mul24 width");
