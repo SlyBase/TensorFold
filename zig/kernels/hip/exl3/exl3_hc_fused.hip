@@ -7,6 +7,7 @@
 #include "exl3/exl3_hc_frag.hpp"
 #include "exl3/exl3_hc_i8.hpp"
 #include "exl3/exl3_moe_router.hpp"
+#include "exl3/exl3_moe_router_split.hpp"
 #include "exl3/exl3_prologues.hpp"
 #include "exl3/exl3_plain_wmma_w12.hpp"
 

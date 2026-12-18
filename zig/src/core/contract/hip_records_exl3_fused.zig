@@ -36,6 +36,8 @@ fn recGfx12(comptime image: []const u8, comptime symbol: []const u8, threads: u3
 pub const records = [_]Record{
     recGfx12("exl3_hc", "tf_exl3_router_select", 256, .{ 175, 48, 18432 }),
     recGfx12("exl3_hc", "tf_exl3_router_select_bf16", 256, .{ 183, 48, 20480 }),
+    recGfx12("exl3_hc", "tf_exl3_router_logits_bf16", 32, .{ 96, 48, 0 }),
+    recGfx12("exl3_hc", "tf_exl3_router_select_from_logits", 256, .{ 96, 48, 0 }),
     rec("exl3_hc", "tf_exl3_gnorm_rot_in", 128, 0, .{ .{ 28, 18, 2048 }, .{ 23, 22, 2048 }, .{ 23, 18, 2048 }, .{ 23, 17, 2048 } }),
     recGfx12("exl3_hc", "tf_exl3_gnorm_rot_in_fp8", 128, .{ 28, 20, 2048 }),
     rec("exl3_hc", "tf_exl3_attn_gate_rot_in", 128, 0, .{ .{ 19, 17, 0 }, .{ 19, 18, 0 }, .{ 19, 17, 0 }, .{ 19, 18, 0 } }),

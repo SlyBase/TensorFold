@@ -231,6 +231,81 @@ pub fn routerSelect(l: *const Launcher, args: RouterSelectArgs, s: S) Error!void
     return routerSelectFast(l, args, false, s);
 }
 
+pub const RouterLogitsArgs = extern struct {
+    x: u64,
+    rows32: u64,
+    logits: u64,
+    m: c_int,
+    k: c_int,
+    experts: c_int,
+    m0: c_int,
+    m_count: c_int,
+    lstride: c_int,
+};
+
+pub const RouterSelectLogitsArgs = extern struct {
+    logits: u64,
+    pick: u64,
+    wts: u64,
+    shared_wt: u64,
+    experts: c_int,
+    top_k: c_int,
+    pick_stride: c_int,
+    wts_stride: c_int,
+    m0: c_int,
+    m_count: c_int,
+    lstride: c_int,
+};
+
+/// prefill router (M > 16, bf16 exact, K % 128 == 0): logits GEMM into `logits` (f32 [M, experts + 1], absolute rows)
+/// then top-k select. Bit-exact with routerSelectFast(.., bf16_exact = true). `logits` is caller scratch.
+pub fn routerSelectSplit(l: *const Launcher, args: RouterSelectArgs, logits: u64, s: S) Error!void {
+    if (args.m <= 16 or args.m0 < 0 or args.m_count <= 0 or @as(i64, args.m0) + args.m_count > args.m)
+        return invalid("exl3 router split");
+    if (args.k <= 0 or @rem(args.k, 128) != 0 or args.rows32 == 0 or logits == 0 or args.kind != 2)
+        return invalid("exl3 router split");
+    if (args.experts < 1 or args.experts > 256 or args.top_k < 1 or args.top_k > 31)
+        return invalid("exl3 router split shape");
+    if (args.pick_stride < args.top_k or args.wts_stride < args.top_k)
+        return invalid("exl3 router split stride");
+    const ncols: usize = @intCast(args.experts + 1);
+    const max_rows: usize = 65535 * 32;
+    var r: usize = @intCast(args.m0);
+    const stop = r + @as(usize, @intCast(args.m_count));
+    while (r < stop) {
+        const cnt = @min(max_rows, stop - r);
+        var la: Args = .{};
+        try la.add(RouterLogitsArgs{
+            .x = args.x,
+            .rows32 = args.rows32,
+            .logits = logits,
+            .m = args.m,
+            .k = args.k,
+            .experts = args.experts,
+            .m0 = @intCast(r),
+            .m_count = @intCast(cnt),
+            .lstride = @intCast(ncols),
+        });
+        try l.go(l.exl3_fused.router_logits_bf16, dim(cdiv(ncols, 16), cdiv(cnt, 32), 1), dim(32, 1, 1), 0, s, &la);
+        var sa: Args = .{};
+        try sa.add(RouterSelectLogitsArgs{
+            .logits = logits,
+            .pick = args.pick,
+            .wts = args.wts,
+            .shared_wt = args.shared_wt,
+            .experts = args.experts,
+            .top_k = args.top_k,
+            .pick_stride = args.pick_stride,
+            .wts_stride = args.wts_stride,
+            .m0 = @intCast(r),
+            .m_count = @intCast(cnt),
+            .lstride = @intCast(ncols),
+        });
+        try l.go(l.exl3_fused.router_select_from_logits, dim(cdiv(cnt, 8), 1, 1), dim(256, 1, 1), 0, s, &sa);
+        r += cnt;
+    }
+}
+
 pub const AccFns = struct {
     moe_down_acc_k8: Function,
     moe_down_acc_k10: Function,

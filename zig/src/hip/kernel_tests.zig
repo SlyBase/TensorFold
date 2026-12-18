@@ -95,6 +95,7 @@ test {
     _ = @import("kernel_tests/lane_b2_hc_verify.zig");
     _ = @import("kernel_tests/lane_a2_mm16.zig");
     _ = @import("kernel_tests/router_verify.zig");
+    _ = @import("kernel_tests/router_split_verify.zig");
     _ = @import("kernel_tests/lane_k2_moe_verify.zig");
     _ = @import("kernel_tests/moe_decode_contract.zig");
     _ = @import("kernel_tests/dsv41.zig");
