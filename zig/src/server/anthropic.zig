@@ -55,7 +55,6 @@ fn countTokens(srv: *Server, cx: *Cx, chat: Value, client_thinking: bool) errors
     cx.named_effort = fields.namedEffort(thinking.effort, srv.effort_levels); // as the chat route sets it
     // the fields the chat route renders with (openai.zig's plan): never the body's tool_choice
     const rendered = try openai.copiedFields(cx, chat);
-    if (chat.get("chat_template_kwargs")) |k| if (k.get("hidden_tools")) |h| if (h == .array) try rendered.put(cx.a, "hidden_tools", h);
     cx.template_fields = .{ .object = rendered };
     const tools = try tool_specs.active(cx, chat.get("tools"), chat.get("tool_choice"));
     const normalized = try messages_mod.normalizeWith(cx, chat.get("messages"), "system", srv.needs_user_after_tool, srv.media());

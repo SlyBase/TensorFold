@@ -181,6 +181,7 @@ pub fn renderOptions(srv: *const Server, cx: *const Cx, tools: []const Value, th
         .tool_choice = cx.template_fields.get("tool_choice"),
         .response_format = cx.template_fields.get("response_format"),
         .hidden_tools = hiddenTools(cx.template_fields),
+        .template_kwargs = cx.template_fields.get("chat_template_kwargs"),
         .images = srv.info.vision != null,
     };
 }
