@@ -1,9 +1,10 @@
-//! Muse Glimmer 1.5 NVFP4 embedding lookup under the kernel contract, with its planted scale2-drop control.
+//! Muse Glimmer 1.5 NVFP4 embedding lookup under the kernel contract, with its planted scale2-drop control, and W4A4.
 const std = @import("std");
 const cuda = @import("cuda");
 const core = @import("core");
 const check = @import("check.zig");
 const rig_ = @import("contract_rig.zig");
+const w4a4_k = @import("contract_muse_glimmer_gemm.zig");
 
 const c = core.contract.spec;
 const g = core.contract.gates;
@@ -154,6 +155,7 @@ pub const Set = struct {
     mod: ?cuda.Module = null,
     cases: [2]Case = undefined,
     used: usize = 0,
+    w4a4: w4a4_k.Set = .{},
 
     pub fn add(self: *Set, gpu: check.Gpu, s: cuda.Stream, ctl_mod: cuda.Module, kernels: *std.ArrayList(g.Kernel)) !void {
         self.mod = try cuda.Module.load(gpu.d, cuda.kernels.muse_glimmer);
@@ -171,9 +173,11 @@ pub const Set = struct {
         };
         self.used = 2;
         for (&self.cases) |*x| try kernels.append(gpu.gpa, x.kernel());
+        try self.w4a4.add(gpu, s, kernels);
     }
 
     pub fn deinit(self: *Set) void {
+        self.w4a4.deinit();
         for (self.cases[0..self.used]) |*x| x.deinit();
         if (self.mod) |*m| m.unload();
     }
