@@ -46,6 +46,14 @@ const Pass = struct {
         try lin.decodeMany(p.s, ws, in, outs, rows);
     }
 
+    fn mlpW4a16(p: Pass, l: wts.Layer, mg: u64, mu: u64, rows: usize) !void {
+        const x = p.m.s;
+        const inter = p.m.w.inter;
+        try p.projectMany(&.{ l.mlp_gate, l.mlp_up }, x.x, &.{ mg, mu }, rows);
+        try p.k.act.swiglu(p.s, mg, inter, mu, inter, x.y, null, rows, inter);
+        try p.project(l.mlp_down, x.y, x.o, rows);
+    }
+
     fn slidingAttn(p: Pass, idx: usize) !void {
         const x = p.m.s;
         const m = p.m;
@@ -101,6 +109,13 @@ const Pass = struct {
         }
     }
 };
+
+/// The MLP's three NVFP4 weights when they take the W4A4 prompt path.
+fn mlpW4a4(l: wts.Layer) ?[3]cuda.qmmf.Weight {
+    if (l.mlp_gate != .nvfp4 or l.mlp_up != .nvfp4 or l.mlp_down != .nvfp4) return null;
+    const ws = [3]cuda.qmmf.Weight{ l.mlp_gate.nvfp4, l.mlp_up.nvfp4, l.mlp_down.nvfp4 };
+    return if (kern.W4a4.eligible(ws[0], ws[1], ws[2])) ws else null;
+}
 
 fn uploadMeta(m: *const Model, s: Stream, chains: []const Chain, rows: usize) !void {
     const buf = try m.gpa.alloc(i32, 3 * rows + chains.len);
@@ -241,9 +256,12 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
     const k_raw = q_raw + rows * qw * 2;
     const v_raw = k_raw + rows * kvw * 2;
     const g_raw = v_raw + rows * kvw * 2;
+    const qkvg_w = 2 * qw + 2 * kvw;
     const mg = x.wide;
     const mu = x.wide + rows * inter * 2;
 
+    // Prompt MLPs: W4A4 on the static input_scale (2K KL 0.011 vs W4A16; per-token scales 0.012 cost an amax pass).
+    const mlp_scales: ?kern.W4a4.Scales = if (prompt) .static else null;
     var full_at: usize = 0;
     var sliding_at: usize = 0;
     for (w.layers, 0..) |l, li| {
@@ -272,20 +290,29 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             }
         }
 
-        // Q+Gate (both N=4096) and K+V (both N=256) fused pairs on NVFP4 decode (matching qmmf_many sk!)
-        try p.projectMany(&.{ l.q, l.gate }, x.x, &.{ q_raw, g_raw }, rows);
-        try p.projectMany(&.{ l.k, l.v }, x.x, &.{ k_raw, v_raw }, rows);
+        // Prompt: one [q | k | v | gate] GEMM (rows of qkvg_w). Decode: fused Q+Gate and K+V pairs (qmmf_many sk).
+        const one = if (prompt) l.qkvg else null;
+        var ld: [4]usize = .{ qw, kvw, kvw, qw };
+        var at: [4]u64 = .{ q_raw, k_raw, v_raw, g_raw };
+        if (one) |f| {
+            try p.project(f, x.x, x.wide, rows);
+            ld = @splat(qkvg_w);
+            at = .{ x.wide, x.wide + qw * 2, x.wide + (qw + kvw) * 2, x.wide + (qw + 2 * kvw) * 2 };
+        } else {
+            try p.projectMany(&.{ l.q, l.gate }, x.x, &.{ q_raw, g_raw }, rows);
+            try p.projectMany(&.{ l.k, l.v }, x.x, &.{ k_raw, v_raw }, rows);
+        }
 
         // QK-norm (q * 3.87, k * 1.0) + RoPE (sliding) or NoPE (full) + sliding ring write
         const src: cuda.qk_rows.Src = .{
-            .q = q_raw,
-            .q_ld = @intCast(qw),
+            .q = at[0],
+            .q_ld = @intCast(ld[0]),
             .q_hs = c.head_dim,
-            .k = k_raw,
-            .k_ld = @intCast(kvw),
+            .k = at[1],
+            .k_ld = @intCast(ld[1]),
             .k_hs = c.head_dim,
-            .v = v_raw,
-            .v_ld = @intCast(kvw),
+            .v = at[2],
+            .v_ld = @intCast(ld[2]),
             .v_hs = c.head_dim,
         };
         const qk_shape: cuda.qk_rows.Shape = .{
@@ -319,15 +346,16 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         }
 
         // Elementwise sigmoid attention gate + o_proj + post-attention RMSNorm
-        try k.act.outputGate(s, x.att, g_raw, qw, c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
+        try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
         try p.project(l.o, x.y, x.o, rows);
         try k.norms.rms(s, x.o, .bf16, l.post_attn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
         try k.norms.addRmsH(s, x.r, x.h, l.pre_ffn_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
 
-        // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode)
-        try p.projectMany(&.{ l.mlp_gate, l.mlp_up }, x.x, &.{ mg, mu }, rows);
-        try k.act.swiglu(s, mg, inter, mu, inter, x.y, null, rows, inter);
-        try p.project(l.mlp_down, x.y, x.o, rows);
+        // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
+        const w4a4 = if (mlp_scales != null and k.w4a4 != null) mlpW4a4(l) else null;
+        if (w4a4) |ws| {
+            try k.w4a4.?.mlp(s, mlp_scales.?, x.x, ws[0], ws[1], ws[2], x.y, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
+        } else try p.mlpW4a16(l, mg, mu, rows);
         try k.norms.rms(s, x.o, .bf16, l.post_ffn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
     }
 

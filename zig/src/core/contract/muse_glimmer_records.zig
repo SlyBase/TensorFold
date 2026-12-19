@@ -1,4 +1,4 @@
-//! Muse Glimmer 1.5 CUDA kernel records: W4A16 NVFP4 embedding lookup (nvcc 13.0, sm_80..sm_121).
+//! Muse Glimmer 1.5 CUDA kernel records: NVFP4 embedding lookup (sm_80..sm_121), W4A4 prompt MLP (sm_12xa, nvcc 13.0).
 const std = @import("std");
 const registry = @import("registry.zig");
 const R = registry.CudaRecord;
@@ -14,8 +14,12 @@ pub const cuda = [_]R{
             .{ .regs = 39, .static = 0, .bound = 256 },
         },
     },
+    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_quant", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_quant", .threads = 128, .min_sm = 120 }, .usage = .{ .{ .regs = 35, .static = 1024, .bound = 128 }, .{ .regs = 35, .static = 1024, .bound = 128 }, .{ .regs = 35, .static = 1024, .bound = 128 }, .{ .regs = 35, .static = 1024, .bound = 128 }, .{ .regs = 35, .static = 1024, .bound = 128 } } },
+    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_quant_row", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_quant_row", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 39, .static = 1152, .bound = 256 }, .{ .regs = 39, .static = 1152, .bound = 256 }, .{ .regs = 39, .static = 1152, .bound = 256 }, .{ .regs = 39, .static = 1152, .bound = 256 }, .{ .regs = 39, .static = 1152, .bound = 256 } } },
+    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm", .threads = 256, .dynamic = 82944, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 225, .static = 1024, .bound = 256 }, .{ .regs = 225, .static = 1024, .bound = 256 }, .{ .regs = 225, .static = 1024, .bound = 256 }, .{ .regs = 225, .static = 1024, .bound = 256 }, .{ .regs = 225, .static = 1024, .bound = 256 } } },
+    .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm_swiglu", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm_swiglu", .threads = 256, .dynamic = 55296, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 221, .static = 1024, .bound = 256 }, .{ .regs = 221, .static = 1024, .bound = 256 }, .{ .regs = 221, .static = 1024, .bound = 256 }, .{ .regs = 221, .static = 1024, .bound = 256 }, .{ .regs = 221, .static = 1024, .bound = 256 } } },
 };
 
-test "Muse Glimmer records: tf_mg_embed_nvfp4 fits every SM by its measured record" {
+test "Muse Glimmer records: each launch fits every SM by its measured record" {
     for (cuda) |r| try std.testing.expectEqual(@as(usize, 0), try registry.checkCuda(std.testing.allocator, &.{r}, true));
 }

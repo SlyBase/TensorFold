@@ -58,6 +58,9 @@ pub const Scratch = struct {
     logits: u64, // bf16 [round_rows, vocab]
     cur_pt: u64, // i32 [perSlot] staged page table for graphed single-chain decode
     tap_out: u64, // bf16 [16, max_taps * hidden] staged tap outputs for graphed decode
+    q4_codes: u64, // u8 [prompt_rows, intermediate / 2] NVFP4 rows of the W4A4 prompt MLP
+    q4_scales: u64, // fp8_e4m3 [prompt_rows, intermediate / 16]
+    q4_inv: u64, // fp32 [prompt_rows] per-token 1 / global scale
 };
 
 pub const Model = struct {
@@ -311,6 +314,9 @@ pub const Model = struct {
             .logits = try m.alloc(round_rows * c.vocab * 2),
             .cur_pt = try m.alloc(m.perSlot() * 4),
             .tap_out = try m.alloc(16 * max_taps * h * 2),
+            .q4_codes = try m.alloc(r * inter / 2),
+            .q4_scales = try m.alloc(r * inter / 16),
+            .q4_inv = try m.alloc(r * 4),
         };
         if (m.planned != null) return;
         const inv = inverseFrequencies(m.w.config.rope_theta);

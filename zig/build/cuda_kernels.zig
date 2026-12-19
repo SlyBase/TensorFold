@@ -291,6 +291,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "muse_experts2", .src = "muse_spark/experts2", .flags = &.{"-O3"}, .min_sm = 80 }, // Muse Spark: 32-member expert tiles
     .{ .name = "muse_linear", .src = "muse_spark/linear_multi", .flags = &.{ "-O3", "--expt-relaxed-constexpr" }, .min_sm = 80 }, // Muse Spark: q/k/v/gate in one launch
     .{ .name = "muse_glimmer", .flags = glue }, // Muse Glimmer 1.5: W4A16 NVFP4 embedding lookup
+    .{ .name = "muse_glimmer_w4a4", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 120 }, // Muse Glimmer 1.5: W4A4 NVFP4 prompt MLP (sm_12xa FP4 mma)
     .{ .name = "drama3_staged_gemv", .flags = glue, .min_sm = 80 },
     .{ .name = "drama3", .flags = &.{"-O3"} },
     .{ .name = "drama3_fp8", .flags = &.{"-O3"}, .min_sm = 80 },

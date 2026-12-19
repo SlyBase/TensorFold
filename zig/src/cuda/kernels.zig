@@ -286,6 +286,7 @@ pub const flashnext_train: []const u8 = if (available) &Blob("fatbin_flashnext_t
 pub const attn_train: []const u8 = if (available) &Blob("fatbin_attn_train").bytes else &.{};
 pub const qwen27_train: []const u8 = if (available) &Blob("fatbin_qwen27_train").bytes else &.{};
 pub const muse_glimmer: []const u8 = if (available) &Blob("fatbin_muse_glimmer").bytes else &.{};
+pub const muse_glimmer_w4a4: []const u8 = if (available) &Blob("fatbin_muse_glimmer_w4a4").bytes else &.{};
 
 test "covers restricts minor fallback to sm_8x and keeps sm_70 exact-match only" {
     try std.testing.expect(covers(&.{70}, 70));

@@ -31,6 +31,11 @@ pub const AttnSegs = extern struct {
 
 const images = .{ "sample", "tree_round", "prefill_attention", "nemotron_attention", "muse_glimmer" };
 
+fn go(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args) !void {
+    const g: cuda.Dim3 = .{ .x = @intCast(grid[0]), .y = @intCast(grid[1]), .z = @intCast(grid[2]) };
+    try cuda.launch.launch(f, .{ .grid = g, .block = .{ .x = @intCast(block) }, .shared = smem }, s, a);
+}
+
 fn int(x: usize) c_int {
     return @intCast(x);
 }
@@ -52,6 +57,7 @@ pub const Kernels = struct {
     chunk: Function,
     merge: Function,
     embed_nvfp4: Function,
+    w4a4: ?W4a4 = null,
 
     pub fn load(ctx: *const cuda.Context) !Kernels {
         const d = ctx.d;
@@ -93,10 +99,13 @@ pub const Kernels = struct {
         k.norms.pdl = true;
         k.act.pdl = true;
         k.qk.pdl = true;
+        errdefer k.win.unload();
+        k.w4a4 = if ((try ctx.capability()) / 10 == 12) try W4a4.load(d) else null;
         return k;
     }
 
     pub fn deinit(k: *Kernels) void {
+        if (k.w4a4) |*q| q.mod.unload();
         k.win.unload();
         k.act.unload();
         k.qk.unload();
@@ -110,11 +119,6 @@ pub const Kernels = struct {
 
     pub fn linear(k: *const Kernels) cuda.qlinear.Linear {
         return .{ .lane = &k.lane, .nvfp4_prompt = &k.prompt16 };
-    }
-
-    fn go(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args) !void {
-        const g: cuda.Dim3 = .{ .x = @intCast(grid[0]), .y = @intCast(grid[1]), .z = @intCast(grid[2]) };
-        try cuda.launch.launch(f, .{ .grid = g, .block = .{ .x = @intCast(block) }, .shared = smem }, s, a);
     }
 
     /// W4A16 NVFP4 embedding lookup: ids[rows] -> out[rows, d] bf16, d % 16 == 0.
@@ -171,6 +175,104 @@ pub const Kernels = struct {
         try go(k.pattn, s, .{ (rows + pattn_rows - 1) / pattn_rows, hk * (g / 8), 1 }, 256, pattn_smem, &a);
     }
 };
+
+/// muse_glimmer_w4a4.cu: the prompt MLP as trained, NVFP4 rows x NVFP4 weights on the block-scaled FP4 mma.
+pub const W4a4 = struct {
+    mod: cuda.Module,
+    quant: Function,
+    quant_row: Function,
+    gemm: Function,
+    gemm_swiglu: Function,
+
+    /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
+    pub const Scales = enum { static, token };
+    const bm = 128;
+    const bn = 256;
+    const threads = 256;
+    /// A muse_glimmer_w4a4.cu stage: 2 steps of 128 code rows (32 + 4 B) and 4 weight tiles (2048 + 256 B).
+    const stage: u32 = 2 * (bm * 32 + bm * 4 + 4 * 2048 + 4 * 256);
+    /// Served (down) keeps 3 stages in flight, ServedSwiglu (gate|up) 2.
+    pub const smem: u32 = 3 * stage;
+    pub const smem_swiglu: u32 = 2 * stage;
+
+    pub fn load(d: *const cuda.Driver) !W4a4 {
+        var mod = try cuda.Module.load(d, cuda.kernels.muse_glimmer_w4a4);
+        errdefer mod.unload();
+        const q: W4a4 = .{
+            .mod = mod,
+            .quant = try mod.function("tf_mg4_quant"),
+            .quant_row = try mod.function("tf_mg4_quant_row"),
+            .gemm = try mod.function("tf_mg4_gemm"),
+            .gemm_swiglu = try mod.function("tf_mg4_gemm_swiglu"),
+        };
+        try q.gemm.allowDynamicShared(smem);
+        try q.gemm_swiglu.allowDynamicShared(smem_swiglu);
+        return q;
+    }
+
+    /// Whether the MLP weights take this path: NVFP4 with input scales, 128-input stages, 128-feature tiles.
+    pub fn eligible(gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, down: cuda.qmmf.Weight) bool {
+        return gate.mode == .fp4 and up.mode == .fp4 and down.mode == .fp4 and gate.act > 0 and up.act == gate.act and
+            down.act > 0 and gate.n == up.n and gate.k == up.k and gate.k % 128 == 0 and down.k == gate.n and
+            down.k % 128 == 0 and gate.n % 128 == 0 and down.n % 64 == 0;
+    }
+
+    /// x [rows, k] bf16 to NVFP4 codes [rows, k / 2], e4m3 scales [rows, k / 16] and (token) fp32 inv [rows].
+    fn quantize(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64) !void {
+        var a: Args = .{};
+        a.add(x);
+        a.add(int(k));
+        switch (scales) {
+            .static => {
+                a.add(int(rows));
+                a.add(int(k));
+                a.add(1.0 / act);
+                a.add(codes);
+                a.add(sf);
+                try go(q.quant, s, .{ (rows * (k / 16) + 127) / 128, 1, 1 }, 128, 0, &a);
+            },
+            .token => {
+                a.add(int(k));
+                a.add(codes);
+                a.add(sf);
+                a.add(inv);
+                try go(q.quant_row, s, .{ rows, 1, 1 }, 256, 0, &a);
+            },
+        }
+    }
+
+    fn product(_: *const W4a4, s: Stream, f: Function, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize) !void {
+        const tn: usize = if (w2 != null) bn / 2 else bn;
+        const rows_t = (rows + bm - 1) / bm;
+        const band = @max(1, @min(rows_t, (12 << 20) / (bm * @as(usize, w.k) * 2)));
+        var a: Args = .{};
+        for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
+        a.add(alpha);
+        a.add(if (w2) |u| u.codes else 0);
+        a.add(if (w2) |u| u.scales else 0);
+        a.add(alpha2);
+        a.add(out);
+        for ([_]usize{ rows, w.n, w.k, band }) |v| a.add(int(v));
+        try go(f, s, .{ rows_t * ((w.n + tn - 1) / tn), 1, 1 }, threads, if (w2 != null) smem_swiglu else smem, &a);
+    }
+
+    /// out [rows, hidden] = down(swiglu(gate x, up x)) with NVFP4 rows; y [rows, inter] bf16 and the codes are scratch.
+    pub fn mlp(q: *const W4a4, s: Stream, scales: Scales, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, down: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
+        const tok = scales == .token;
+        const row_inv: u64 = if (tok) inv else 0;
+        try q.quantize(s, scales, x, rows, gate.k, gate.act, codes, sf, inv);
+        const ag = if (tok) gate.scale else gate.scale * gate.act;
+        const au = if (tok) up.scale else up.scale * up.act;
+        try q.product(s, q.gemm_swiglu, codes, sf, row_inv, gate, ag, up, au, y, rows);
+        try q.quantize(s, scales, y, rows, down.k, down.act, codes, sf, inv);
+        try q.product(s, q.gemm, codes, sf, row_inv, down, if (tok) down.scale else down.scale * down.act, null, 0, out, rows);
+    }
+};
+
+test "W4A4 prompt tile shared bytes match muse_glimmer_w4a4.cu" {
+    try std.testing.expectEqual(@as(u32, 82944), W4a4.smem);
+    try std.testing.expectEqual(@as(u32, 55296), W4a4.smem_swiglu);
+}
 
 test "attention geometry matches pattn<128,8,8,8> and AttnSegs layout" {
     try std.testing.expectEqual(@as(usize, 16), c.query_heads / c.kv_heads);

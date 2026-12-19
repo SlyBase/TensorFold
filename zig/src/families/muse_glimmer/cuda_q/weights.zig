@@ -29,6 +29,7 @@ pub const Layer = struct {
     mlp_gate: Proj,
     mlp_up: Proj,
     mlp_down: Proj,
+    qkvg: ?Proj = null, // NVFP4 [q | k | v | gate] rows in one buffer (shared weight_scale_2): one prompt GEMM
 };
 
 pub const Weights = struct {
@@ -108,7 +109,7 @@ const Ctx = struct {
     }
 
     fn proj(x: *Ctx, name: []const u8, n: usize, k_in: usize, stg: *DeviceBuffer) !Proj {
-        if (x.nvfp4) return x.projNvfp4Slice(name, n, k_in, 0, n, 0, k_in, stg);
+        if (x.nvfp4) return x.projNvfp4Slice(name, n, k_in, 0, n, 0, k_in, stg, null);
         return x.projBf16Slice(name, n, k_in, 0, n, 0, k_in, stg);
     }
 
@@ -134,7 +135,8 @@ const Ctx = struct {
         return .{ .bf16 = cuda.modelopt.bf16Weight(out, n_loc, k_loc) };
     }
 
-    fn projNvfp4Slice(x: *Ctx, name: []const u8, full_n: usize, full_k: usize, row0: usize, n_loc: usize, col0: usize, k_loc: usize, stg: *DeviceBuffer) !Proj {
+    /// `into`: packed words and scale tiles written there (a group's shared buffer), else into fresh buffers.
+    fn projNvfp4Slice(x: *Ctx, name: []const u8, full_n: usize, full_k: usize, row0: usize, n_loc: usize, col0: usize, k_loc: usize, stg: *DeviceBuffer, into: ?[2]u64) !Proj {
         var buf: [256]u8 = undefined;
         const codes = try x.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight", .{name}), .u8, &.{ full_n, full_k / 2 });
         const scales = try x.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{name}), .f8_e4m3, &.{ full_n, full_k / 16 });
@@ -163,13 +165,45 @@ const Ctx = struct {
             try stg.upload(0, c_tmp);
             try stg.upload(codes_bytes, s_tmp);
         }
-        const words = try x.w.alloc(x.d, cuda.modelopt.padded(n_loc) * (k_loc / 2));
-        const tiles = try x.w.alloc(x.d, cuda.modelopt.padded(n_loc) * (k_loc / 16));
+        const words = if (into) |d| d[0] else try x.w.alloc(x.d, cuda.modelopt.padded(n_loc) * (k_loc / 2));
+        const tiles = if (into) |d| d[1] else try x.w.alloc(x.d, cuda.modelopt.padded(n_loc) * (k_loc / 16));
         try x.k.pack.fp4Lane(x.s, stg.ptr, stg.ptr + codes_bytes, words, tiles, n_loc, k_loc);
         try x.s.synchronize();
-        return .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, g, n_loc, k_loc) };
+        var q = cuda.nvfp4.weight(words, tiles, g, n_loc, k_loc);
+        // W4A4 projections (the MLP) carry their activation scale; W4A16 ones have none and keep act 0.
+        const act_name = try std.fmt.bufPrint(&buf, "{s}.input_scale", .{name});
+        if (x.ck.has(act_name)) q.act = try scalar(x.ck, act_name);
+        return .{ .nvfp4 = q };
     }
 };
+
+/// Attention q, k, v, gate NVFP4 packed back to back: one [8704, hidden] weight when their weight_scale_2 agree.
+const AttnGroup = struct { q: Proj, k: Proj, v: Proj, gate: Proj, qkvg: ?Proj };
+
+fn attnGroup(x: *Ctx, lp: []const u8) !AttnGroup {
+    const widths = [4]usize{ c.q_width, c.kv_width, c.kv_width, c.q_width };
+    const names = [4][]const u8{ "q_proj", "k_proj", "v_proj", "gate_proj" };
+    var n: usize = 0;
+    for (widths) |wd| {
+        if (wd % 128 != 0) return error.UnexpectedTensor;
+        n += wd;
+    }
+    const words = try x.w.alloc(x.d, n * (c.hidden / 2));
+    const tiles = try x.w.alloc(x.d, n * (c.hidden / 16));
+    var parts: [4]Proj = undefined;
+    var row: usize = 0;
+    var b: [256]u8 = undefined;
+    for (widths, names, 0..) |wd, nm, i| {
+        const name = try std.fmt.bufPrint(&b, "{s}self_attn.{s}", .{ lp, nm });
+        parts[i] = try x.projNvfp4Slice(name, wd, c.hidden, 0, wd, 0, c.hidden, &x.stage, .{ words + row * (c.hidden / 2), tiles + row * (c.hidden / 16) });
+        row += wd;
+    }
+    const g = parts[0].nvfp4.scale;
+    const shared = for (parts) |pt| {
+        if (pt.nvfp4.scale != g) break false;
+    } else true;
+    return .{ .q = parts[0], .k = parts[1], .v = parts[2], .gate = parts[3], .qkvg = if (shared) .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, g, n, c.hidden) } else null };
+}
 
 /// Load one unsharded linear weight (ModelOpt NVFP4 if `<name>.weight_scale` exists, else BF16).
 pub fn loadProj(
@@ -218,7 +252,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.S
     const nvfp4 = cfg.scheme == .nvfp4;
     if (!@import("builtin").is_test) {
         if (nvfp4) {
-            std.log.info("Muse Glimmer 1.5 NVFP4 on CUDA: W4A16 weight-only on BF16 activations (vision tower skipped)", .{});
+            std.log.info("Muse Glimmer 1.5 NVFP4 on CUDA: W4A16 decode and attention, W4A4 prompt MLP on sm_12x (vision tower skipped)", .{});
         } else {
             std.log.info("Muse Glimmer 1.5 BF16 on CUDA (vision tower skipped)", .{});
         }
@@ -265,20 +299,22 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.S
     for (0..n) |i| {
         const lp = try std.fmt.bufPrint(&b1, "{s}layers.{d}.", .{ pre, i });
         var b2: [256]u8 = undefined;
+        const att: ?AttnGroup = if (nvfp4) try attnGroup(&x, lp) else null;
         w.layers[i] = .{
             .sliding = !c.isFull(i),
             .input_norm = try x.bf16NormF32(try std.fmt.bufPrint(&b2, "{s}input_layernorm.weight", .{lp}), true, 1.0),
             .post_attn_norm = try x.bf16NormF32(try std.fmt.bufPrint(&b2, "{s}post_attention_layernorm.weight", .{lp}), true, 1.0),
             .pre_ffn_norm = try x.bf16NormF32(try std.fmt.bufPrint(&b2, "{s}pre_feedforward_layernorm.weight", .{lp}), true, 1.0),
             .post_ffn_norm = try x.bf16NormF32(try std.fmt.bufPrint(&b2, "{s}post_feedforward_layernorm.weight", .{lp}), true, 1.0),
-            .q = try x.proj(try std.fmt.bufPrint(&b2, "{s}self_attn.q_proj", .{lp}), c.q_width, c.hidden, &x.stage),
-            .k = try x.proj(try std.fmt.bufPrint(&b2, "{s}self_attn.k_proj", .{lp}), c.kv_width, c.hidden, &x.stage),
-            .v = try x.proj(try std.fmt.bufPrint(&b2, "{s}self_attn.v_proj", .{lp}), c.kv_width, c.hidden, &x.stage),
-            .gate = try x.proj(try std.fmt.bufPrint(&b2, "{s}self_attn.gate_proj", .{lp}), c.q_width, c.hidden, &x.stage),
+            .q = if (att) |a| a.q else try x.proj(try std.fmt.bufPrint(&b2, "{s}self_attn.q_proj", .{lp}), c.q_width, c.hidden, &x.stage),
+            .k = if (att) |a| a.k else try x.proj(try std.fmt.bufPrint(&b2, "{s}self_attn.k_proj", .{lp}), c.kv_width, c.hidden, &x.stage),
+            .v = if (att) |a| a.v else try x.proj(try std.fmt.bufPrint(&b2, "{s}self_attn.v_proj", .{lp}), c.kv_width, c.hidden, &x.stage),
+            .gate = if (att) |a| a.gate else try x.proj(try std.fmt.bufPrint(&b2, "{s}self_attn.gate_proj", .{lp}), c.q_width, c.hidden, &x.stage),
             .o = try x.proj(try std.fmt.bufPrint(&b2, "{s}self_attn.o_proj", .{lp}), c.hidden, c.q_width, &x.stage),
             .mlp_gate = try x.proj(try std.fmt.bufPrint(&b2, "{s}mlp.gate_proj", .{lp}), c.intermediate, c.hidden, &x.stage),
             .mlp_up = try x.proj(try std.fmt.bufPrint(&b2, "{s}mlp.up_proj", .{lp}), c.intermediate, c.hidden, &x.stage),
             .mlp_down = try x.proj(try std.fmt.bufPrint(&b2, "{s}mlp.down_proj", .{lp}), c.hidden, c.intermediate, &x.stage),
+            .qkvg = if (att) |a| a.qkvg else null,
         };
     }
     return w;
