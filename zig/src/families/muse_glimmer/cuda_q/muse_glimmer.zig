@@ -5,6 +5,7 @@ pub const weights = @import("weights.zig");
 pub const model = @import("model.zig");
 pub const forward = @import("forward.zig");
 pub const snap = @import("snap.zig");
+pub const disk = @import("disk.zig");
 pub const backend = @import("backend.zig");
 pub const dflash2_config = @import("dflash2_config.zig");
 pub const dflash2 = @import("dflash2.zig");
@@ -16,6 +17,7 @@ test {
     _ = kernels;
     _ = model;
     _ = snap;
+    _ = disk;
     _ = dflash2_config;
     _ = dflash2;
     _ = native;

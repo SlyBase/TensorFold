@@ -441,3 +441,12 @@ test "CUDA kept: Gemma 4, Dory and Spark2.5 take the store, a family without a v
     try t.expect(@import("cuda_refusal.zig").family(dory.native, open) == null);
     try t.expect(comptime disk.keptDisk(@import("kolibri1").native) == null);
 }
+
+test "CUDA kept: Muse Glimmer takes the store, so --prompt-cache-disk and --spill-gib serve it" {
+    const F = @import("muse_glimmer_q").native;
+    try t.expect(comptime disk.keptDisk(F) != null);
+    const conversations: api.Open = .{ .dir = "d", .model_type = "muse_glimmer", .learn_conversations = true };
+    try t.expect(@import("cuda_refusal.zig").family(F, conversations) == null);
+    const spilled: api.Open = .{ .dir = "d", .model_type = "muse_glimmer", .spill = .evicted };
+    try t.expect(@import("cuda_refusal.zig").family(F, spilled) == null);
+}

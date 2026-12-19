@@ -73,11 +73,17 @@ fn copyRun(cp: Copy, dev: u64, off: usize, len: usize) anyerror!void {
 }
 
 pub fn save(gpa: std.mem.Allocator, m: *const mdl.Model, s: cuda.Stream, slot: usize, at: u32) !*Saved {
-    const n: usize = @intCast(bytesFor(at, m.w.kv_width));
-    var buf = try cuda.DeviceBuffer.alloc(m.d, @max(n, 256));
-    errdefer buf.free();
-    if (n > 0) try each(m, slot, at, Copy{ .d = m.d, .s = s, .buf = buf.ptr, .out = true }, copyRun);
+    const saved = try blank(gpa, m, at);
+    errdefer drop(gpa, saved);
+    if (at > 0) try each(m, slot, at, Copy{ .d = m.d, .s = s, .buf = saved.buf.ptr, .out = true }, copyRun);
     try s.synchronize();
+    return saved;
+}
+
+/// An empty state at `at`, for the disk store to fill before it restores.
+pub fn blank(gpa: std.mem.Allocator, m: *const mdl.Model, at: u32) !*Saved {
+    var buf = try cuda.DeviceBuffer.alloc(m.d, @max(@as(usize, @intCast(bytesFor(at, m.w.kv_width))), 256));
+    errdefer buf.free();
     const saved = try gpa.create(Saved);
     saved.* = .{ .at = at, .buf = buf };
     return saved;
