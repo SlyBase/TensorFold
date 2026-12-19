@@ -408,6 +408,13 @@ pub fn calibrate(self: *Drafter) !dr.Facts {
         self.costs[w - 1] = .{ .width = @intCast(w), .ms = ms[1] };
     }
     self.n_costs = windows;
+    // Verify windows 1..16 stream the same weights; price each at the widest so noise cannot shorten drafts.
+    const widest = std.mem.max(f64, blk: {
+        var ms: [windows]f64 = undefined;
+        for (self.costs[0..windows], &ms) |cc, *o| o.* = cc.ms;
+        break :blk &ms;
+    });
+    for (self.costs[0..windows]) |*cc| cc.ms = widest;
     std.log.info("Muse Glimmer 1.5 DFlash-2 calibrated: verify 1..16 rows in {d:.2}..{d:.2} ms, draft block {d:.2} ms ({d:.3} ms/draft)", .{
         self.costs[0].ms, self.costs[windows - 1].ms, block_ms, self.step_ms,
     });
