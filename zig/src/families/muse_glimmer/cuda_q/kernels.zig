@@ -75,6 +75,7 @@ pub const Kernels = struct {
         k.lane = try cuda.qmmf.Lane.load(d, (try ctx.capability()) / 10);
         k.lane.pdl = true;
         errdefer k.lane.unload();
+        try cuda.qmmf.fix.enable(&k.lane, d);
         k.prompt16 = try cuda.nvfp4.Prompt.load(d);
         errdefer k.prompt16.unload();
         k.pack = try cuda.modelopt.Packer.load(d);

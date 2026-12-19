@@ -288,6 +288,61 @@
                     for (int e = 0; e < 4; ++e) acc[i][j][e] = tot[i][j][e] + acc[i][j][e];
         }
     }
+#ifdef TF_QMMF_FIXUP
+    // Every K slice parks its sums; the tile's last block to arrive adds them in slice order,
+    // the cluster path's order, so the bits match it without a cluster or a reduce launch.
+    if (SK > 1) {
+#pragma unroll
+        for (int i = 0; i < T::MT; ++i)
+#pragma unroll
+            for (int j = 0; j < T::NT; ++j) {
+                const int col = n0 + wn * (BN / WN) + j * 8 + (lane & 3) * 2;
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int row = m0 + wm * (BM / WM) + i * 16 + (lane >> 2) + h * 8;
+                    if (row >= M) continue;
+                    float* dst = part + (static_cast<size_t>(slice) * M + row) * N + col;
+                    if (col < N) __stcg(dst, acc[i][j][2 * h]);
+                    if (col + 1 < N) __stcg(dst + 1, acc[i][j][2 * h + 1]);
+                }
+            }
+        __threadfence();
+        __syncthreads();
+        int* last = reinterpret_cast<int*>(buf);
+        if (tid == 0) {
+            const unsigned prev = atomicAdd(fix_count + fix_tile, 1u);
+            const int mine = prev == static_cast<unsigned>(SK - 1);
+            if (mine) fix_count[fix_tile] = 0u;
+            *last = mine;
+        }
+        __syncthreads();
+        if (!*last) return;
+        __threadfence();
+#pragma unroll
+        for (int i = 0; i < T::MT; ++i)
+#pragma unroll
+            for (int j = 0; j < T::NT; ++j) {
+                const int col = n0 + wn * (BN / WN) + j * 8 + (lane & 3) * 2;
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int row = m0 + wm * (BM / WM) + i * 16 + (lane >> 2) + h * 8;
+                    if (row >= M) continue;
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        if (col + e >= N) continue;
+                        const float* src = part + static_cast<size_t>(row) * N + col + e;
+                        float v = slice == 0 ? acc[i][j][2 * h + e] : __ldcg(src);
+                        for (int s = 1; s < SK; ++s)
+                            v = v + (s == slice ? acc[i][j][2 * h + e] : __ldcg(src + static_cast<size_t>(s) * M * N));
+                        acc[i][j][2 * h + e] = v;
+                    }
+                }
+            }
+    }
+    constexpr bool PARKS = false;
+#else
+    constexpr bool PARKS = true;
+#endif
     if constexpr (CLUSTER) {
 #if __CUDA_ARCH__ < 900
         __trap();
@@ -333,7 +388,7 @@
             for (int h = 0; h < 2; ++h) {
                 const int row = m0 + wm * (BM / WM) + i * 16 + (lane >> 2) + h * 8;
                 if (row >= M) continue;
-                if (SK > 1 && !CLUSTER && !FUSE) {
+                if (PARKS && SK > 1 && !CLUSTER && !FUSE) {
                     float* dst = part + (static_cast<size_t>(slice) * M + row) * N + col;
                     if (col < N) dst[0] = acc[i][j][2 * h];
                     if (col + 1 < N) dst[1] = acc[i][j][2 * h + 1];

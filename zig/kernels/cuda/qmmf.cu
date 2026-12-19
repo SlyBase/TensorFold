@@ -122,6 +122,90 @@ TF_QMMF_MANY(tf_qmmf_many32c, 32, true)
 TF_QMMF_MANY(tf_qmmf_many64, 64, false)
 TF_QMMF_MANY(tf_qmmf_many64c, 64, true)
 #undef TF_QMMF_MANY
+// Split NVFP4 decode tiles without a cluster: K slices meet through `part` and a per-tile arrival count.
+template <int BM, bool F32>
+__device__ __forceinline__ void qmmf_fix_body(
+        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
+        float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx,
+        int group, unsigned* __restrict__ fix_count) {
+    constexpr int MODE = FP4, BN = 64, WM = 1, WN = 4, STAGES = 4;
+    constexpr bool CLUSTER = false, FUSE = false;
+    const int fix_tile = int(blockIdx.x);
+#define TF_QMMF_WFIRST
+#define TF_QMMF_FIXUP
+#include "qmmf_body.cuh"
+#undef TF_QMMF_FIXUP
+#undef TF_QMMF_WFIRST
+}
+
+#define TF_QMMF_FIX(NAME, BM, F32) \
+extern "C" __global__ void __launch_bounds__(128) NAME( \
+        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs, \
+        float scale, void* __restrict__ out, float* __restrict__ part, int M, int N, int K, int SK, int npad, int ldx, \
+        int group, unsigned* __restrict__ fix_count) { \
+    qmm_frag::grid_launch(); \
+    qmmf_fix_body<BM, F32>(x, w, bs, scale, out, part, M, N, K, SK, npad, ldx, group, fix_count); \
+}
+TF_QMMF_FIX(tf_qmmf_fix16, 16, false)
+TF_QMMF_FIX(tf_qmmf_fix16_f32, 16, true)
+TF_QMMF_FIX(tf_qmmf_fix32, 32, false)
+TF_QMMF_FIX(tf_qmmf_fix32_f32, 32, true)
+#undef TF_QMMF_FIX
+
+// The grouped form: member i parks its slices at part + SK * M * (n of the members before it).
+template <int BM>
+__device__ __forceinline__ void qmmf_many_fix_body(const __nv_bfloat16* __restrict__ x, ManyParts parts, int M, int K,
+                                                   int SK, int ldx, int group, float* __restrict__ part_base,
+                                                   unsigned* __restrict__ fix_count) {
+    constexpr int MODE = FP4, BN = 64, WM = 1, WN = 4, STAGES = 4;
+    constexpr bool F32 = false, CLUSTER = false, FUSE = false;
+    const int fix_tile = int(blockIdx.x);
+    int local_tile = fix_tile;
+    ManyPart sel;
+    size_t before = 0;
+    if (local_tile < parts.p[0].tiles || parts.count < 2) sel = parts.p[0];
+    else {
+        local_tile -= parts.p[0].tiles;
+        before += static_cast<size_t>(parts.p[0].n);
+        if (local_tile < parts.p[1].tiles || parts.count < 3) sel = parts.p[1];
+        else {
+            local_tile -= parts.p[1].tiles;
+            before += static_cast<size_t>(parts.p[1].n);
+            if (local_tile < parts.p[2].tiles || parts.count < 4) sel = parts.p[2];
+            else {
+                local_tile -= parts.p[2].tiles;
+                before += static_cast<size_t>(parts.p[2].n);
+                sel = parts.p[3];
+            }
+        }
+    }
+    if (local_tile >= sel.tiles) return;
+    const unsigned char* __restrict__ w = sel.codes;
+    const uint8_t* __restrict__ bs = sel.scales;
+    void* __restrict__ out = sel.out;
+    float* __restrict__ part = part_base + before * SK * M;
+    const float scale = sel.scale;
+    const int N = sel.n, npad = sel.npad;
+#define TF_QMMF_GROUPED
+#define TF_QMMF_WFIRST
+#define TF_QMMF_FIXUP
+#include "qmmf_body.cuh"
+#undef TF_QMMF_FIXUP
+#undef TF_QMMF_WFIRST
+#undef TF_QMMF_GROUPED
+}
+
+#define TF_QMMF_MANY_FIX(NAME, BM) \
+extern "C" __global__ void __launch_bounds__(128) NAME( \
+        const __nv_bfloat16* x, ManyParts parts, int M, int K, int SK, int ldx, int group, float* part, \
+        unsigned* fix_count) { \
+    qmm_frag::grid_launch(); \
+    qmmf_many_fix_body<BM>(x, parts, M, K, SK, ldx, group, part, fix_count); \
+}
+TF_QMMF_MANY_FIX(tf_qmmf_many16f, 16)
+TF_QMMF_MANY_FIX(tf_qmmf_many32f, 32)
+#undef TF_QMMF_MANY_FIX
+
 #include "qmmf_fp4_wide.cuh"
 
 // A real altered-order control: the same operands and slices, K16 groups accumulated in reverse.
