@@ -83,10 +83,10 @@ struct ManyPart {
 struct ManyParts { ManyPart p[4]; int count; };
 static_assert(sizeof(ManyPart) == 40 && sizeof(ManyParts) == 168, "grouped launch ABI");
 
-template <int BM, bool CLUSTER>
+template <int BM, bool CLUSTER, int ST = 4>
 __device__ __forceinline__ void qmmf_many_body(const __nv_bfloat16* x, ManyParts parts,
                                                int M, int K, int SK, int ldx, int group) {
-    constexpr int MODE = FP4, BN = 64, WM = 1, WN = 4, STAGES = 4;
+    constexpr int MODE = FP4, BN = 64, WM = 1, WN = 4, STAGES = ST;
     constexpr bool F32 = false, FUSE = false;
     int local_tile = int(blockIdx.x);
     // constant-index selection keeps the descriptors in parameter space (no stack copy)
@@ -574,3 +574,5 @@ extern "C" __global__ void tf_qmmf_native_fp4_check(unsigned long long* __restri
 #endif
 
 #include "qmmf_bf16_tails.cuh"
+
+#include "qmmf_rows.cuh"

@@ -51,6 +51,7 @@ pub fn matmulMany(l: q.Lane, s: Stream, x: u64, ldx: usize, rows: usize, parts: 
         return;
     }
     if (try @import("qmmf_fix.zig").group(l, s, x, ldx, rows, parts)) return;
+    if (try @import("qmmf_rows.zig").group(l, s, x, ldx, rows, parts)) return;
     const w = parts[0].w;
     const p = q.planFor(rows, w, l.clusters);
     const bm: usize = p.bm;

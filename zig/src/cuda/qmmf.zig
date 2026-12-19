@@ -59,6 +59,8 @@ pub const Weight = struct { mode: Mode, codes: u64, scales: u64, scale: f32 = 1.
 pub const Many = @import("qmmf_many.zig").Many;
 /// Split FP4 decode tiles whose slices meet in lane-owned scratch rather than a cluster (opt-in per lane).
 pub const fix = @import("qmmf_fix.zig");
+/// FP4 decode calls of 65 to 128 rows in one fitted row tile, so each reads its weights once (opt-in per lane).
+pub const rows = @import("qmmf_rows.zig");
 /// Whether matmulMany takes `parts` in one grouped launch rather than one matmulOut each.
 pub const manyEligible = @import("qmmf_many.zig").eligible;
 /// `w` with its K slices pinned to `sk`: 1, 2, 4 or 8, dividing its groups and leaving at least 8 a slice.
@@ -221,6 +223,7 @@ pub const Lane = struct {
     bf16_prompt_k64: ?Function = null, // BF16 64x128 BK=64 fused prompt tile GEMM (sm_80+)
     clusters: bool, // sm_90 on: slices meet in a cluster's shared memory
     fix: ?fix.Fix = null, // fix.enable: split FP4 decode tiles meet in this scratch, not a cluster
+    rows: ?rows.Rows = null, // rows.enable: FP4 decode calls of 65 to 128 rows take one fitted row tile
     pdl: bool = false, // decode launches dependent (qmmf_kernel waits after its weight loads); weights fixed after load
 
     pub fn load(d: *const Driver, capability_major: u32) !Lane {
@@ -431,6 +434,7 @@ pub const Lane = struct {
         }
         const fp4_wide = try @import("qmmf_wide.zig").checked(l, x, ldx, m, w, y, out, part);
         if (fp4_wide == null and !prompt and l.half_n == null and try fix.tile(l, s, x, ldx, m, w, y, out, p)) return;
+        if (fp4_wide == null and !prompt and l.half_n == null and l.fuse_split_n == 0 and try rows.tile(l, s, x, ldx, m, w, y, out, p)) return;
         const set = (if (out == .f32) l.f32_fns else l.fns)[modeIndex(w.mode)];
         const ti: usize = if (p.bm == 16) 0 else if (p.bm == 32) 1 else 2;
         const k32 = prompt and w.mode == .bf16 and p.sk == 1 and l.prompt_k32 != null;
@@ -494,6 +498,7 @@ test {
 }
 test {
     _ = @import("qmmf_fix.zig");
+    _ = @import("qmmf_rows.zig");
     _ = @import("qmmf_many.zig");
     _ = @import("qmmf_quant.zig");
     _ = @import("qmmf_quarter.zig");
