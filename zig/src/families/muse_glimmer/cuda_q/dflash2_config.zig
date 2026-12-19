@@ -23,6 +23,8 @@ pub const max_batch: usize = 8; // streams drafted in one GPU batch (8 * 16 = 12
 pub const absorb_rows: usize = 512;
 pub const max_pieces: usize = 64;
 pub const windows: usize = 16;
+/// Shared verify rows timed at load past the windows (a round of several streams), up to the model's round rows.
+pub const shared_widths = [_]u32{ 24, 32, 48, 64, 96, 128 };
 
 /// DFlash-2 draft config parsed from the assistant checkpoint config.json.
 pub const DConfig = struct {

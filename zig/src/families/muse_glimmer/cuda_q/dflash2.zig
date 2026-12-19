@@ -113,6 +113,8 @@ pub const Drafter = struct {
     step_ms: f64 = 0,
     costs: [windows]lanes.config.Cost = undefined,
     n_costs: usize = 0,
+    shared: [dc.shared_widths.len]lanes.config.Cost = undefined, // verify ms past 16 rows, timed at load
+    n_shared: usize = 0,
     graphs: [max_batch + 1]?cuda.graph.Exec = @splat(null),
 
     fn allocS(dr_: *Drafter, bytes: usize) !u64 {
@@ -381,6 +383,7 @@ pub const Drafter = struct {
             .stream_bytes = streamBytesFor(self.cfg, self.kv_heads),
             .window_costs = cs,
             .lane_costs = cs,
+            .shared_costs = self.shared[0..self.n_shared],
         };
     }
 

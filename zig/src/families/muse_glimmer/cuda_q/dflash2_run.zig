@@ -421,6 +421,24 @@ pub fn calibrate(self: *Drafter) !dr.Facts {
         break :blk &ms;
     });
     for (self.costs[0..windows]) |*cc| cc.ms = widest;
+
+    // Rows past the windows: one chain as wide as a shared round, so its price is measured, not scaled from 16 rows
+    const wide: [dc.shared_widths[dc.shared_widths.len - 1]]u32 = @splat(0);
+    for (dc.shared_widths, &self.shared) |w, *cost| {
+        var ms: [3]f64 = undefined;
+        for (0..4) |run| {
+            const t0 = nowNs(self.io);
+            try mdl.forward(self.m, self.tk, self.s, &.{.{ .slot = 0, .p0 = 0, .tokens = wide[0..w] }}, false, 0, w);
+            try self.s.synchronize();
+            if (run > 0) ms[run - 1] = msSince(self.io, t0);
+        }
+        std.mem.sort(f64, &ms, {}, std.sort.asc(f64));
+        cost.* = .{ .width = w, .ms = ms[1] };
+    }
+    self.n_shared = dc.shared_widths.len;
+    std.log.info("Muse Glimmer 1.5 DFlash-2 shared verify: 24/32/48/64/96/128 rows in {d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2} ms", .{
+        self.shared[0].ms, self.shared[1].ms, self.shared[2].ms, self.shared[3].ms, self.shared[4].ms, self.shared[5].ms,
+    });
     std.log.info("Muse Glimmer 1.5 DFlash-2 calibrated: verify 1..16 rows in {d:.2}..{d:.2} ms, draft block {d:.2} ms ({d:.3} ms/draft)", .{
         self.costs[0].ms, self.costs[windows - 1].ms, block_ms, self.step_ms,
     });
