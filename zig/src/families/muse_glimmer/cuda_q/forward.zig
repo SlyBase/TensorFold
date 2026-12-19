@@ -110,7 +110,7 @@ const Pass = struct {
     }
 };
 
-/// Down on W4A4 too: 1.4x faster prompts again, but last-row KL 0.028 vs W4A16 (24 prompts) misses the 0.025 bar.
+/// Down on W4A4 (per-token rows): ~1.4x faster prompts; last-row KL 0.020-0.012, too near the 0.025 bar to default.
 const prompt_down_w4a4 = false;
 
 /// The MLP's three NVFP4 weights when they take the W4A4 prompt path.
@@ -263,7 +263,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
     const mg = x.wide;
     const mu = x.wide + rows * inter * 2;
 
-    // Prompt MLPs: W4A4 gate|up on the static input_scale (last-row KL 0.011 vs W4A16 over 24 prompts, 0.6-10K).
+    // Prompt MLPs: W4A4 gate|up on the static input_scale (last-row KL 0.011 / 0.0065 vs W4A16, 24 / 72 prompts).
     const mlp_scales: ?kern.W4a4.Scales = if (prompt) .static else null;
     var full_at: usize = 0;
     var sliding_at: usize = 0;
