@@ -1,4 +1,4 @@
-//! Split NVFP4 decode tiles without a cluster: K slices park fp32 sums in lane-owned scratch, the tile's last block adds them in slice order.
+//! Split NVFP4 decode tiles without a cluster: slices park fp32 sums, the tile's last block adds them in order.
 const std = @import("std");
 const q = @import("qmmf.zig");
 const many = @import("qmmf_many.zig");
@@ -13,7 +13,7 @@ pub const counts: usize = 16384;
 pub const part_bytes: usize = 16 << 20;
 const scratch_bytes = counts * 4 + part_bytes;
 
-/// One lane's scratch and entries. The scratch is shared by every call, so the lane's calls must run in one stream order.
+/// One lane's scratch and entries; every call shares the scratch, so the lane's calls keep one stream order.
 pub const Fix = struct {
     scratch: u64,
     tiles: [2][2]Function, // row tile 16 then 32; Out
@@ -24,8 +24,8 @@ pub const Fix = struct {
     }
 };
 
-const tile_symbols = [2][2][:0]const u8{ .{ "tf_qmmf_fix16", "tf_qmmf_fix16_f32" }, .{ "tf_qmmf_fix32", "tf_qmmf_fix32_f32" } };
-const many_symbols = [2][:0]const u8{ "tf_qmmf_many16f", "tf_qmmf_many32f" };
+const tile_symbols = [_][2][:0]const u8{ .{ "tf_qmmf_fix16", "tf_qmmf_fix16_f32" }, .{ "tf_qmmf_fix32", "tf_qmmf_fix32_f32" } };
+const many_symbols = [_][:0]const u8{ "tf_qmmf_many16f", "tf_qmmf_many32f" };
 
 /// Split FP4 decode calls on `l` take the fixup tiles from here on; release() frees the scratch.
 pub fn enable(l: *q.Lane, d: *const Driver) !void {

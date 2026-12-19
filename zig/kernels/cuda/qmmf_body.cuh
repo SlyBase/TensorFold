@@ -289,8 +289,7 @@
         }
     }
 #ifdef TF_QMMF_FIXUP
-    // Every K slice parks its sums; the tile's last block to arrive adds them in slice order,
-    // the cluster path's order, so the bits match it without a cluster or a reduce launch.
+    // Slices park their sums; the tile's last block adds them in slice order, the cluster path's bits.
     if (SK > 1) {
 #pragma unroll
         for (int i = 0; i < T::MT; ++i)
