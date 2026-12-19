@@ -60,110 +60,134 @@ __device__ __forceinline__ uint2 frag_b(const uint2* tile, int g, int t) {
                       prmt(prmt(y[0], y[1], 0x0040), prmt(y[2], y[3], 0x0040), 0x5410));
 }
 
-// Volatile cvta as in l2_policy.cuh cp16_l2: ptxas 13.0 sm_121a otherwise emits an illegal LDGSTS [R+UR] desc[UR].
+// A shared address by a volatile cvta, as l2_policy.cuh cp16_l2 takes it (ptxas 13.0 sm_121a folds it otherwise).
 __device__ __forceinline__ uint32_t shared_of(const void* p) {
     uint64_t d;
     asm volatile("cvta.to.shared.u64 %0, %1;\n" : "=l"(d) : "l"(p));
     return static_cast<uint32_t>(d);
 }
-__device__ __forceinline__ void cp16(const void* dst, const void* src, uint64_t pol) {
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, 16, %2;\n" ::"r"(shared_of(dst)), "l"(src), "l"(pol));
-}
-template <int BYTES>
-__device__ __forceinline__ void cp_small(const void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(shared_of(dst)), "l"(src), "n"(BYTES));
-}
-
-// A tile geometry: BM x BN outputs on WM x WN warps, STAGES stages of KS 64-input steps each.
-template <int BM_, int BN_, int WM_, int WN_, int STAGES_, int KS_ = 2>
-struct Geo {
-    static constexpr int BM = BM_, BN = BN_, WM = WM_, WN = WN_, STAGES = STAGES_, KS = KS_, THREADS = WM * WN * 32;
-    static constexpr int MT = BM / WM / 16, NT = BN / WN / 8, NB = BN / 64;
-    struct Stage {
-        uint4 a[KS][BM][2];  // 32-byte rows of codes a step, chunks swizzled for ldmatrix
-        uint32_t sa[BM][KS];
-        uint2 b[KS][NB][256];  // qmm.pack words of NB 64-column tiles
-        uint32_t sb[KS][NB][64];
-    };
-    static constexpr int STAGED = STAGES * sizeof(Stage);
-    static constexpr int SMEM = STAGED > BM * BN ? STAGED : BM * BN;  // and the SwiGLU epilogue's up rows
-    // copies a thread issues a step: code rows, weight chunks
-    static constexpr int AN = BM * 2 / THREADS, BC = NB * 128 / THREADS;
-    static_assert(BM * 2 % THREADS == 0 && NB * 128 % THREADS == 0 && THREADS >= BM, "whole copies a thread");
-};
-// Measured on GB10 at M 512..4096 (pre-bench sweep3): gate|up 197-200 TF with 2 stages, down 146-182 TF with 3.
-using Served = Geo<128, 256, 2, 4, 3, 2>;  // SMEM 82944: muse_glimmer kernels.zig W4a4.smem
-using ServedSwiglu = Geo<128, 256, 2, 4, 2, 2>;  // SMEM 55296: kernels.zig W4a4.smem_swiglu
-static_assert(Served::SMEM == 82944 && ServedSwiglu::SMEM == 55296 && ServedSwiglu::THREADS == Served::THREADS);
-constexpr int THREADS = Served::THREADS;
 
 enum Out : int { BF16 = 0, SWIGLU = 1 };
+
+// Row `row`'s 16-input block `blk` in gemm's tiles: [M/128][K/64] blocks of 128 swizzled 32 B rows, 128 scale words.
+__device__ __forceinline__ void put(uint8_t* codes, uint8_t* scales, int row, int blk, int K, uint2 w, uint32_t sf) {
+    const int kg = blk >> 2, q = blk & 3, r = row & 127;
+    const size_t at = static_cast<size_t>(row >> 7) * (K / 64) + kg;
+    *reinterpret_cast<uint2*>(codes + (at * 128 + r) * 32 + mma4::chunk<mma4::A4>(r, q >> 1) * 16 + (q & 1) * 8) = w;
+    scales[(at * 128 + r) * 4 + q] = static_cast<uint8_t>(sf);
+}
+
+// mbarrier and bulk-copy (TMA, sm_90+) primitives: warp 0 fills a stage, every warp waits on its barrier.
+__device__ __forceinline__ void mbar_init(uint32_t bar, int count) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(bar), "r"(count) : "memory");
+}
+__device__ __forceinline__ void mbar_expect(uint32_t bar, uint32_t bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(bar), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void mbar_arrive(uint32_t bar) {
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"(bar) : "memory");
+}
+__device__ __forceinline__ void mbar_wait(uint32_t bar, uint32_t parity) {
+    uint32_t ok = 0;
+    while (!ok)
+        asm volatile(
+            "{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n selp.u32 %0, 1, 0, p;\n}\n"
+            : "=r"(ok)
+            : "r"(bar), "r"(parity)
+            : "memory");
+}
+__device__ __forceinline__ void bulk(uint32_t dst, const void* src, uint32_t bytes, uint32_t bar, uint64_t pol) {
+    asm volatile(
+        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;\n" ::"r"(dst),
+        "l"(src), "r"(bytes), "r"(bar), "l"(pol)
+        : "memory");
+}
+
+// BM x BN outputs on WM x WN warps; STAGES stages of KS 64-input steps, each piece of a stage one bulk copy.
+template <int BM_, int BN_, int WM_, int WN_, int STAGES_, int KS_>
+struct Geo {
+    static constexpr int BM = BM_, BN = BN_, WM = WM_, WN = WN_, STAGES = STAGES_, KS = KS_, THREADS = WM * WN * 32;
+    static constexpr int WARPS = WM * WN, MT = BM / WM / 16, NT = BN / WN / 8, NB = BN / 64;
+    struct Stage {
+        uint4 a[KS][BM][2];
+        uint32_t sa[KS][BM];
+        uint2 b[NB][KS][256];
+        uint32_t sb[NB][KS][64];
+    };
+    static constexpr int BYTES = sizeof(Stage), BAR = STAGES * BYTES;
+    // Warp wn's j-th 8-column fragment; SwiGLU: NT / 2 gate ones, then up's at the same features, paired in place.
+    template <int OUT>
+    __device__ static constexpr int frag(int wn, int j) {
+        return OUT == SWIGLU ? (j < NT / 2 ? wn * (NT / 2) + j : NB * 4 + wn * (NT / 2) + j - NT / 2) : wn * NT + j;
+    }
+    static constexpr int SMEM = BAR + 2 * STAGES * 8;                 // full and empty barriers a stage
+    static_assert(BM == 128 && STAGES >= 3, "tf_mg4_quant 128-row blocks; a stage refilled one step before its use");
+};
 
 // y = bf16(alpha * inv[row] * rows x w^T), or SWIGLU's bf16(silu(gate) * up) as tf_swiglu_rows; K % (64 KS) == 0.
 template <class G, int OUT>
 __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
-                                     const float* __restrict__ inv, const uint32_t* __restrict__ w,
-                                     const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
-                                     const uint8_t* __restrict__ ws2, float alpha2, __nv_bfloat16* __restrict__ out,
-                                     int M, int N, int K, int group) {
-    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, WN = G::WN, STAGES = G::STAGES, KS = G::KS, THREADS = G::THREADS;
-    constexpr int MT = G::MT, NT = G::NT, NB = G::NB, SMEM = G::SMEM, AN = G::AN, BC = G::BC;
+                                          const float* __restrict__ inv, const uint32_t* __restrict__ w,
+                                          const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
+                                          const uint8_t* __restrict__ ws2, float alpha2, __nv_bfloat16* __restrict__ out,
+                                          int M, int N, int K, int group) {
+    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, WN = G::WN, STAGES = G::STAGES, KS = G::KS;
+    constexpr int MT = G::MT, NT = G::NT, NB = G::NB, BYTES = G::BYTES;
+    static_assert(OUT != SWIGLU || NT % 2 == 0, "SwiGLU pairs half a warp's fragments with the other half");
     using Stage = typename G::Stage;
     extern __shared__ __align__(128) unsigned char smem_raw[];
     Stage* st = reinterpret_cast<Stage*>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
     const int wm = warp / WN, wn = warp % WN;
     const int KG = K / 64, NBt = (N + 63) / 64, steps = KG / KS;
-    constexpr int TN = OUT == SWIGLU ? BN / 2 : BN;  // output columns a tile
+    constexpr int TN = OUT == SWIGLU ? BN / 2 : BN;
     const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, TN, group);
-    const int m0 = at.x, n0 = at.y;
-    const uint64_t pol_w = tf_common::l2_evict_first_policy();
-    const uint64_t pol_a = tf_common::l2_evict_last_policy();
+    const int m0 = at.x, n0 = at.y, rt = m0 / BM;
+    const uint32_t base = shared_of(smem_raw), full = base + G::BAR, empty = full + STAGES * 8;
     const int lrow = (lane & 7) + ((lane >> 3) & 1) * 8, lchunk = lane >> 4;
-    // this thread's copies, as source pointers at step 0 and shared offsets in stage 0
-    const uint8_t* a_src[AN];
-    uint32_t a_dst[AN];
+    if (tid == 0) {
 #pragma unroll
-    for (int i = 0; i < AN; ++i) {
-        const int c = tid + i * THREADS, r = c >> 1, h = c & 1;
-        a_src[i] = codes + static_cast<size_t>(min(m0 + r, M - 1)) * (K / 2) + h * 16;
-        a_dst[i] = static_cast<uint32_t>(reinterpret_cast<const unsigned char*>(&st[0].a[0][r][mma4::chunk<mma4::A4>(r, h)]) - smem_raw);
-    }
-    const bool sa_on = tid < BM;
-    const uint8_t* sa_src = xs + static_cast<size_t>(min(m0 + (sa_on ? tid : 0), M - 1)) * (K / 16);
-    const uint32_t sa_dst = static_cast<uint32_t>(reinterpret_cast<const unsigned char*>(&st[0].sa[sa_on ? tid : 0][0]) - smem_raw);
-    const uint4* b_src[BC];
-    uint32_t b_dst[BC];
-    const uint4* sb_src[BC];
-    uint32_t sb_dst[BC];
-    bool sb_on[BC];
-#pragma unroll
-    for (int i = 0; i < BC; ++i) {
-        const int c = tid + i * THREADS, bt = c >> 7, bq = c & 127;
-        const bool second = OUT == SWIGLU && bt >= NB / 2;
-        const int tile = min(n0 / 64 + (OUT == SWIGLU ? bt % (NB / 2) : bt), NBt - 1);
-        b_src[i] = reinterpret_cast<const uint4*>(second ? w2 : w) + static_cast<size_t>(tile) * KG * 128 + bq;
-        b_dst[i] = static_cast<uint32_t>(reinterpret_cast<const unsigned char*>(&st[0].b[0][bt][0]) - smem_raw) + bq * 16;
-        sb_on[i] = bq < 16;
-        sb_src[i] = reinterpret_cast<const uint4*>(second ? ws2 : ws) + static_cast<size_t>(tile) * KG * 16 + (bq & 15);
-        sb_dst[i] = static_cast<uint32_t>(reinterpret_cast<const unsigned char*>(&st[0].sb[0][bt][0]) - smem_raw) + (bq & 15) * 16;
-    }
-    tf_common::pdl_wait();
-    auto load = [&](int s, int step) {
-        unsigned char* so = smem_raw + s * sizeof(Stage);
-        const int kg = step * KS;
-#pragma unroll
-        for (int u = 0; u < KS; ++u) {
-#pragma unroll
-            for (int i = 0; i < AN; ++i) cp16(so + a_dst[i] + u * BM * 32, a_src[i] + (kg + u) * 32, pol_a);
-#pragma unroll
-            for (int i = 0; i < BC; ++i) {
-                cp16(so + b_dst[i] + u * NB * 2048, b_src[i] + (kg + u) * 128, pol_w);
-                if (sb_on[i]) cp16(so + sb_dst[i] + u * NB * 256, sb_src[i] + (kg + u) * 16, pol_w);
-            }
+        for (int s = 0; s < STAGES; ++s) {
+            mbar_init(full + s * 8, 1);
+            mbar_init(empty + s * 8, G::WARPS);
         }
-        if (sa_on) cp_small<4 * KS>(so + sa_dst, sa_src + kg * 4);
+        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    }
+    __syncthreads();
+    tf_common::pdl_wait();
+    // warp 0 fills stages, lane c copying piece c: codes, row scales, NB weight tiles, NB weight scale tiles
+    constexpr int PIECES = 2 + 2 * NB;
+    static_assert(PIECES <= 32, "a lane a piece");
+    const uint8_t* src = nullptr;
+    uint32_t dst = 0, stride = 0;
+    uint64_t pol = 0;
+    if (warp == 0 && lane < PIECES) {
+        if (lane < 2) {
+            stride = lane == 0 ? 4096 : 512;
+            src = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * stride;
+            dst = lane == 0 ? offsetof(Stage, a) : offsetof(Stage, sa);
+            pol = tf_common::l2_evict_last_policy();
+        } else {
+            const int bt = (lane - 2) % NB, sc = (lane - 2) / NB;
+            const bool second = OUT == SWIGLU && bt >= NB / 2;
+            const int tile = min(n0 / 64 + (OUT == SWIGLU ? bt % (NB / 2) : bt), NBt - 1);
+            stride = sc ? 256 : 2048;
+            src = (sc ? (second ? ws2 : ws) : reinterpret_cast<const uint8_t*>(second ? w2 : w)) +
+                  static_cast<size_t>(tile) * KG * stride;
+            dst = sc ? offsetof(Stage, sb) + bt * KS * 256 : offsetof(Stage, b) + bt * KS * 2048;
+            pol = tf_common::l2_evict_first_policy();
+        }
+    }
+    auto issue = [&](int s, int step) {  // warp 0, converged
+        const uint32_t bar = full + s * 8;
+        if (lane == 0) mbar_expect(bar, BYTES);
+        __syncwarp();
+        if (lane < PIECES) bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * KS * stride, KS * stride, bar, pol);
     };
+    if (warp == 0)
+#pragma unroll
+        for (int s = 0; s < STAGES - 1; ++s)
+            if (s < steps) issue(s, s);
     float acc[MT][NT][4];
 #pragma unroll
     for (int i = 0; i < MT; ++i)
@@ -171,107 +195,76 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
         for (int j = 0; j < NT; ++j)
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
-#pragma unroll
-    for (int s = 0; s < STAGES - 1; ++s) {
-        if (s < steps) load(s, s);
-        qmm_frag::commit();
-    }
     for (int step = 0; step < steps; ++step) {
-        qmm_frag::wait<STAGES - 2>();
-        __syncthreads();
-        if (step + STAGES - 1 < steps) load((step + STAGES - 1) % STAGES, step + STAGES - 1);
-        qmm_frag::commit();
-        const Stage& p = st[step % STAGES];
+        const int s = step % STAGES;
+        mbar_wait(full + s * 8, (step / STAGES) & 1);
+        const Stage& p = st[s];
 #pragma unroll
         for (int u = 0; u < KS; ++u) {
             uint2 b[NT];
             uint32_t sb[NT];
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
-                const int nt = wn * NT + j;
-                b[j] = frag_b(&p.b[u][nt >> 3][(nt & 7) * 32], g, t);
-                sb[j] = p.sb[u][nt >> 3][(nt & 7) * 8 + g];
+                const int nt = G::template frag<OUT>(wn, j);
+                b[j] = frag_b(&p.b[nt >> 3][u][(nt & 7) * 32], g, t);
+                sb[j] = p.sb[nt >> 3][u][(nt & 7) * 8 + g];
             }
 #pragma unroll
             for (int i = 0; i < MT; ++i) {
-                const int r0 = wm * (BM / WM) + i * 16;
+                const int r0 = wm * (BM / WM) + i * 16, r = r0 + lrow;
                 uint32_t a[4];
-                const int r = r0 + lrow;
                 qmm_frag::ldmatrix4(a, &p.a[u][r][mma4::chunk<mma4::A4>(r, lchunk)]);
-                const uint32_t sa = p.sa[r0 + g + (t & 1) * 8][u];
+                const uint32_t sa = p.sa[u][r0 + g + (t & 1) * 8];
 #pragma unroll
                 for (int j = 0; j < NT; ++j) mma4::mma_fp4(acc[i][j], a, b[j].x, b[j].y, sa, sb[j]);
             }
         }
+        __syncwarp();
+        if (lane == 0) mbar_arrive(empty + s * 8);
+        // refill the slot step - 1 used, for step + STAGES - 1: its warps are most likely done with it by now
+        const int next = step + STAGES - 1;
+        if (warp == 0 && next < steps) {
+            const int ns = next % STAGES;
+            if (step >= 1) mbar_wait(empty + ns * 8, ((step - 1) / STAGES) & 1);
+            issue(ns, next);
+        }
     }
-    qmm_frag::wait<0>();
     tf_common::pdl_launch();
-    if constexpr (OUT == BF16) {
 #pragma unroll
-        for (int i = 0; i < MT; ++i)
+    for (int i = 0; i < MT; ++i)
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int row = m0 + wm * (BM / WM) + i * 16 + g + h * 8;
-                if (row >= M) continue;
-                const float f = inv ? alpha * inv[row] : alpha;
+        for (int h = 0; h < 2; ++h) {
+            const int row = m0 + wm * (BM / WM) + i * 16 + g + h * 8;
+            if (row >= M) continue;
+            const float iv = inv ? inv[row] : 1.0f;
 #pragma unroll
-                for (int j = 0; j < NT; ++j) {
-                    const int col = n0 + wn * (BN / WN) + j * 8 + t * 2;
-                    if (col < N)
-                        *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(row) * N + col) =
-                            __floats2bfloat162_rn(acc[i][j][2 * h] * f, acc[i][j][2 * h + 1] * f);
+            for (int j = 0; j < (OUT == SWIGLU ? NT / 2 : NT); ++j) {
+                const int col = n0 + (G::template frag<OUT>(wn, j) % (OUT == SWIGLU ? NB * 4 : NB * 8)) * 8 + t * 2;
+                if (col >= N) continue;
+                float v[2];
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    if constexpr (OUT == SWIGLU) {
+                        const float gt = __bfloat162float(__float2bfloat16_rn(acc[i][j][2 * h + e] * alpha * iv));
+                        const float u = __bfloat162float(__float2bfloat16_rn(acc[i][j + NT / 2][2 * h + e] * alpha2 * iv));
+                        v[e] = __fmul_rn(__fmul_rn(gt, tf_common::sigmoid_rn(gt)), u);
+                    } else {
+                        v[e] = acc[i][j][2 * h + e] * alpha * iv;
+                    }
                 }
+                *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(row) * N + col) = __floats2bfloat162_rn(v[0], v[1]);
             }
-    } else {
-        // Warps wn < WN / 2 hold gate's BN / 2 features, the rest up's: paired through shared memory.
-        __syncthreads();
-        constexpr int HALF = WN / 2, PAIRS = BN / 4;
-        static_assert(WN % 2 == 0 && BM * PAIRS * 4 <= SMEM, "the up rows fit in the stages");
-        __nv_bfloat162* up = reinterpret_cast<__nv_bfloat162*>(smem_raw);  // [BM][BN / 4] bf16 pairs of up
-        if (wn >= HALF) {
-#pragma unroll
-            for (int i = 0; i < MT; ++i)
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    const int r = wm * (BM / WM) + i * 16 + g + h * 8, row = m0 + r;
-                    const float f = alpha2 * (inv && row < M ? inv[row] : 1.0f);
-#pragma unroll
-                    for (int j = 0; j < NT; ++j) {
-                        const int c = (wn - HALF) * (BN / WN) + j * 8 + t * 2;
-                        up[r * PAIRS + c / 2] = __floats2bfloat162_rn(acc[i][j][2 * h] * f, acc[i][j][2 * h + 1] * f);
-                    }
-                }
         }
-        __syncthreads();
-        if (wn < HALF) {
-#pragma unroll
-            for (int i = 0; i < MT; ++i)
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    const int r = wm * (BM / WM) + i * 16 + g + h * 8, row = m0 + r;
-                    if (row >= M) continue;
-                    const float iv = inv ? inv[row] : 1.0f;
-#pragma unroll
-                    for (int j = 0; j < NT; ++j) {
-                        const int c = wn * (BN / WN) + j * 8 + t * 2, col = n0 + c;
-                        if (col >= N) continue;
-                        const float2 u = __bfloat1622float2(up[r * PAIRS + c / 2]);
-                        float v[2];
-#pragma unroll
-                        for (int e = 0; e < 2; ++e) {
-                            const float gt = __bfloat162float(__float2bfloat16_rn(acc[i][j][2 * h + e] * alpha * iv));
-                            v[e] = __fmul_rn(__fmul_rn(gt, tf_common::sigmoid_rn(gt)), e ? u.y : u.x);
-                        }
-                        *reinterpret_cast<__nv_bfloat162*>(out + static_cast<size_t>(row) * N + col) = __floats2bfloat162_rn(v[0], v[1]);
-                    }
-                }
-        }
-    }
 }
 
+// GB10 cold M 512-4096: gate|up 232-234 TF; down 234-236 TF at 192 columns, 246-248 at 256 past 1024 rows.
+using Wide = Geo<128, 256, 1, 8, 3, 2>;    // SMEM 82992: muse_glimmer kernels.zig W4a4.smem
+using Narrow = Geo<128, 192, 1, 8, 4, 2>;  // SMEM 92224: kernels.zig W4a4.smem_narrow
+static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Wide::THREADS == 256 && Narrow::THREADS == 256);
+constexpr int THREADS = 256;
 }  // namespace tf_mg4
 
-// Static scale rows (the serving package's input_scale, g = 1 / input_scale): codes [M][K/2], e4m3 scales [M][K/16].
+// Static scale rows (the serving package's input_scale, g = 1 / input_scale), laid out by put() for the GEMMs.
 extern "C" __global__ void __launch_bounds__(128)
     tf_mg4_quant(const __nv_bfloat16* __restrict__ x, int ldx, int M, int K, float g, uint8_t* __restrict__ codes,
                  uint8_t* __restrict__ scales) {
@@ -280,8 +273,7 @@ extern "C" __global__ void __launch_bounds__(128)
     const int row = static_cast<int>(i / (K / 16)), blk = static_cast<int>(i % (K / 16));
     uint2 w;
     const uint32_t sf = tf_mg4::block4(reinterpret_cast<const uint4*>(x + static_cast<size_t>(row) * ldx + blk * 16), g, w);
-    *reinterpret_cast<uint2*>(codes + static_cast<size_t>(row) * (K / 2) + blk * 8) = w;
-    scales[static_cast<size_t>(row) * (K / 16) + blk] = static_cast<uint8_t>(sf);
+    tf_mg4::put(codes, scales, row, blk, K, w, sf);
 }
 
 // Dynamic per-token rows (the QAT recipe): g = 2688 / row amax, inv[row] = 1 / g; one block a row.
@@ -310,8 +302,7 @@ extern "C" __global__ void __launch_bounds__(256)
     for (int blk = threadIdx.x; blk < nb; blk += 256) {
         uint2 w;
         const uint32_t sf = tf_mg4::block4(src + 2 * blk, g, w);
-        *reinterpret_cast<uint2*>(codes + static_cast<size_t>(row) * (K / 2) + blk * 8) = w;
-        scales[static_cast<size_t>(row) * nb + blk] = static_cast<uint8_t>(sf);
+        tf_mg4::put(codes, scales, row, blk, K, w, sf);
     }
 }
 
@@ -322,8 +313,11 @@ extern "C" __global__ void __launch_bounds__(256)
 #define TF_MG4_PASS codes, xs, inv, w, ws, alpha, w2, ws2, alpha2, out, M, N, K, group
 
 extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm(TF_MG4_ARGS) {
-    tf_mg4::gemm<tf_mg4::Served, tf_mg4::BF16>(TF_MG4_PASS);
+    tf_mg4::gemm<tf_mg4::Wide, tf_mg4::BF16>(TF_MG4_PASS);
+}
+extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm_narrow(TF_MG4_ARGS) {
+    tf_mg4::gemm<tf_mg4::Narrow, tf_mg4::BF16>(TF_MG4_PASS);
 }
 extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm_swiglu(TF_MG4_ARGS) {
-    tf_mg4::gemm<tf_mg4::ServedSwiglu, tf_mg4::SWIGLU>(TF_MG4_PASS);
+    tf_mg4::gemm<tf_mg4::Wide, tf_mg4::SWIGLU>(TF_MG4_PASS);
 }
