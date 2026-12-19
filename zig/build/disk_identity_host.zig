@@ -8,6 +8,9 @@ pub fn steps(b: *std.Build, native: *std.Build.Module, all: *std.Build.Step, hos
     const kept = b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{"CUDA kept:"} }));
     b.step("test-cuda-kept-host", "The shared kept image over host memory, stale keys through the real store").dependOn(&kept.step);
     all.dependOn(&kept.step);
+    const repeat = b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{"snap repeat:"} }));
+    b.step("test-snap-repeat-host", "CUDA prompt-cache rules: a family's snap_repeat_min keeps a repeated raw prompt").dependOn(&repeat.step);
+    all.dependOn(&repeat.step);
     const identity = b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{"disk identity:"} }));
     b.step("test-disk-identity-host", "Actual CUDA identity, resolved profile values and stale disk misses").dependOn(&identity.step);
     all.dependOn(&identity.step);

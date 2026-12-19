@@ -19,6 +19,8 @@ pub const default_context: i64 = 32768;
 pub const max_segments: u32 = 1;
 pub const prompt_rows: u32 = be.prompt_rows;
 pub const snap_lookahead: u32 = 0;
+/// A raw prompt sent again keeps its state near the end, so a third send resumes (any-row cuts, as Flash Next).
+pub const snap_repeat_min: u32 = 16;
 pub const window_rows: u32 = be.max_window;
 pub const explains_open = true;
 pub const takes_drafter = true;

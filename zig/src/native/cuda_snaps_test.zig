@@ -108,6 +108,25 @@ test "snap fork: Flash Next opts in so prompts parting mid-message resume at par
     try std.testing.expectEqualSlices(u32, &.{ 299, 1299, 1600, 1600, 1600 }, resumed.kept);
 }
 
+test "snap repeat: a Muse Glimmer raw prompt kept on its first repeat resumes on the next, one row from its end" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const F = @import("muse_glimmer_q").native;
+    var store = api.prompt_cache.Store.init(std.testing.allocator, .{ .ptr = &Held.one, .vtable = &Held.vtable }, storeRules(F, 1, F.prompt_rows), 1 << 30);
+    defer store.deinit();
+    const prompt = try a.alloc(u32, 250);
+    for (prompt, 0..) |*t, j| t.* = @intCast(j + 1);
+    var from: [3]u32 = undefined;
+    for (&from) |*f| {
+        const p = try store.begin(a, prompt, 0, &.{}, &.{}, null, &.{});
+        for (p.marks) |m| try std.testing.expect(store.keep(prompt, m, null, &.{}, &.{}));
+        store.repeat_log.note(store.gpa, store.rules.repeat_min, prompt);
+        f.* = p.from;
+    }
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 249 }, &from);
+}
+
 test "CUDA warm rules: a warm end stays usable only where a family declares it, and its own wait comes through" {
     const Both = struct {
         pub const warm_quiet: u64 = 7;
