@@ -1,5 +1,4 @@
-//! tf-muse-glimmer-vision: Muse Glimmer 1.5's CUDA image tower on one image's patches, its rows written as
-//! f32 for a reference to compare, with load and encode times.
+//! tf-muse-glimmer-vision: the CUDA image tower on one image's patches, rows written as f32, with load and encode ms.
 const std = @import("std");
 const cuda = @import("cuda");
 const mg = @import("muse_glimmer_vision");

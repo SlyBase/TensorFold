@@ -1,5 +1,4 @@
-//! Muse Glimmer 1.5's image rows in the prompt: each image's placeholder run checked against its token
-//! count, and a prefill chunk's row copies from the tower's output, backend-neutral.
+//! Muse Glimmer 1.5's image rows in the prompt: placeholder runs checked per image, and per-chunk row copies.
 const std = @import("std");
 
 /// An image's rows: `count` prompt positions from `pos`, read from the tower's output rows from `src_row`.
@@ -13,8 +12,7 @@ pub const Placed = struct { at: u32, tokens: u32 };
 
 pub const Error = error{ ImageRowsMismatch, ImageRowsOverlap, TooManyImageTokens };
 
-/// Spans for `images` in prompt order, refusing a run that is not all `image_token` (or touches another
-/// image's), overlapping or out-of-order images, and more than `max_tokens` image rows in all.
+/// Spans for `images` in prompt order; refuses mixed or touching runs, overlap, disorder and over `max_tokens` rows.
 pub fn plan(out: []Span, images: []const Placed, prompt: []const u32, image_token: u32, max_tokens: u32) Error![]Span {
     if (out.len < images.len) return error.ImageRowsMismatch;
     var row: u32 = 0;

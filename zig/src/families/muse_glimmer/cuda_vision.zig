@@ -1,5 +1,4 @@
-//! Muse Glimmer 1.5's image tower, adapter, projection and perception norm on CUDA: patches [gh gw, 1176] f32
-//! to the text model's rows [gh gw / 4, text hidden] bf16, over cuda.vit's GEMMs, norms and full attention.
+//! Muse Glimmer 1.5's image tower, adapter, projection and perception norm on CUDA: patches to text rows bf16.
 const std = @import("std");
 const cuda = @import("cuda");
 const core = @import("core");
@@ -127,8 +126,7 @@ fn layerName(buf: *[256]u8, i: usize, part: []const u8, tail: []const u8) ![]con
     return std.fmt.bufPrint(buf, "model.vision_tower.layers.{d}.{s}{s}", .{ i, part, tail });
 }
 
-/// `base`.weight [rows, cols] to bf16 in `out`: bf16 as stored, MXFP8 (e4m3 + weight_scale_inv e8m0 / 32) or
-/// W4A16 NVFP4 (packed e2m1 + weight_scale e4m3 / 16 + weight_scale_2), refusing any other layout.
+/// `base`.weight [rows, cols] to bf16 in `out` from bf16, MXFP8 g32 or W4A16 NVFP4 g16; refuses other layouts.
 fn linear(ck: *core.Checkpoint, base: []const u8, out: []u16, rows: usize, cols: usize) !void {
     var b: [256]u8 = undefined;
     const wname = try std.fmt.bufPrint(&b, "{s}.weight", .{base});
@@ -364,8 +362,7 @@ pub const Tower = struct {
         return plan.at(t.scratch.?.ptr);
     }
 
-    /// One image's patches [gh gw, patchInputDim] f32 (raster order, media.zig's) to rows [tokens, text hidden]
-    /// bf16 at `out` on `s`; returns the token count. The stream is drained before it returns.
+    /// One image's raster patches [gh gw, 1176] f32 to text rows bf16 at `out`; drains `s`, returns tokens.
     pub fn encode(t: *Tower, s: cuda.Stream, pixels: []const f32, gh: u32, gw: u32, out: u64) !u32 {
         const c = &t.c;
         var p = try vplan.Plan.init(t.gpa, c, gh, gw);
@@ -437,8 +434,7 @@ pub const Tower = struct {
     }
 };
 
-/// Copies a prefill chunk's image rows from the tower's output `rows` [*, width] bf16 into the chunk's
-/// hidden rows `h` [chunk rows, width] bf16 on `s`: `copies` from vision_splice.chunkCopies.
+/// Copies a prefill chunk's image rows from the tower's `rows` [*, width] into its hidden rows `h` per `copies`.
 pub fn spliceRows(d: *const cuda.Driver, s: cuda.Stream, rows: u64, h: u64, width: usize, copies: []const splice.Copy) !void {
     const row_bytes: u64 = width * 2;
     for (copies) |cp| {

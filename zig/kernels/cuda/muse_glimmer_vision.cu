@@ -1,5 +1,4 @@
-// Muse Glimmer 1.5's image tower steps around cuBLASLt (cuda/vit.zig): position taps, 2-D rotary, merge gather,
-// and its fp32 residual (LayerNorm from and into fp32 rows, the projections' fp32 sums added with their bias).
+// Muse Glimmer 1.5's image tower steps beside cuBLASLt: position taps, 2-D rotary, merge and fp32 residual.
 
 #include <cuda_bf16.h>
 #include <stdint.h>
@@ -15,8 +14,7 @@ constexpr int NT = 256;
 
 }  // namespace
 
-// Block (row r, column block): o[r, d] = bf16(x[r, d] + bf16(sum_t w[r, t] table[idx[r, t], d])), the four
-// grid_sample taps summed in fp32 in tap order (h0 w0, h0 w1, h1 w0, h1 w1); x may be o.
+// Block (row r, column block): o = bf16(x + bf16(sum of the four grid_sample taps in fp32, tap order)); x may be o.
 extern "C" __global__ void __launch_bounds__(NT) tf_mgv_pos_add(const __nv_bfloat16* __restrict__ x,
                                                                 const __nv_bfloat16* __restrict__ table,
                                                                 const int* __restrict__ idx, const float* __restrict__ w,
@@ -30,8 +28,7 @@ extern "C" __global__ void __launch_bounds__(NT) tf_mgv_pos_add(const __nv_bfloa
     o[r * d + c] = __float2bfloat16_rn(__fadd_rn(bf(x[r * d + c]), rbf(p)));
 }
 
-// Block (row r): q and k heads of qkv [rows, 3 heads dim] rotated in place, torch's rotate_half in fp32:
-// v[i] cos[i] - v[i + half] sin[i] and v[i + half] cos[i] + v[i] sin[i], cs and sn bf16 [rows, half].
+// Block (row r): q and k heads of qkv rotated in place, rotate_half in fp32; cs and sn bf16 [rows, half].
 extern "C" __global__ void __launch_bounds__(NT) tf_mgv_rope(__nv_bfloat16* __restrict__ qkv,
                                                              const __nv_bfloat16* __restrict__ cs,
                                                              const __nv_bfloat16* __restrict__ sn, int heads, int dim) {
@@ -48,8 +45,7 @@ extern "C" __global__ void __launch_bounds__(NT) tf_mgv_rope(__nv_bfloat16* __re
     }
 }
 
-// Block (merged row o): y[o, c 4 + q] = x[src[4 o + q], c], the 2 x 2 merge's channel-major fold of rows
-// gathered back from window order.
+// Block (merged row o): y[o, c 4 + q] = x[src[4 o + q], c], the 2 x 2 merge's channel-major gather.
 extern "C" __global__ void __launch_bounds__(NT) tf_mgv_merge(const __nv_bfloat16* __restrict__ x,
                                                               const uint32_t* __restrict__ src,
                                                               __nv_bfloat16* __restrict__ y, int c) {

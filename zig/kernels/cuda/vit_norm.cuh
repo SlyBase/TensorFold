@@ -1,5 +1,4 @@
-// vit.cu's LayerNorm rows: bf16((x - mean) rstd w + b), two passes, E values a thread; controls drop one of `keep`.
-// Muse Glimmer's tower reads and writes its fp32 residual through the same rows.
+// vit.cu LayerNorm rows: bf16((x - mean) rstd w + b), two passes, bf16 or f32 in and out; controls drop one of `keep`.
 #pragma once
 
 #include <cuda_bf16.h>

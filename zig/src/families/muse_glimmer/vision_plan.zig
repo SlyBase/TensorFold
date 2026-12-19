@@ -1,5 +1,4 @@
-//! Muse Glimmer 1.5's per-image tower plan (window order, position taps, 2-D rotary, merge gather) and the
-//! checkpoint's vision weight decoders (MXFP8, W4A16 NVFP4) to bf16, backend-neutral and host-only.
+//! Muse Glimmer 1.5's host-only image plan (windows, position taps, rotary, merge) and vision weight decoders.
 const std = @import("std");
 const VisionConfig = @import("vision_config.zig").VisionConfig;
 
