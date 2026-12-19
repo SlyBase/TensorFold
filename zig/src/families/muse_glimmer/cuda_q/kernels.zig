@@ -34,8 +34,13 @@ pub const AttnSegs = extern struct {
 const images = .{ "sample", "tree_round", "prefill_attention", "nemotron_attention", "muse_glimmer" };
 
 fn go(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args) !void {
+    return goDep(f, s, grid, block, smem, a, false);
+}
+
+/// go() as a dependent launch when `pdl`: the kernel waits on its predecessor itself (griddepcontrol.wait).
+fn goDep(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args, pdl: bool) !void {
     const g: cuda.Dim3 = .{ .x = @intCast(grid[0]), .y = @intCast(grid[1]), .z = @intCast(grid[2]) };
-    try cuda.launch.launch(f, .{ .grid = g, .block = .{ .x = @intCast(block) }, .shared = smem }, s, a);
+    try cuda.launch.launch(f, .{ .grid = g, .block = .{ .x = @intCast(block) }, .shared = smem, .pdl = pdl }, s, a);
 }
 
 fn int(x: usize) c_int {
@@ -61,6 +66,7 @@ pub const Kernels = struct {
     embed_nvfp4: Function,
     w4a4: ?W4a4 = null,
     down4: Down4 = .off, // TF_MG_DOWN4 at load: how prompt MLP down takes its rows
+    mlp4: Mlp4 = .prompt, // TF_MG_MLP4 at load: which MLP rows take W4A4
 
     pub fn load(ctx: *const cuda.Context) !Kernels {
         const d = ctx.d;
@@ -105,6 +111,7 @@ pub const Kernels = struct {
         errdefer k.win.unload();
         k.w4a4 = if ((try ctx.capability()) / 10 == 12) try W4a4.load(d) else null;
         k.down4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_DOWN4", 0)));
+        k.mlp4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_MLP4", 0)));
         return k;
     }
 
@@ -182,6 +189,8 @@ pub const Kernels = struct {
 
 /// TF_MG_DOWN4: prompt down on W4A16 (default), one-term per-token W4A4 rows, or two-term (hi + lo) W4A4 rows.
 pub const Down4 = enum(u32) { off, one, two };
+/// TF_MG_MLP4: W4A4 prompt MLPs (default); W4A4 gate|up on every row, prompt and decode, W4A16 down; or W4A16 only.
+pub const Mlp4 = enum(u32) { prompt, gate_up, off };
 
 /// muse_glimmer_w4a4.cu: the prompt MLP as trained, NVFP4 rows x NVFP4 weights on the block-scaled FP4 mma.
 pub const W4a4 = struct {
@@ -194,6 +203,7 @@ pub const W4a4 = struct {
     quant_row2: Function,
     gemm2: Function,
     gemm2_narrow: Function,
+    gemm_swiglu_decode: Function,
 
     /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
     pub const Scales = enum { static, token };
@@ -217,6 +227,8 @@ pub const W4a4 = struct {
     /// Wide2 and Narrow2: down on two-term rows.
     pub const smem2: u32 = shared2(4, 4);
     pub const smem2_narrow: u32 = shared2(5, 3);
+    /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
+    pub const smem_decode: u32 = shared(3, 2);
 
     pub fn load(d: *const cuda.Driver) !W4a4 {
         var mod = try cuda.Module.load(d, cuda.kernels.muse_glimmer_w4a4);
@@ -231,12 +243,14 @@ pub const W4a4 = struct {
             .quant_row2 = try mod.function("tf_mg4_quant_row2"),
             .gemm2 = try mod.function("tf_mg4_gemm2"),
             .gemm2_narrow = try mod.function("tf_mg4_gemm2_narrow"),
+            .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
         };
         try q.gemm.allowDynamicShared(smem);
         try q.gemm_narrow.allowDynamicShared(smem_narrow);
         try q.gemm_swiglu.allowDynamicShared(smem);
         try q.gemm2.allowDynamicShared(smem2);
         try q.gemm2_narrow.allowDynamicShared(smem2_narrow);
+        try q.gemm_swiglu_decode.allowDynamicShared(smem_decode);
         return q;
     }
 
@@ -249,6 +263,10 @@ pub const W4a4 = struct {
 
     /// x [rows, k] bf16 to NVFP4 codes and e4m3 scales in the GEMMs' 128-row tiles, and (token) fp32 inv [rows].
     fn quantize(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64) !void {
+        return q.quantizeDep(s, scales, x, rows, k, act, codes, sf, inv, false);
+    }
+
+    fn quantizeDep(q: *const W4a4, s: Stream, scales: Scales, x: u64, rows: usize, k: usize, act: f32, codes: u64, sf: u64, inv: u64, pdl: bool) !void {
         var a: Args = .{};
         a.add(x);
         a.add(int(k));
@@ -259,7 +277,7 @@ pub const W4a4 = struct {
                 a.add(1.0 / act);
                 a.add(codes);
                 a.add(sf);
-                try go(q.quant, s, .{ (rows * (k / 16) + 127) / 128, 1, 1 }, 128, 0, &a);
+                try goDep(q.quant, s, .{ (rows * (k / 16) + 127) / 128, 1, 1 }, 128, 0, &a, pdl);
             },
             .token => {
                 a.add(int(k));
@@ -273,6 +291,10 @@ pub const W4a4 = struct {
 
     /// One GEMM launch over row tiles x column tiles of `cols` outputs (SwiGLU: gate and up features each).
     fn product(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize) !void {
+        return productDep(s, f, shared_bytes, cols, codes, sf, inv, w, alpha, w2, alpha2, out, rows, false);
+    }
+
+    fn productDep(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
         const rows_t = (rows + bm - 1) / bm;
         var a: Args = .{};
         for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
@@ -282,7 +304,15 @@ pub const W4a4 = struct {
         a.add(alpha2);
         a.add(out);
         for ([_]usize{ rows, w.n, w.k, @min(rows_t, band) }) |v| a.add(int(v));
-        try go(f, s, .{ rows_t * ((w.n + cols - 1) / cols), 1, 1 }, threads, shared_bytes, &a);
+        try goDep(f, s, .{ rows_t * ((w.n + cols - 1) / cols), 1, 1 }, threads, shared_bytes, &a, pdl);
+    }
+
+    /// y [rows, inter] = swiglu(gate x, up x) on static scales; one row's bits whatever the row count (decode too).
+    pub fn gateUp(q: *const W4a4, s: Stream, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, rows: usize) !void {
+        const dec = rows <= bm; // decode rows: the narrower tile, dependent launches (prompt rows: Wide, its bits too)
+        try q.quantizeDep(s, .static, x, rows, gate.k, gate.act, codes, sf, 0, dec);
+        const f = if (dec) q.gemm_swiglu_decode else q.gemm_swiglu;
+        try productDep(s, f, if (dec) smem_decode else smem, if (dec) 64 else 128, codes, sf, 0, gate, gate.scale * gate.act, up, up.scale * up.act, y, rows, dec);
     }
 
     /// y = swiglu(gate x, up x) on `scales`, then out = down(y) unless `d` is null; codes, sf: rows to 128.
@@ -321,6 +351,7 @@ test "W4A4 prompt tile shared bytes match muse_glimmer_w4a4.cu" {
     try std.testing.expectEqual(@as(u32, 92224), W4a4.smem_narrow);
     try std.testing.expectEqual(@as(u32, 73792), W4a4.smem2);
     try std.testing.expectEqual(@as(u32, 80720), W4a4.smem2_narrow);
+    try std.testing.expectEqual(@as(u32, 55344), W4a4.smem_decode);
 }
 
 test "attention geometry matches tf_pattn_gqa_128 and AttnSegs layout" {

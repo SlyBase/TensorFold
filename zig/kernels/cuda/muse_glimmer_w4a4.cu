@@ -282,7 +282,10 @@ using Narrow = Geo<128, 192, 1, 8, 4, 2>;  // SMEM 92224: kernels.zig W4a4.smem_
 // Two-term rows (hi + lo): twice the mma per weight byte, the FP8 tensor rate, about FP4-squared row error.
 using Wide2 = Geo<128, 256, 1, 8, 4, 1, 2>;    // SMEM 73792: kernels.zig W4a4.smem2
 using Narrow2 = Geo<128, 192, 1, 8, 5, 1, 2>;  // SMEM 80720: kernels.zig W4a4.smem2_narrow
-static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Wide::THREADS == 256 && Narrow::THREADS == 256);
+// Decode gate|up (<= 128 rows): half Wide's columns a block, twice the blocks, same K order and bits (644-672 us).
+using Decode = Geo<128, 128, 1, 8, 3, 2>;  // SMEM 55344: kernels.zig W4a4.smem_decode
+static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Wide::THREADS == 256 &&
+              Narrow::THREADS == 256 && Decode::THREADS == 256);
 static_assert(Wide2::SMEM == 73792 && Narrow2::SMEM == 80720 && Wide2::THREADS == 256 && Narrow2::THREADS == 256);
 constexpr int THREADS = 256;
 }  // namespace tf_mg4
@@ -291,6 +294,8 @@ constexpr int THREADS = 256;
 extern "C" __global__ void __launch_bounds__(128)
     tf_mg4_quant(const __nv_bfloat16* __restrict__ x, int ldx, int M, int K, float g, uint8_t* __restrict__ codes,
                  uint8_t* __restrict__ scales) {
+    tf_common::pdl_wait();  // a dependent decode launch reads the rows its predecessor wrote
+    tf_common::pdl_launch();
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= static_cast<long long>(M) * (K / 16)) return;
     const int row = static_cast<int>(i / (K / 16)), blk = static_cast<int>(i % (K / 16));
@@ -385,4 +390,7 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm2(TF
 }
 extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm2_narrow(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Narrow2, tf_mg4::BF16>(TF_MG4_PASS);
+}
+extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm_swiglu_decode(TF_MG4_ARGS) {
+    tf_mg4::gemm<tf_mg4::Decode, tf_mg4::SWIGLU>(TF_MG4_PASS);
 }

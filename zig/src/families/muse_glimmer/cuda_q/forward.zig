@@ -260,8 +260,8 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
     const mg = x.wide;
     const mu = x.wide + rows * inter * 2;
 
-    // Prompt MLPs: W4A4 gate|up on the static input_scale (last-row KL 0.011 / 0.0065 vs W4A16, 24 / 72 prompts).
-    const mlp_scales: ?kern.W4a4.Scales = if (prompt) .static else null;
+    // W4A4 gate|up, static input_scale (last-row KL 0.011 / 0.0065 vs W4A16): prompt rows by default; TF_MG_MLP4 picks.
+    const mlp4 = k.w4a4 != null and (k.mlp4 == .gate_up or (prompt and k.mlp4 == .prompt));
     var full_at: usize = 0;
     var sliding_at: usize = 0;
     for (w.layers, 0..) |l, li| {
@@ -352,12 +352,17 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         try k.norms.addRmsH(s, x.r, x.h, l.pre_ffn_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
 
         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
-        const w4a4 = if (mlp_scales != null and k.w4a4 != null) mlpW4a4(l) else null;
+        const w4a4 = if (mlp4) mlpW4a4(l) else null;
         if (w4a4) |ws| {
-            // down stays W4A16 unless TF_MG_DOWN4 (one-term KL 0.035 / two-term 0.029 vs W4A16, 60 prompts)
-            const d4 = k.down4 != .off;
-            try k.w4a4.?.mlp(s, mlp_scales.?, x.x, ws[0], ws[1], if (d4) ws[2] else null, k.down4, x.y, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
-            if (!d4) try p.project(l.mlp_down, x.y, x.o, rows);
+            if (k.mlp4 == .gate_up) {
+                try k.w4a4.?.gateUp(s, x.x, ws[0], ws[1], x.y, x.q4_codes, x.q4_scales, rows);
+                try p.project(l.mlp_down, x.y, x.o, rows);
+            } else {
+                // down stays W4A16 unless TF_MG_DOWN4 (one-term KL 0.035 / two-term 0.029 vs W4A16, 60 prompts)
+                const d4 = k.down4 != .off;
+                try k.w4a4.?.mlp(s, .static, x.x, ws[0], ws[1], if (d4) ws[2] else null, k.down4, x.y, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
+                if (!d4) try p.project(l.mlp_down, x.y, x.o, rows);
+            }
         } else try p.mlpW4a16(l, mg, mu, rows);
         try k.norms.rms(s, x.o, .bf16, l.post_ffn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
     }
