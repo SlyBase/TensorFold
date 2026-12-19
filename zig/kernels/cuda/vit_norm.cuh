@@ -1,4 +1,5 @@
 // vit.cu's LayerNorm rows: bf16((x - mean) rstd w + b), two passes, E values a thread; controls drop one of `keep`.
+// Muse Glimmer's tower reads and writes its fp32 residual through the same rows.
 #pragma once
 
 #include <cuda_bf16.h>
@@ -23,9 +24,15 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
     return s;
 }
 
-template <int E>
-__device__ __forceinline__ void layer_norm(const __nv_bfloat16* __restrict__ X, const __nv_bfloat16* __restrict__ W,
-                                           const __nv_bfloat16* __restrict__ B, __nv_bfloat16* __restrict__ Y, int D,
+__device__ __forceinline__ float load(const __nv_bfloat16 v) { return tf_glue::bf(v); }
+__device__ __forceinline__ float load(const float v) { return v; }
+__device__ __forceinline__ void store(__nv_bfloat16* y, float v) { *y = __float2bfloat16_rn(v); }
+__device__ __forceinline__ void store(float* y, float v) { *y = v; }
+
+// X and Y bf16 or fp32 rows; a bf16 Y keeps the one rounding (or two without ONE_ROUND), an fp32 Y none.
+template <int E, typename TX = __nv_bfloat16, typename TY = __nv_bfloat16>
+__device__ __forceinline__ void layer_norm(const TX* __restrict__ X, const __nv_bfloat16* __restrict__ W,
+                                           const __nv_bfloat16* __restrict__ B, TY* __restrict__ Y, int D,
                                            float eps, int keep) {
     using tf_glue::bf;
     __shared__ float red[NT / 32];
@@ -37,7 +44,7 @@ __device__ __forceinline__ void layer_norm(const __nv_bfloat16* __restrict__ X, 
     for (int k = 0; k < E; ++k) {
         const int i = threadIdx.x + k * NT;
         if (i >= D) continue;
-        x[k] = bf(X[at + i]);
+        x[k] = load(X[at + i]);
         acc = __fadd_rn(acc, x[k]);
         if (!(keep & TWO_PASS)) sq = __fadd_rn(sq, __fmul_rn(x[k], x[k]));
     }
@@ -64,7 +71,7 @@ __device__ __forceinline__ void layer_norm(const __nv_bfloat16* __restrict__ X, 
         if (i >= D) continue;
         float v = __fmul_rn(__fmul_rn(x[k], rstd), bf(W[i]));
         if (!(keep & ONE_ROUND)) v = tf_glue::rbf(v);
-        Y[at + i] = __float2bfloat16_rn(__fadd_rn(v, bf(B[i])));
+        store(Y + at + i, __fadd_rn(v, bf(B[i])));
     }
 }
 

@@ -1,4 +1,4 @@
-//! Muse-Glimmer-1.5-30B native CUDA family: config, layout, kernels, weights, KV, forward, and serving.
+//! Muse-Glimmer-1.5-30B native CUDA family: config, layout, kernels, weights, KV, forward, serving, and image tower.
 pub const config = @import("cuda_config.zig");
 pub const layout = @import("cuda_layout.zig");
 pub const kernels = @import("cuda_kernels.zig");
@@ -9,9 +9,14 @@ pub const forward = @import("cuda_forward.zig");
 pub const backend = @import("cuda_backend.zig");
 pub const native = @import("cuda_native.zig");
 pub const ref = @import("cuda_ref.zig");
+pub const vision = @import("cuda_vision.zig");
+pub const vision_splice = @import("vision_splice.zig");
 
 test {
     _ = @import("cuda_test.zig");
     _ = @import("cuda_parity_test.zig");
     _ = @import("cuda_e2e_test.zig");
+    _ = @import("vision_plan.zig");
+    _ = @import("vision_splice.zig");
+    _ = @import("cuda_vision.zig");
 }

@@ -342,6 +342,9 @@ template __global__ void tf_prefill_attention::vision_kernel<80, 8>(const __nv_b
 // Head dim 64, eight warps (Qwen3-ASR audio and GLM-5.3-Flash image towers; existing instances unchanged).
 template __global__ void tf_prefill_attention::vision_kernel<64, 8>(const __nv_bfloat16* __restrict__, __nv_bfloat16* __restrict__, int, int,
     float);
+// Head dim 96, eight warps (Muse Glimmer 1.5's tower, 16 heads of 96, over a window or the whole picture).
+template __global__ void tf_prefill_attention::vision_kernel<96, 8>(const __nv_bfloat16* __restrict__, __nv_bfloat16* __restrict__, int, int,
+    float);
 // Head dim 128, eight warps (MOSS-Image's denoiser, 24 heads of 128 over its image and prompt rows).
 template __global__ void tf_prefill_attention::vision_kernel<128, 8>(const __nv_bfloat16* __restrict__, __nv_bfloat16* __restrict__, int, int,
     float);
