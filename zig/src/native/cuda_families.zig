@@ -13,7 +13,7 @@ const spark25 = @import("spark25");
 const dory = @import("dory");
 const qwen3 = @import("qwen3_cuda");
 const inkling2 = @import("inkling2");
-const muse_glimmer = @import("muse_glimmer_cuda");
+const muse_glimmer = @import("muse_glimmer_q");
 
 /// CUDA families provide metadata, open their lane backend and explain their refusals.
 pub const registry = .{ nemotron.native, nemotron.omni, nemotron.transcribe, glm.native, glm.native_dsa, minimax.native, qwen35.native, qwen35.native_moe, qwen35.native_loop, flashnext.native, kolibri1.native, gemma4.native, gemma4.native31, spark25.native, dory.native, @import("dots_mocr_cuda").native, @import("nanbeige43_cuda").native, @import("muse_spark").native, @import("hy4_flash_fp8").native, @import("ernie5_5_cuda").native, @import("ricursive_cuda").tp2.native, @import("ricursive_cuda").native, @import("lfm3_cuda").native, @import("lfm2_moe_cuda").native, inkling2.native, muse_glimmer.native };
@@ -167,14 +167,14 @@ test "CUDA aliases: Qwen4 EXLR8 format joins the native release owner and retain
     return error.MissingQwen4Family;
 }
 
-test "CUDA capabilities: muse_glimmer and muse_glimmer_text advertise verbatim bf16 and fp16" {
+test "CUDA capabilities: muse_glimmer and muse_glimmer_text advertise bf16 and ModelOpt NVFP4" {
     for ([_][]const u8{ "muse_glimmer", "muse_glimmer_text" }) |mt| {
         const f = for (families) |f| {
             if (std.mem.eql(u8, f.model_type, mt)) break f;
         } else return error.MissingMuseGlimmerFamily;
         try std.testing.expectEqual(@as(usize, 2), f.formats.len);
         try std.testing.expectEqualStrings("bf16", f.formats[0]);
-        try std.testing.expectEqualStrings("fp16", f.formats[1]);
+        try std.testing.expectEqualStrings("modelopt-nvfp4", f.formats[1]);
     }
 }
 
