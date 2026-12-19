@@ -162,6 +162,8 @@ pub const DKernels = struct {
     attn_part: Function,
     attn_merge: Function,
     topk16: Function,
+    topk_part: Function, // tf_fn_df2_topk16 in two launches: 16 vocab chunks a row, then their merge
+    topk_merge: Function,
 
     pub fn load(d: *const cuda.Driver) !DKernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -183,6 +185,8 @@ pub const DKernels = struct {
             .attn_part = attn_part,
             .attn_merge = try mod_a.function("tf_rcd_attn_merge"),
             .topk16 = try mod_t.function("tf_fn_df2_topk16"),
+            .topk_part = try mod_t.function("tf_fn_df2_topk16_part"),
+            .topk_merge = try mod_t.function("tf_fn_df2_topk16_merge"),
         };
     }
 
@@ -234,6 +238,8 @@ pub fn streamBytes(cfg: DConfig) usize {
 }
 
 /// Host selector walk: greedy chain over each slot top-k candidates scoring logit + <pred[prev]*hid[e], succ[cand]>.
+pub const topk_chunks = 16; // tf_fn_df2_topk16_part's vocab chunks a row, 16 candidates each
+
 pub fn selWalk(
     top: usize,
     rank: usize,

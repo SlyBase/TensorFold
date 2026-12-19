@@ -362,12 +362,18 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
     {
         if (cfg.softcap) |cap| try self.tk.act.softcap(self.s, self.logits, self.logits, n1, cfg.vocab, cap);
         {
+            const ta: TopkArgs = .{ .rows = @intCast(n1), .vocab = @intCast(cfg.vocab), .k = @intCast(cfg.sel_top_k), .stride = @intCast(cfg.vocab) };
             var a: cuda.Args = .{};
             a.add(self.logits);
-            a.add(TopkArgs{ .rows = @intCast(n1), .vocab = @intCast(cfg.vocab), .k = @intCast(cfg.sel_top_k), .stride = @intCast(cfg.vocab) });
-            a.add(self.vals);
-            a.add(self.top_ids);
-            try cuda.launch.launch(self.dk.topk16, .{ .grid = .{ .x = @intCast(n1) }, .block = .{ .x = 256 } }, self.s, &a);
+            a.add(ta);
+            for ([_]u64{ self.topk_v, self.topk_i, self.topk_bad }) |v| a.add(v);
+            try cuda.launch.launch(self.dk.topk_part, .{ .grid = .{ .x = @intCast(n1), .y = dc.topk_chunks }, .block = .{ .x = 256 } }, self.s, &a);
+            var b: cuda.Args = .{};
+            for ([_]u64{ self.topk_v, self.topk_i, self.topk_bad }) |v| b.add(v);
+            b.add(ta);
+            b.add(self.vals);
+            b.add(self.top_ids);
+            try cuda.launch.launch(self.dk.topk_merge, .{ .grid = .{ .x = @intCast(n1) }, .block = .{ .x = 256 } }, self.s, &b);
         }
         try project(self, self.sel_proj, self.tk_sel, self.hid, n1, false);
     }

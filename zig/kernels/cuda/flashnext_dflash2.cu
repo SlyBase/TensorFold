@@ -369,6 +369,111 @@ extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_topk16(
   }
 }
 
+// The block's top TOPK (score, id) pairs, best first, from each thread's sorted v/id (tf_fn_df2_topk16's tail).
+__device__ __forceinline__ void block_top(float (&v)[TOPK], int (&id)[TOPK], float* hv, int* hi, int* ht,
+                                          float* v_out, int* i_out) {
+  const int t = threadIdx.x;
+  int ptr = 0;
+  for (int pick = 0; pick < TOPK; ++pick) {
+    hv[t] = ptr < TOPK ? v[ptr] : -CUDART_INF_F;
+    hi[t] = ptr < TOPK ? id[ptr] : 0x7fffffff;
+    ht[t] = t;
+    __syncthreads();
+#pragma unroll
+    for (int o = 128; o > 0; o >>= 1) {
+      if (t < o && beats(hv[t + o], hi[t + o], hv[t], hi[t])) {
+        hv[t] = hv[t + o];
+        hi[t] = hi[t + o];
+        ht[t] = ht[t + o];
+      }
+      __syncthreads();
+    }
+    if (t == 0) {
+      v_out[pick] = hv[0];
+      i_out[pick] = hi[0];
+    }
+    const int won = ht[0];
+    __syncthreads();
+    if (t == won) ++ptr;
+  }
+}
+
+constexpr int TOPK_CHUNKS = 16;  // vocab chunks a row: tf_fn_df2_topk16_part's blocks, 256 merge candidates
+
+// tf_fn_df2_topk16 in two launches with the same total order: chunk c of row r keeps its top TOPK in part.
+extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_topk16_part(
+    const uint16_t* __restrict__ logits, TopkArgs a, float* __restrict__ pv, int* __restrict__ pi,
+    int* __restrict__ pbad) {
+  __shared__ float hv[256];
+  __shared__ int hi[256], ht[256], nonfinite;
+  const int row = blockIdx.x, chunk = blockIdx.y, t = threadIdx.x;
+  const uint32_t span = (a.vocab + TOPK_CHUNKS - 1) / TOPK_CHUNKS;
+  const uint32_t lo = chunk * span, hi_tok = min(a.vocab, lo + span);
+  const uint16_t* x = logits + (size_t)row * a.stride;
+  if (t == 0) nonfinite = 0;
+  __syncthreads();
+  float v[TOPK];
+  int id[TOPK];
+#pragma unroll
+  for (int k = 0; k < TOPK; ++k) {
+    v[k] = -CUDART_INF_F;
+    id[k] = 0x7fffffff;
+  }
+  for (uint32_t tok = lo + t; tok < hi_tok; tok += 256) {
+    const uint16_t raw = x[tok];
+    if ((raw & 0x7f80u) == 0x7f80u) {
+      nonfinite = 1;
+      continue;
+    }
+    const float score = bf(raw);
+    if (!beats(score, tok, v[TOPK - 1], id[TOPK - 1])) continue;
+    int k = TOPK - 1;
+    while (k > 0 && beats(score, tok, v[k - 1], id[k - 1])) {
+      v[k] = v[k - 1];
+      id[k] = id[k - 1];
+      --k;
+    }
+    v[k] = score;
+    id[k] = tok;
+  }
+  const size_t at = ((size_t)row * TOPK_CHUNKS + chunk) * TOPK;
+  block_top(v, id, hv, hi, ht, pv + at, pi + at);
+  if (t == 0) pbad[row * TOPK_CHUNKS + chunk] = nonfinite;
+}
+
+// The row's TOPK_CHUNKS * TOPK chunk winners, one a thread, reduced as tf_fn_df2_topk16 reduces its threads' lists.
+extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_topk16_merge(
+    const float* __restrict__ pv, const int* __restrict__ pi, const int* __restrict__ pbad, TopkArgs a,
+    float* __restrict__ vals, uint32_t* __restrict__ ids) {
+  static_assert(TOPK_CHUNKS * TOPK == 256, "one candidate a thread");
+  __shared__ float hv[256], ov[TOPK];
+  __shared__ int hi[256], ht[256], oi[TOPK];
+  const int row = blockIdx.x, t = threadIdx.x;
+  const int bad = __syncthreads_or(t < TOPK_CHUNKS ? pbad[row * TOPK_CHUNKS + t] : 0);
+  if (bad) {
+    if (t < (int)a.k) {
+      vals[(size_t)row * a.k + t] = -CUDART_INF_F;
+      ids[(size_t)row * a.k + t] = 0xffffffffu;
+    }
+    return;
+  }
+  float v[TOPK];
+  int id[TOPK];
+  v[0] = pv[(size_t)row * 256 + t];
+  id[0] = pi[(size_t)row * 256 + t];
+#pragma unroll
+  for (int k = 1; k < TOPK; ++k) {
+    v[k] = -CUDART_INF_F;
+    id[k] = 0x7fffffff;
+  }
+  block_top(v, id, hv, hi, ht, ov, oi);
+  __syncthreads();
+  if (t < (int)a.k) {
+    vals[(size_t)row * a.k + t] = ov[t];
+    ids[(size_t)row * a.k + t] = (uint32_t)oi[t];
+  }
+}
+
 extern "C" __global__ void __launch_bounds__(256) tf_fn_df2_walk(
     const float* __restrict__ uv, const uint32_t* __restrict__ ui, const uint16_t* __restrict__ h,
     const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, WalkArgs a, uint32_t* __restrict__ seq) {
