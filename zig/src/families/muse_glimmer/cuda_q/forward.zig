@@ -110,6 +110,9 @@ const Pass = struct {
     }
 };
 
+/// Down on W4A4 too: 1.4x faster prompts again, but last-row KL 0.028 vs W4A16 (24 prompts) misses the 0.025 bar.
+const prompt_down_w4a4 = false;
+
 /// The MLP's three NVFP4 weights when they take the W4A4 prompt path.
 fn mlpW4a4(l: wts.Layer) ?[3]cuda.qmmf.Weight {
     if (l.mlp_gate != .nvfp4 or l.mlp_up != .nvfp4 or l.mlp_down != .nvfp4) return null;
@@ -260,7 +263,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
     const mg = x.wide;
     const mu = x.wide + rows * inter * 2;
 
-    // Prompt MLPs: W4A4 on the static input_scale (2K KL 0.011 vs W4A16; per-token scales 0.012 cost an amax pass).
+    // Prompt MLPs: W4A4 gate|up on the static input_scale (last-row KL 0.011 vs W4A16 over 24 prompts, 0.6-10K).
     const mlp_scales: ?kern.W4a4.Scales = if (prompt) .static else null;
     var full_at: usize = 0;
     var sliding_at: usize = 0;
@@ -354,7 +357,8 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
         const w4a4 = if (mlp_scales != null and k.w4a4 != null) mlpW4a4(l) else null;
         if (w4a4) |ws| {
-            try k.w4a4.?.mlp(s, mlp_scales.?, x.x, ws[0], ws[1], ws[2], x.y, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
+            try k.w4a4.?.mlp(s, mlp_scales.?, x.x, ws[0], ws[1], if (prompt_down_w4a4) ws[2] else null, x.y, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
+            if (!prompt_down_w4a4) try p.project(l.mlp_down, x.y, x.o, rows);
         } else try p.mlpW4a16(l, mg, mu, rows);
         try k.norms.rms(s, x.o, .bf16, l.post_ffn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
     }

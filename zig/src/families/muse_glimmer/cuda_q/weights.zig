@@ -252,7 +252,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.S
     const nvfp4 = cfg.scheme == .nvfp4;
     if (!@import("builtin").is_test) {
         if (nvfp4) {
-            std.log.info("Muse Glimmer 1.5 NVFP4 on CUDA: W4A16 decode and attention, W4A4 prompt MLP on sm_12x (vision tower skipped)", .{});
+            std.log.info("Muse Glimmer 1.5 NVFP4 on CUDA: W4A16 decode and attention, W4A4 prompt MLP gate|up on sm_12x (vision tower skipped)", .{});
         } else {
             std.log.info("Muse Glimmer 1.5 BF16 on CUDA (vision tower skipped)", .{});
         }

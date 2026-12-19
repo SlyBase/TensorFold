@@ -263,14 +263,15 @@ pub const W4a4 = struct {
         try go(f, s, .{ rows_t * ((w.n + cols - 1) / cols), 1, 1 }, threads, shared_bytes, &a);
     }
 
-    /// out [rows, hidden] = down(swiglu(gate x, up x)); y, codes and sf (rows rounded up to 128) are scratch.
-    pub fn mlp(q: *const W4a4, s: Stream, scales: Scales, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, down: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
+    /// y = swiglu(gate x, up x), then out [rows, hidden] = down(y) unless `d` is null; codes, sf: rows to 128.
+    pub fn mlp(q: *const W4a4, s: Stream, scales: Scales, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, d: ?cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
         const tok = scales == .token;
         const row_inv: u64 = if (tok) inv else 0;
         try q.quantize(s, scales, x, rows, gate.k, gate.act, codes, sf, inv);
         const ag = if (tok) gate.scale else gate.scale * gate.act;
         const au = if (tok) up.scale else up.scale * up.act;
         try product(s, q.gemm_swiglu, smem, 128, codes, sf, row_inv, gate, ag, up, au, y, rows);
+        const down = d orelse return;
         try q.quantize(s, scales, y, rows, down.k, down.act, codes, sf, inv);
         const ad = if (tok) down.scale else down.scale * down.act;
         if ((rows + bm - 1) / bm <= narrow_rows_t) {
