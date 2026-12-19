@@ -479,6 +479,7 @@ using tf_glue::tf_exp;
 
 #define PATTN_VLANE 1
 #include "prefill_attention.cuh"
+#include "prefill_attention_gqa.cuh"
 
 namespace tf_prefill_attention {
 extern "C" __global__ void __launch_bounds__(256, 1) tf_ctl_pattn_64(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
@@ -493,6 +494,12 @@ extern "C" __global__ void __launch_bounds__(256, 1) tf_ctl_pattn_64(const __nv_
     const int HO = H;
     auto first_row = [] { return blockIdx.x * 16 * (WARPS / HPC); };
 #include "prefill_attention_rows.cuh"
+}
+// tf_pattn_gqa_128 reading its values from the neighbouring 8 dims.
+extern "C" __global__ void __launch_bounds__(GQA_THREADS, 2) tf_ctl_pattn_gqa_128(const __nv_bfloat16* __restrict__ q,
+    const __nv_bfloat16* __restrict__ kc, const __nv_bfloat16* __restrict__ vc, __nv_bfloat16* __restrict__ out, int p0,
+    int W, int H, int HK, int G, float scale, const int* __restrict__ PT, long long PS) {
+    gqa_rows(q, kc, vc, out, p0, W, H, HK, G, scale, PT, PS);
 }
 }  // namespace tf_prefill_attention
 #include "contract_ctl_router.cuh"

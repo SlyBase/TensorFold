@@ -7,10 +7,12 @@ const Args = cuda.Args;
 const Function = cuda.Function;
 const Stream = cuda.Stream;
 
-/// prefill_attention.cu pattn_kernel<128, 8, 8, 8> over paged caches: 8 query heads per block (G=16), 16 rows/block.
-pub const pattn_sym = "_ZN20tf_prefill_attention12pattn_kernelILi128ELi8ELi8ELi8EEEvPK13__nv_bfloat16S3_S3_PS1_iiiiifPKix";
-pub const pattn_smem: u32 = 8 * 32 * 16 * 16; // 65536
+/// prefill_attention.cu tf_pattn_gqa_128 over paged caches: pattn_kernel<128, 8, 8, 8>'s bits, 4 heads a block.
+pub const pattn_sym = "tf_pattn_gqa_128";
+pub const pattn_smem: u32 = 2 * 64 * 128 * 2; // 32768
 pub const pattn_rows: usize = 16;
+pub const pattn_heads: usize = 4;
+pub const pattn_threads: usize = 128;
 /// Positions a full-attention KV page holds (nemotron_attention.cu PAGE and prefill_attention_rows.cuh 512).
 pub const page: usize = 512;
 /// Streams one shared-window attention launch takes (nemotron_attention.cu MAXSEG).
@@ -163,7 +165,7 @@ pub const Kernels = struct {
         try go(k.merge, s, .{ rows, hk, 1 }, 256, 0, &b);
     }
 
-    /// Prompt attention over paged KV caches (pattn_kernel<128, 8, 8, 8>, G=8 or 16).
+    /// Prompt attention over paged KV caches (tf_pattn_gqa_128, G a multiple of 4).
     pub fn prompt(k: *const Kernels, s: Stream, q: u64, kc: u64, vc: u64, out: u64, p0: usize, rows: usize, h: usize, hk: usize, pt: u64, ps: usize) !void {
         const g = h / hk;
         var a: Args = .{};
@@ -172,7 +174,7 @@ pub const Kernels = struct {
         a.add(scale);
         a.add(pt);
         a.add(@as(i64, @intCast(ps)));
-        try go(k.pattn, s, .{ (rows + pattn_rows - 1) / pattn_rows, hk * (g / 8), 1 }, 256, pattn_smem, &a);
+        try go(k.pattn, s, .{ (rows + pattn_rows - 1) / pattn_rows, hk * (g / pattn_heads), 1 }, pattn_threads, pattn_smem, &a);
     }
 };
 
@@ -286,10 +288,11 @@ test "W4A4 prompt tile shared bytes match muse_glimmer_w4a4.cu" {
     try std.testing.expectEqual(@as(u32, 92224), W4a4.smem_narrow);
 }
 
-test "attention geometry matches pattn<128,8,8,8> and AttnSegs layout" {
+test "attention geometry matches tf_pattn_gqa_128 and AttnSegs layout" {
     try std.testing.expectEqual(@as(usize, 16), c.query_heads / c.kv_heads);
     try std.testing.expectEqual(@as(usize, 304), @sizeOf(AttnSegs));
-    try std.testing.expectEqual(@as(u32, 65536), pattn_smem);
+    try std.testing.expectEqual(@as(u32, 32768), pattn_smem);
+    try std.testing.expectEqual(@as(usize, 0), (c.query_heads / c.kv_heads) % pattn_heads);
     try std.testing.expectEqual(@as(usize, 0), c.hidden % 64);
     try std.testing.expectEqual(@as(usize, 0), c.intermediate % 64);
 }
