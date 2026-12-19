@@ -332,6 +332,14 @@ pub const Backend = struct {
             return 0;
         };
         s.cached = k.at;
+        // The drafter keeps no taps in the prompt cache: re-run the restored rows it reads (window plus a block).
+        if (s.drafts) {
+            const from = (len - 1) -| (c.sliding_window + 16);
+            if (from < k.at) {
+                s.rebuilt = @intCast(from);
+                return from;
+            }
+        }
         return k.at;
     }
 
