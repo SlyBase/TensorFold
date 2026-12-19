@@ -24,6 +24,7 @@ fn grid(rows: usize, n: usize, t: u32) launch_.Dim3 {
 
 pub const ActRows = struct {
     mod: Module,
+    pdl: bool = false, // swiglu and outputGate launch dependent: their kernels wait for the previous grid
     swiglu_fn: Function,
     gate_fn: Function,
     sums_fn: Function,
@@ -90,7 +91,7 @@ pub const ActRows = struct {
     }
 
     /// The gated rows' launch; betas (or null): SiTU's two.
-    fn glu(_: *const ActRows, f: Function, s: Stream, gate: u64, g_ld: usize, up: u64, u_ld: usize, out: u64, xs: ?u64, rows: usize, n: usize, betas: ?[2]f32) !void {
+    fn glu(g: *const ActRows, f: Function, s: Stream, gate: u64, g_ld: usize, up: u64, u_ld: usize, out: u64, xs: ?u64, rows: usize, n: usize, betas: ?[2]f32) !void {
         if (n % 64 != 0 or !aligned(&.{ gate, up, out }, &.{ g_ld, u_ld })) return error.RowShape;
         if (rows == 0) return;
         var a: launch_.Args = .{};
@@ -103,7 +104,7 @@ pub const ActRows = struct {
         a.add(@as(i32, @intCast(n)));
         if (betas) |b| for (b) |v| a.add(v);
         const t = launch_.rowThreads(rows, threads, 128);
-        try launch_.launch(f, .{ .grid = grid(rows, n, t), .block = .{ .x = t } }, s, &a);
+        try launch_.launch(f, .{ .grid = grid(rows, n, t), .block = .{ .x = t }, .pdl = g.pdl and f.handle == g.swiglu_fn.handle }, s, &a);
     }
 
     /// out [rows, n] = bf16(cap * tanh(x / cap)) in MLX's bf16 steps (x / cap and tanh rounded); out may be x.
@@ -133,7 +134,7 @@ pub const ActRows = struct {
         a.add(@as(i32, @intCast(heads)));
         a.add(@as(i32, @intCast(d)));
         const t = launch_.rowThreads(rows, threads, 64);
-        try launch_.launch(g.gate_fn, .{ .grid = grid(rows, heads * d, t), .block = .{ .x = t } }, s, &a);
+        try launch_.launch(g.gate_fn, .{ .grid = grid(rows, heads * d, t), .block = .{ .x = t }, .pdl = g.pdl }, s, &a);
     }
 
     /// Dory's gate: out [rows, n] = bf16(l2(bf16(o * sigmoid(g * sg)))), o packed, g rows g_ld apart, sg fp32 [n].

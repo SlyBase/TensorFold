@@ -89,6 +89,9 @@ pub const Kernels = struct {
         k.act = try cuda.act_rows.ActRows.load(d);
         errdefer k.act.unload();
         k.win = try cuda.window_attention.WindowAttention.load(d);
+        k.norms.pdl = true;
+        k.act.pdl = true;
+        k.qk.pdl = true;
         return k;
     }
 

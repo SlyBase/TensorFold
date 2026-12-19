@@ -65,6 +65,10 @@ extern "C" __global__ void __launch_bounds__(128) tf_qk_rows_w(const QkSrc in, c
                                                                const int* pos, const int* slot, const QkDst dst,
                                                                __nv_bfloat16* kc, __nv_bfloat16* vc, long long len,
                                                                int h, int hk, float eps) {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");  // a dependent launch: the previous kernel's rows first
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
     constexpr int D = 128, J = D / 32;
     const int lane = threadIdx.x & 31;
     const int64_t r = blockIdx.x;

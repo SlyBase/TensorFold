@@ -59,6 +59,7 @@ const Dst = extern struct { q: u64, q_ld: i64, q_hs: i64, k: u64, k_ld: i64, k_h
 
 pub const QkRows = struct {
     mod: Module,
+    pdl: bool = false, // tf_qk_rows_w launches dependent: it waits for the previous grid
     fn_: Function,
     /// tf_qk_rows_w: dim 128 with no or full rotation, a warp a head.
     warp_fn: Function,
@@ -128,7 +129,8 @@ pub const QkRows = struct {
         if (f != null or hs.dim > 256 or shape.round or shape.v_norm) {
             a.add(if (f != null) last else @as(i32, @intFromBool(shape.v_norm)));
             const grid: launch_.Dim3 = .{ .x = @intCast(n), .y = @intCast(heads), .z = 1 };
-            return launch_.launch(f orelse if (shape.round) g.round_fn else g.once_fn, .{ .grid = grid, .block = .{ .x = @intCast(hs.dim) } }, s, &a);
+            const fun = f orelse if (shape.round) g.round_fn else g.once_fn;
+            return launch_.launch(fun, .{ .grid = grid, .block = .{ .x = @intCast(hs.dim) }, .pdl = g.pdl and fun.handle == g.warp_fn.handle }, s, &a);
         }
         if (hs.dim == 128 and (!roped or shape.rot == 128)) {
             const grid: launch_.Dim3 = .{ .x = @intCast(n), .y = @intCast((heads + 3) / 4), .z = 1 };

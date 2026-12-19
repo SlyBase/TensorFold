@@ -67,6 +67,7 @@ pub const Tail = struct {
 
 pub const Norms = struct {
     mod: Module,
+    pdl: bool = false, // rms (bf16) and addRmsH launch dependent: their kernels wait for the previous grid
     rms_fn: Function,
     add_rms_fn: Function,
     rms_bf16_fn: Function,
@@ -123,7 +124,7 @@ pub const Norms = struct {
             a.add(y);
             a.add(@as(i32, @intCast(width)));
             a.add(eps);
-            return launch_.launch(n.rms_bf16_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = vec_threads } }, s, &a);
+            return launch_.launch(n.rms_bf16_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = vec_threads }, .pdl = n.pdl }, s, &a);
         }
         var a: launch_.Args = .{};
         a.add(x);
@@ -203,7 +204,7 @@ pub const Norms = struct {
         a.add(@as(i32, @intCast(width)));
         a.add(eps);
         const f = if (w_kind == .bf16) n.add_rms_h_fn else n.add_rms_h_f32w_fn;
-        try launch_.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = vec_threads } }, s, &a);
+        try launch_.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = vec_threads }, .pdl = n.pdl }, s, &a);
     }
 
     /// h = bf16(x + bf16(the `routed` slots' fma chain by wt + the rest's sum)), y = rms(h) w, xs: moe_row's order.

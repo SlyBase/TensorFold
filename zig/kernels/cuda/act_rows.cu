@@ -72,6 +72,10 @@ extern "C" __global__ void __launch_bounds__(NT) tf_swiglu_rows(const __nv_bfloa
                                                                 const __nv_bfloat16* __restrict__ up, long long u_ld,
                                                                 __nv_bfloat16* __restrict__ out, float* __restrict__ xs,
                                                                 int n) {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");  // a dependent launch: the previous kernel's rows first
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
     tf_act::glu_rows(gate, g_ld, up, u_ld, out, xs, n, tf_act::SiluMul<false>{});
 }
 
@@ -96,6 +100,10 @@ extern "C" __global__ void __launch_bounds__(NT) tf_gate_rows(const __nv_bfloat1
                                                               const __nv_bfloat16* __restrict__ g, long long g_ld,
                                                               long long g_hs, __nv_bfloat16* __restrict__ out,
                                                               float* __restrict__ xs, int heads, int d) {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");  // a dependent launch: the previous kernel's rows first
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
     const int64_t r = blockIdx.x;
     const int c = blockIdx.y * blockDim.x + threadIdx.x; // 8 values
     const int n = heads * d;

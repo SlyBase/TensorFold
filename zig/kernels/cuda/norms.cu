@@ -245,6 +245,10 @@ __device__ __forceinline__ float inv_rms_v(float part, int width, float eps) {
 extern "C" __global__ void __launch_bounds__(VNT) tf_rms_rows_bf16(const __nv_bfloat16* __restrict__ x,
                                                                     const float* __restrict__ w,
                                                                     __nv_bfloat16* __restrict__ y, int width, float eps) {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");  // a dependent launch: the previous kernel's rows first
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
     const int64_t at = static_cast<int64_t>(blockIdx.x) * width;
     const int chunks = width / 8;
     float v[VEC_MOST][8], wv[VEC_MOST][8];
@@ -343,6 +347,10 @@ template <typename WT>
 __device__ __forceinline__ void add_rms_h(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ r,
                                           const WT* __restrict__ w, __nv_bfloat16* __restrict__ h,
                                           __nv_bfloat16* __restrict__ y, float* __restrict__ xs, int width, float eps) {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");  // a dependent launch: the previous kernel's rows first
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
     const int64_t at = static_cast<int64_t>(blockIdx.x) * width;
     const int chunks = width / 8;
     float v[VEC_MOST][8], wv[VEC_MOST][8];
