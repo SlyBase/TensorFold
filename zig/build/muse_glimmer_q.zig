@@ -11,6 +11,7 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
             .{ .name = "cuda", .module = cuda },
             .{ .name = "core", .module = core },
             .{ .name = "lanes", .module = lanes },
+            .{ .name = "muse_glimmer_vision", .module = @import("muse_glimmer_vision_cuda.zig").module(b, target, optimize, cuda, core) },
         },
     });
 }

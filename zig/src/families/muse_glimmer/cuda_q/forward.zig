@@ -5,6 +5,7 @@ const c = @import("config.zig");
 const wts = @import("weights.zig");
 const kern = @import("kernels.zig");
 const mdl = @import("model.zig");
+const vision = @import("muse_glimmer_vision");
 
 const Stream = cuda.Stream;
 const Model = mdl.Model;
@@ -230,6 +231,8 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         try k.embed.bf16(s, x.ids, w.embed_bf16, x.r, rows, c.hidden);
     }
     try k.norms.rms(s, x.r, .bf16, null, x.h, .bf16, rows, c.hidden, cfg.rms_norm_eps);
+    // 1b. A prompt chunk's image rows replace their placeholders' embeddings (the tower ends in the same norm)
+    if (prompt) if (chains[0].images) |im| try vision.spliceRows(m.d, s, im.rows, x.h, c.hidden, im.copies);
 
     const qw = w.q_width;
     const kvw = w.kv_width;

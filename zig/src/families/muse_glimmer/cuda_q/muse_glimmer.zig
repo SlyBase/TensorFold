@@ -19,6 +19,7 @@ test {
     _ = dflash2_config;
     _ = dflash2;
     _ = native;
+    _ = @import("muse_glimmer_vision");
 }
 
 test "compile-check all runtime entrypoints" {
@@ -30,4 +31,7 @@ test "compile-check all runtime entrypoints" {
     _ = &native.snap_drop;
     _ = &dflash2.Drafter.open;
     _ = &dflash2.Drafter.calibrate;
+    _ = &native.visionBytes;
+    _ = &@import("muse_glimmer_vision").Tower.encode;
+    _ = &@import("muse_glimmer_vision").Offer.prepare;
 }

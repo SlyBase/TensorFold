@@ -10,6 +10,7 @@ const mdl = @import("model.zig");
 const be = @import("backend.zig");
 const snap = @import("snap.zig");
 const dfl = @import("dflash2.zig");
+const vision = @import("muse_glimmer_vision");
 
 pub const model_type = "muse_glimmer";
 pub const cuda_also_model_types: []const []const u8 = &.{"muse_glimmer_text"};
@@ -21,6 +22,10 @@ pub const snap_lookahead: u32 = 0;
 pub const window_rows: u32 = be.max_window;
 pub const explains_open = true;
 pub const takes_drafter = true;
+/// One image at the processor's cap (processor_config.json max_image_tokens) unless --vision-image-tokens says.
+pub const default_image_tokens: u32 = 4096;
+
+pub const VisionOptions = struct { image_tokens: u32, max_images: u32 };
 
 pub const Room = struct { ctx: *anyopaque, read: *const fn (*anyopaque) ?u64 };
 
@@ -33,6 +38,7 @@ pub const Options = struct {
     lanes_fixed: bool = false,
     room: ?Room = null,
     drafter: ?[]const u8 = null,
+    vision: ?VisionOptions = null,
 };
 
 pub const Loaded = struct {
@@ -46,6 +52,7 @@ pub const Loaded = struct {
     target: *be.Backend,
     layout: ?kv.Layout = null,
     engine_paged: bool = true,
+    vision: ?*vision.Offer = null,
 };
 
 const Owned = struct {
@@ -57,6 +64,8 @@ const Owned = struct {
     m: mdl.Model,
     mb: be.Backend,
     draft: ?*dfl.Drafter = null,
+    tower: ?*vision.Tower = null,
+    offer: vision.Offer = undefined,
 };
 
 pub const OpenedDrafter = struct {
@@ -145,6 +154,15 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer own.m.deinit();
     own.mb = try be.Backend.init(gpa, ctx.d, &own.m, &own.k, own.s);
     errdefer own.mb.deinit();
+    if (o.vision) |vo| {
+        const t = try vision.Tower.open(gpa, io, ctx.d, dir);
+        errdefer t.deinit();
+        if (t.c.text_hidden_size != c.hidden) return error.UnsupportedMuseGlimmerGeometry;
+        own.tower = t;
+        own.offer = vision.Offer.init(t, io, .{ .image_tokens = vo.image_tokens, .max_images = vo.max_images });
+        own.mb.tower = t;
+    }
+    errdefer if (own.tower) |t| t.deinit();
     var facts = own.mb.facts();
     facts.copy_drafts = o.drafts;
     return .{
@@ -158,7 +176,15 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         .target = &own.mb,
         .layout = own.m.layout(),
         .engine_paged = true,
+        .vision = if (own.tower != null) &own.offer else null,
     };
+}
+
+/// The tower's device bytes beside the text weights (--vision only; the native host asks on rank 0).
+pub fn visionBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, rank: u32, tp: u32) !u64 {
+    _ = rank;
+    _ = tp;
+    return vision.openBytes(a, io, dir);
 }
 
 pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, bits: u8) !OpenedDrafter {
@@ -195,6 +221,7 @@ fn deinit(p: *anyopaque) void {
     const own: *Owned = @ptrCast(@alignCast(p));
     if (own.draft) |d| d.deinit();
     own.mb.deinit();
+    if (own.tower) |t| t.deinit();
     own.m.deinit();
     own.w.deinit();
     own.s.deinit();
@@ -207,7 +234,11 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.PastContext => "the prompt and its reply exceed this server context window: shorten it or lower max_tokens",
         error.NoFreeSlot => "every Muse Glimmer stream cache is in use: retry once another request ends",
         error.NoDraftHead => "Muse Glimmer 1.5 on CUDA has no draft head loaded yet: it drafts from the prompt text",
-        error.MuseGlimmerTextOnly => "Muse Glimmer 1.5 vision encoder is not built on CUDA yet: this request contains images",
+        error.MuseGlimmerTextOnly => "this request contains images: serve Muse Glimmer 1.5 with --vision to load its image tower",
+        error.VisionNotInCheckpoint => "--vision: this muse_glimmer checkpoint has no vision_config",
+        error.UnsupportedVisionWeight, error.UnsupportedVisionConfig, error.UnsupportedVisionHeadDim => "--vision: this checkpoint's vision tower layout is not Muse Glimmer 1.5's (bf16, MXFP8 or W4A16 NVFP4 projections, head dim 96)",
+        error.InvalidVisionGrid, error.InvalidVisionPixels => "an image's patch grid does not fit Muse Glimmer 1.5's 2x2 merge",
+        error.ImageRowsMismatch, error.ImageRowsOverlap, error.TooManyImageTokens => vision.Offer.explain(err),
         error.StructuresUnsupported => "structured output is not built for Muse Glimmer 1.5 on CUDA yet",
         error.NonFiniteLogits => "the model logits went non-finite at this row: the request is stopped",
         error.CapturedKernels => "Muse Glimmer 1.5 runs on the engine own kernels: unset TENSORFOLD_CUDA_KERNELS",
@@ -227,6 +258,10 @@ test "every muse_glimmer refusal is worded and unknown errors fall through" {
         error.NoFreeSlot,
         error.NoDraftHead,
         error.MuseGlimmerTextOnly,
+        error.VisionNotInCheckpoint,
+        error.UnsupportedVisionWeight,
+        error.InvalidVisionGrid,
+        error.ImageRowsMismatch,
         error.StructuresUnsupported,
         error.NonFiniteLogits,
         error.CapturedKernels,

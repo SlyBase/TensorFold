@@ -5,7 +5,9 @@ const cuda = @import("cuda");
 const core = @import("core");
 const VisionConfig = @import("vision_config.zig").VisionConfig;
 const vplan = @import("vision_plan.zig");
-const splice = @import("vision_splice.zig");
+pub const splice = @import("vision_splice.zig");
+pub const media = @import("media.zig");
+pub const Config = VisionConfig;
 
 const vit = cuda.vit;
 const Allocator = std.mem.Allocator;
@@ -282,6 +284,24 @@ const Scratch = struct {
     }
 };
 
+/// The device bytes the tower takes: its bf16 weights, one image's scratch at max_image_tokens, and vit.Gemms'
+/// workspace (cuda/vit.zig's 32 MiB).
+pub fn deviceBytes(c: *const VisionConfig) u64 {
+    const D: u64 = c.hidden_size;
+    const F: u64 = c.intermediate_size;
+    const P: u64 = c.projector_hidden_size;
+    const layer = 4 * D * D + 2 * D * F + 9 * D + F;
+    const elems = D * c.patchInputDim() + @as(u64, c.pos_emb_height) * c.pos_emb_width * D + 4 * D + c.num_hidden_layers * layer +
+        P * c.out_hidden_size + P * P + @as(u64, c.text_hidden_size) * P;
+    return 2 * elems + Scratch.of(c, @as(u64, c.max_image_tokens) * 4).bytes + (32 << 20);
+}
+
+/// deviceBytes for `dir`'s config; 0 for a checkpoint without vision_config.
+pub fn openBytes(a: Allocator, io: std.Io, dir: []const u8) !u64 {
+    const c = (try VisionConfig.loadFromDir(a, io, dir)) orelse return 0;
+    return deviceBytes(&c);
+}
+
 pub const Tower = struct {
     gpa: Allocator,
     d: *const cuda.Driver,
@@ -425,4 +445,57 @@ pub fn spliceRows(d: *const cuda.Driver, s: cuda.Stream, rows: u64, h: u64, widt
         if (cp.count == 0) continue;
         try d.check(d.api.cuMemcpyDtoDAsync_v2(h + cp.dst_row * row_bytes, rows + cp.src_row * row_bytes, cp.count * row_bytes, s.handle), "cuMemcpyDtoDAsync");
     }
+}
+
+/// What the server reads of the tower (native/cuda_vision_offer.zig): the processor, the image token and the
+/// markers the server writes around each image's placeholder run, and the request limits.
+pub const Offer = struct {
+    pub const part_type = "image_url";
+    pub const Marks = struct { open: u32, image: u32, close: u32 };
+    pub const Limits = struct { image_tokens: u32, max_images: u32 };
+    /// tokenizer.json's <|image_start|> and <|image_end|>, around image_token_id's run.
+    pub const image_open: u32 = 200080;
+    pub const image_close: u32 = 200081;
+
+    tower: *Tower,
+    io: std.Io,
+    marks: Marks,
+    mark_ids: [3]u32,
+    limits: Limits,
+
+    pub fn init(tower: *Tower, io: std.Io, limits: Limits) Offer {
+        const image = tower.c.image_token_id;
+        return .{
+            .tower = tower,
+            .io = io,
+            .marks = .{ .open = image_open, .image = image, .close = image_close },
+            .mark_ids = .{ image_open, image, image_close },
+            .limits = .{ .image_tokens = @min(limits.image_tokens, tower.c.max_image_tokens), .max_images = limits.max_images },
+        };
+    }
+
+    /// The server's processor (on the HTTP thread): media.zig's resize and patches, at most `max_tokens` tokens.
+    pub fn prepare(o: *Offer, a: Allocator, bytes: []const u8, max_tokens: u32) !media.PreparedImage {
+        return media.prepareImage(o.io, a, &o.tower.c, bytes, @min(max_tokens, o.limits.image_tokens));
+    }
+
+    pub fn explain(err: anyerror) ?[]const u8 {
+        return switch (err) {
+            error.ImageTooSmall => "the image is too small for Muse Glimmer 1.5's 28-pixel merge blocks",
+            error.TooManyImageTokens => "the request's images exceed Muse Glimmer 1.5's image token budget: send fewer or smaller images",
+            error.ImageRowsMismatch, error.ImageRowsOverlap => "an image's placeholder tokens do not match its rows: send images as image_url parts",
+            else => null,
+        };
+    }
+};
+
+test "deviceBytes: the 30B checkpoint's tower weights are 3,843,691,520 bf16 bytes (as Weights.load uploads)" {
+    const c: VisionConfig = .{};
+    const scratch = Scratch.of(&c, 4096 * 4).bytes;
+    try std.testing.expectEqual(@as(u64, 3_843_691_520), deviceBytes(&c) - scratch - (32 << 20));
+}
+
+test {
+    _ = vplan;
+    _ = splice;
 }

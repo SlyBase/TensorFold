@@ -7,6 +7,7 @@ const c = @import("config.zig");
 const kern = @import("kernels.zig");
 const mdl = @import("model.zig");
 const snap = @import("snap.zig");
+const vision = @import("muse_glimmer_vision");
 
 const be = lanes.backend;
 const Stream = lanes.Stream;
@@ -32,6 +33,9 @@ const Lane = struct {
     sampled: bool = false,
     fill: ?usize = null,
     lease: kv.Lease = .{},
+    /// The prompt's image rows from the tower [*, hidden] bf16, and each image's span; freed once prefilled.
+    vis: ?cuda.DeviceBuffer = null,
+    spans: []vision.splice.Span = &.{},
 };
 
 pub const Backend = struct {
@@ -49,6 +53,8 @@ pub const Backend = struct {
     slot_bufs: []cuda.DeviceBuffer,
     next: u64 = 0,
     pool: ?kv.Pool = null,
+    /// The image tower when served with --vision; a request with images is refused without it.
+    tower: ?*vision.Tower = null,
 
     pub fn openBytes(slots: usize) usize {
         return (ring + round_rows) * (4 + @sizeOf(Pick)) + round_rows * 16 + slots * (c.vocab * 2 + @sizeOf(cuda.sample.Rule));
@@ -109,6 +115,7 @@ pub const Backend = struct {
         var it = x.lanes.valueIterator();
         while (it.next()) |l| {
             if (x.pool) |*p| p.finish(&l.lease);
+            x.clearImages(l);
             l.rows.deinit(x.gpa);
         }
         x.lanes.deinit(x.gpa);
@@ -237,6 +244,7 @@ pub const Backend = struct {
                 x.m.unmapPages(x.s, l.slot);
                 p.finish(&l.lease);
             }
+            x.clearImages(&l);
             l.rows.deinit(x.gpa);
             x.free[l.slot] = true;
         }
@@ -245,7 +253,7 @@ pub const Backend = struct {
     fn opening(x: *Backend, s: *Stream) !*Lane {
         const p = s.prompt();
         if (p.len == 0) return error.EmptyPrompt;
-        if (s.images.len > 0) return error.MuseGlimmerTextOnly;
+        if (s.images.len > 0 and x.tower == null) return error.MuseGlimmerTextOnly;
         if (!x.fitsContext(p.len, s.max_new)) return error.PastContext;
         const got = try x.lanes.getOrPut(x.gpa, s);
         if (!got.found_existing) {
@@ -271,7 +279,46 @@ pub const Backend = struct {
         s.cached = 0;
         l.fill = x.resumeAt(s, l, p.len);
         s.fill_at.store(@intCast(l.fill.?), .monotonic);
+        try x.encodeImages(s, l);
         return l;
+    }
+
+    /// The prompt's images through the tower into the lane's rows: each placeholder run checked, and images
+    /// wholly before the restored prefix skipped (their rows are already in the cache).
+    fn encodeImages(x: *Backend, s: *Stream, l: *Lane) !void {
+        x.clearImages(l);
+        if (s.images.len == 0) return;
+        const t = x.tower orelse return error.MuseGlimmerTextOnly;
+        const placed = try x.gpa.alloc(vision.splice.Placed, s.images.len);
+        defer x.gpa.free(placed);
+        for (s.images, placed) |im, *pl| pl.* = .{ .at = im.at, .tokens = im.tokens };
+        const spans = try x.gpa.alloc(vision.splice.Span, s.images.len);
+        errdefer x.gpa.free(spans);
+        _ = try vision.splice.plan(spans, placed, s.prompt(), t.c.image_token_id, std.math.maxInt(u32));
+        const last = spans[spans.len - 1];
+        const row_bytes: u64 = c.hidden * 2;
+        var buf = try cuda.DeviceBuffer.alloc(x.d, (@as(u64, last.src_row) + last.count) * row_bytes);
+        errdefer buf.free();
+        const from = l.fill orelse 0;
+        for (s.images, spans) |im, sp| {
+            if (sp.pos + sp.count <= from) continue;
+            if (t.tokensOf(im.gh, im.gw) != sp.count) return error.ImageRowsMismatch;
+            const got = try t.encode(x.s, im.pixels, im.gh, im.gw, buf.ptr + sp.src_row * row_bytes);
+            if (got != sp.count) return error.ImageRowsMismatch;
+        }
+        l.vis = buf;
+        l.spans = spans;
+    }
+
+    /// The lane's image rows go once the stream has drained the copies that read them.
+    fn clearImages(x: *Backend, l: *Lane) void {
+        if (l.vis) |*b| {
+            cuda.completion.drain(x.d, x.s, "Muse Glimmer image rows freed before their copies drained");
+            b.free();
+        }
+        l.vis = null;
+        x.gpa.free(l.spans);
+        l.spans = &.{};
     }
 
     fn resumeAt(x: *Backend, s: *Stream, l: *const Lane, len: usize) usize {
@@ -298,11 +345,15 @@ pub const Backend = struct {
             end = mk;
         };
         const done = end == p.len;
-        const ch: mdl.Chain = .{ .slot = l.slot, .p0 = at, .tokens = p[at..end] };
+        var ch: mdl.Chain = .{ .slot = l.slot, .p0 = at, .tokens = p[at..end] };
+        const copies = try x.gpa.alloc(vision.splice.Copy, l.spans.len);
+        defer x.gpa.free(copies);
+        if (l.vis) |b| ch.images = .{ .rows = b.ptr, .copies = vision.splice.chunkCopies(copies, l.spans, @intCast(at), @intCast(end - at)) };
         try mdl.forward(x.m, x.k, x.s, &.{ch}, true, end - at - 1, @intFromBool(done));
         if (done) try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(l.last, x.m.s.logits, c.vocab * 2, x.s.handle), "cuMemcpyDtoDAsync");
         s.fill_at.store(@intCast(end), .monotonic);
         l.fill = if (done) null else end;
+        if (done) x.clearImages(l);
         l.hi = @max(l.hi, @as(u64, end));
         if (done) l.len = p.len;
         if (s.reuse.hook) |hk| {

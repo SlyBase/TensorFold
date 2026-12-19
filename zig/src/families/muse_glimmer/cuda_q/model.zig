@@ -1,5 +1,6 @@
 //! Muse Glimmer 1.5 forward on CUDA: 39 sliding-window RoPE layers (ring) + 13 global NoPE layers (512-token pages).
 const std = @import("std");
+const vision = @import("muse_glimmer_vision");
 const cuda = @import("cuda");
 const kv = @import("core").kv_pool;
 const c = @import("config.zig");
@@ -29,7 +30,11 @@ pub const Chain = struct {
     slot: usize,
     p0: usize,
     tokens: []const u32,
+    /// A prompt chunk's image rows: the tower's bf16 rows [*, hidden] at `rows`, copied over the embeddings.
+    images: ?Images = null,
 };
+
+pub const Images = struct { rows: u64, copies: []const vision.splice.Copy };
 
 pub const Scratch = struct {
     ids: u64, // i32 [prompt_rows]
