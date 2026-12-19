@@ -89,26 +89,30 @@ __device__ __forceinline__ void qmmf_many_body(const __nv_bfloat16* x, ManyParts
     constexpr int MODE = FP4, BN = 64, WM = 1, WN = 4, STAGES = 4;
     constexpr bool F32 = false, FUSE = false;
     int local_tile = int(blockIdx.x);
-    const ManyPart* selected = nullptr;
-    for (int i = 0; i < parts.count && i < 4; ++i) {
-        if (local_tile < parts.p[i].tiles) { selected = &parts.p[i]; break; }
-        local_tile -= parts.p[i].tiles;
-    }
-    if (selected == nullptr) return;
-    const unsigned char* w = selected->codes;
-    const uint8_t* bs = selected->scales;
-    void* out = selected->out;
+    // constant-index selection keeps the descriptors in parameter space (no stack copy)
+    ManyPart sel;
+    if (local_tile < parts.p[0].tiles || parts.count < 2) sel = parts.p[0];
+    else if ((local_tile -= parts.p[0].tiles) < parts.p[1].tiles || parts.count < 3) sel = parts.p[1];
+    else if ((local_tile -= parts.p[1].tiles) < parts.p[2].tiles || parts.count < 4) sel = parts.p[2];
+    else { local_tile -= parts.p[2].tiles; sel = parts.p[3]; }
+    if (local_tile >= sel.tiles) return;
+    const unsigned char* __restrict__ w = sel.codes;
+    const uint8_t* __restrict__ bs = sel.scales;
+    void* __restrict__ out = sel.out;
     float* part = nullptr;
-    const float scale = selected->scale;
-    const int N = selected->n, npad = selected->npad;
+    const float scale = sel.scale;
+    const int N = sel.n, npad = sel.npad;
 #define TF_QMMF_GROUPED
+#define TF_QMMF_WFIRST
 #include "qmmf_body.cuh"
+#undef TF_QMMF_WFIRST
 #undef TF_QMMF_GROUPED
 }
 
 #define TF_QMMF_MANY(NAME, BM, CLUSTER) \
 extern "C" __global__ void __launch_bounds__(128) NAME( \
         const __nv_bfloat16* x, ManyParts parts, int M, int K, int SK, int ldx, int group) { \
+    qmm_frag::grid_launch(); \
     qmmf_many_body<BM, CLUSTER>(x, parts, M, K, SK, ldx, group); \
 }
 TF_QMMF_MANY(tf_qmmf_many16, 16, false)

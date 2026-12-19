@@ -73,6 +73,7 @@ pub const Kernels = struct {
         k.merge = try m[3].function("tf_nemo_attn_merge_segs");
         k.embed_nvfp4 = try m[4].function("tf_mg_embed_nvfp4");
         k.lane = try cuda.qmmf.Lane.load(d, (try ctx.capability()) / 10);
+        k.lane.pdl = true;
         errdefer k.lane.unload();
         k.prompt16 = try cuda.nvfp4.Prompt.load(d);
         errdefer k.prompt16.unload();
