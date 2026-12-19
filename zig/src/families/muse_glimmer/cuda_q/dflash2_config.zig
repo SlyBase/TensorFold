@@ -43,6 +43,8 @@ pub const DConfig = struct {
     eps: f32 = 1e-5,
     theta: f64 = 500000.0,
     taps: [num_taps]u32 = .{ 1, 13, 25, 37, 49 },
+    out_mult: f32 = 1.0, // dflash_config.output_multiplier on draft logits, never the target's
+    softcap: ?f32 = null, // dflash_config.final_logit_softcapping on draft logits, never the target's
 
     pub fn ringRows(self: DConfig) usize {
         return std.mem.alignForward(usize, self.window + self.block_size, attn_chunk); // 2176
@@ -79,6 +81,11 @@ pub const DConfig = struct {
         cfg.conv_g = optUsize(df, "conv_group_size") orelse 16;
         cfg.sel_rank = optUsize(df, "selector_rank") orelse 256;
         cfg.sel_top_k = optUsize(df, "selector_top_k") orelse 16;
+        cfg.out_mult = @floatCast(optF64(df, "output_multiplier") orelse 1.0);
+        if (!(cfg.out_mult > 0)) return error.BadDFlash2Config;
+        if (optF64(df, "final_logit_softcapping")) |cap| {
+            if (cap > 0) cfg.softcap = @floatCast(cap);
+        }
 
         const tids = df.get("target_layer_ids") orelse return error.BadDFlash2Config;
         if (tids != .array or tids.array.items.len != num_taps) return error.UnsupportedDFlash2Geometry;
@@ -285,6 +292,8 @@ test "DConfig.parse accepts Muse Glimmer 1.5 DFlash-2 assistant config" {
     try std.testing.expectEqual(@as(usize, 2176), cfg.ringRows());
     try std.testing.expectEqual(@as(usize, 18), cfg.attnChunks());
     try std.testing.expectEqualSlices(u32, &.{ 1, 13, 25, 37, 49 }, &cfg.taps);
+    try std.testing.expectEqual(@as(f32, 1.0), cfg.out_mult);
+    try std.testing.expectEqual(@as(?f32, null), cfg.softcap);
 }
 
 test "selWalk picks highest logit + bilinear codebook score" {

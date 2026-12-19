@@ -357,10 +357,10 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
         ), "cuMemcpyDtoDAsync");
     }
 
-    // Target lm_head + softcap(20.0) -> top-16 + selector hidden projection
+    // Target lm_head + draft softcap (when configured) -> top-16 + selector hidden projection
     try project(self, self.m.w.head, self.tk_head, self.logits, n1, false);
     {
-        try self.tk.act.softcap(self.s, self.logits, self.logits, n1, cfg.vocab, self.m.w.config.final_logit_softcapping);
+        if (cfg.softcap) |cap| try self.tk.act.softcap(self.s, self.logits, self.logits, n1, cfg.vocab, cap);
         {
             var a: cuda.Args = .{};
             a.add(self.logits);

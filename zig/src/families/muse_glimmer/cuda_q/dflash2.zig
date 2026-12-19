@@ -182,7 +182,7 @@ pub const Drafter = struct {
         {
             const f = try gpa.alloc(f32, cfg.hidden);
             defer gpa.free(f);
-            const mult = m.w.config.output_multiplier;
+            const mult = cfg.out_mult;
             for (f, 0..) |*o, i| o.* = bfr.value(std.mem.readInt(u16, nt.bytes[2 * i ..][0..2], .little)) * mult;
             self.norm_head_f32 = try self.uploadW(std.mem.sliceAsBytes(f));
         }
