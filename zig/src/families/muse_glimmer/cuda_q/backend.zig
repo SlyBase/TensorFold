@@ -283,8 +283,7 @@ pub const Backend = struct {
         return l;
     }
 
-    /// The prompt's images through the tower into the lane's rows: each placeholder run checked, and images
-    /// wholly before the restored prefix skipped (their rows are already in the cache).
+    /// The prompt's images through the tower into the lane's rows; images inside the restored prefix are skipped.
     fn encodeImages(x: *Backend, s: *Stream, l: *Lane) !void {
         x.clearImages(l);
         if (s.images.len == 0) return;

@@ -282,8 +282,7 @@ const Scratch = struct {
     }
 };
 
-/// The device bytes the tower takes: its bf16 weights, one image's scratch at max_image_tokens, and vit.Gemms'
-/// workspace (cuda/vit.zig's 32 MiB).
+/// Device bytes of the tower: bf16 weights, one image's scratch at max_image_tokens, and vit.Gemms' 32 MiB.
 pub fn deviceBytes(c: *const VisionConfig) u64 {
     const D: u64 = c.hidden_size;
     const F: u64 = c.intermediate_size;
@@ -443,8 +442,7 @@ pub fn spliceRows(d: *const cuda.Driver, s: cuda.Stream, rows: u64, h: u64, widt
     }
 }
 
-/// What the server reads of the tower (native/cuda_vision_offer.zig): the processor, the image token and the
-/// markers the server writes around each image's placeholder run, and the request limits.
+/// What the server reads of the tower (cuda_vision_offer.zig): processor, image token, markers and limits.
 pub const Offer = struct {
     pub const part_type = "image_url";
     pub const Marks = struct { open: u32, image: u32, close: u32 };
