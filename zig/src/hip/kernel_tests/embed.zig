@@ -94,3 +94,48 @@ test "embedRows reads a bf16 projection's table through the gather" {
     defer gpa.free(got);
     for (ids, 0..) |id, r| try rig.expect(std.mem.eql(u16, host[@as(usize, @intCast(id)) * width ..][0..width], got[r * width ..][0..width]), "row {d} differs", .{r});
 }
+
+test "embedRows dequantizes a ModelOpt NVFP4 table's rows: level times group scale times global, rounded once" {
+    const t = try Rig.open(1 << 20);
+    defer t.close();
+    if (!t.bf16) return error.SkipZigTest;
+    var rng: rig.Rng = .{ .state = 0x4F4 };
+    const codes = try gpa.alloc(u8, vocab * width / 2);
+    defer gpa.free(codes);
+    for (codes) |*b| b.* = @truncate(rng.next());
+    // group scales as nvfp4.read leaves them: E4M3 values widened to bf16, every finite byte but the NaNs
+    const scales = try gpa.alloc(u16, vocab * width / 16);
+    defer gpa.free(scales);
+    for (scales) |*s| {
+        const byte: u8 = @truncate(rng.next() % 0x7f);
+        s.* = @truncate(@as(u32, @bitCast(@as(f32, @floatCast(quant.fp8.e4m3(byte))))) >> 16);
+    }
+    const global: f32 = 0.0013671875;
+    var dev_codes = try t.upload(codes);
+    defer dev_codes.free();
+    var dev_scales = try t.upload(scales);
+    defer dev_scales.free();
+    var dev_ids = try t.upload(&ids);
+    defer dev_ids.free();
+    var out = try t.alloc(ids.len * width * 2);
+    defer out.free();
+    var wide = try t.alloc(ids.len * width * 4);
+    defer wide.free();
+    const o: Ops = t.ops(&t.on);
+    const nv: quant.Projection = .{ .n = vocab, .k = width, .nvfp4 = .{ .codes = at(dev_codes), .scale = at(dev_scales), .tables = .bf16, .global = global } };
+    try o.embedRows(nv, at(dev_ids), ids.len, .{ .ptr = at(out), .kind = .bf16 });
+    try o.embedRows(nv, at(dev_ids), ids.len, .{ .ptr = at(wide), .kind = .f32 });
+    try t.stream.synchronize();
+    const got = try rig.download(u16, out);
+    defer gpa.free(got);
+    const got32 = try rig.download(f32, wide);
+    defer gpa.free(got32);
+    for (ids, 0..) |id_, r| for (0..width) |c| {
+        const id: usize = @intCast(id_);
+        const code = (codes[id * width / 2 + c / 2] >> @intCast((c & 1) * 4)) & 0xf;
+        const scale: f32 = @bitCast(@as(u32, scales[id * width / 16 + c / 16]) << 16);
+        const want: f32 = @as(f32, @floatCast(quant.nvfp4.e2m1(code))) * scale * global;
+        try rig.expect(got32[r * width + c] == want, "fp32 row {d} col {d}: {d}, want {d}", .{ r, c, got32[r * width + c], want });
+        try rig.expect(got[r * width + c] == quant.convert.bf16(want), "bf16 row {d} col {d}: {x}, want {x}", .{ r, c, got[r * width + c], quant.convert.bf16(want) });
+    };
+}

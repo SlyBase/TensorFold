@@ -203,6 +203,7 @@ pub const Launcher = struct {
     const Ops = struct {
         embed_rows: Function,
         embed_dense: Function,
+        embed_nvfp4: Function,
         cast: Function,
         silu_mul: Function,
         add: Function,
@@ -305,6 +306,7 @@ pub const Launcher = struct {
         l.op = .{
             .embed_rows = try ops.function("tf_embed_rows"),
             .embed_dense = try ops.function("tf_embed_dense"),
+            .embed_nvfp4 = try ops.function("tf_embed_nvfp4"),
             .cast = try ops.function("tf_cast"),
             .silu_mul = try ops.function("tf_silu_mul"),
             .add = try ops.function("tf_add"),
@@ -498,6 +500,7 @@ pub const Launcher = struct {
     pub const tf_gnorm_silu = recurrence.tf_gnorm_silu;
     pub const tf_embed_rows = elementwise.tf_embed_rows;
     pub const tf_embed_dense = elementwise.tf_embed_dense;
+    pub const tf_embed_nvfp4 = elementwise.tf_embed_nvfp4;
     pub const tf_cast = elementwise.tf_cast;
     pub const tf_silu_mul = elementwise.tf_silu_mul;
     pub const tf_add = elementwise.tf_add;
