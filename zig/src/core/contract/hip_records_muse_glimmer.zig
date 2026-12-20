@@ -31,4 +31,10 @@ pub const records = [_]Record{
         .{ .vgprs = 8, .sgprs = 10, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
         .{ .vgprs = 8, .sgprs = 10, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
     } },
+    .{ .launch = .{ .name = "Muse Glimmer tf_mg_qk_kv", .symbol = "tf_mg_qk_kv", .image = "muse_glimmer", .threads = 128 }, .usage = .{
+        .{ .vgprs = 20, .sgprs = 34, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
+        .{ .vgprs = 28, .sgprs = 34, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
+        .{ .vgprs = 20, .sgprs = 34, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
+        .{ .vgprs = 20, .sgprs = 32, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
+    } },
 };

@@ -164,6 +164,69 @@ extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk(const B* q, cons
     (is_q ? q_out : k_out)[at] = B(out);
 }
 
+// Fragment-order page indexing, matching attention.hpp's mg_attn::k_at / v_at (64 keys x 128 dims).
+__device__ __forceinline__ int kv_k_at(int key, int d) {
+    return (((key >> 4) * 8 + (d >> 4)) * 32 + ((d >> 3) & 1) * 16 + (key & 15)) * 8 + (d & 7);
+}
+__device__ __forceinline__ int kv_v_at(int key, int d) {
+    return (((d >> 4) * 4 + (key >> 4)) * 32 + ((key >> 3) & 1) * 16 + (d & 15)) * 8 + (key & 7);
+}
+
+// tf_mg_qk, then normed K and V into the bf16 pages in attention.hpp's fragment order; grid (rows, 34).
+struct QkKvArgs {
+    const B* q;
+    const B* k;
+    const B* v;
+    const int2* meta;  // (pos, seq) a row
+    const float* inv;
+    B* q_out;
+    const unsigned* tables;
+    B* kpool;
+    B* vpool;
+    float qk_scale, eps;
+    int table_ld, wrap;
+    unsigned count;
+    int pad;
+};
+
+extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk_kv(QkKvArgs a) {
+    __shared__ float red[4];
+    __shared__ float y[kHeadDim];
+    const int row = blockIdx.x, head = blockIdx.y, t = threadIdx.x;
+    const bool is_q = head < 32;
+    const int kvh = head - 32;
+    const long long at = is_q ? static_cast<long long>(row) * 32 * kHeadDim + head * kHeadDim + t
+                              : static_cast<long long>(row) * kKvHeads * kHeadDim + kvh * kHeadDim + t;
+    const int2 mt = a.meta[row];
+    const float x = is_q ? float(a.q[at]) : float(a.k[at]);
+    float sq = x * x;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o, 32);
+    if ((t & 31) == 0) red[t >> 5] = sq;
+    __syncthreads();
+    const float total = red[0] + red[1] + red[2] + red[3];
+    const float scaled = x * rsqrtf(total / kHeadDim + a.eps) * (is_q ? a.qk_scale : 1.f);
+    float out = scaled;
+    if (a.inv) {
+        y[t] = scaled;
+        __syncthreads();
+        const float f = static_cast<float>(mt.x) * a.inv[t & 63];
+        const float c = cosf(f), s = sinf(f);
+        out = t < 64 ? scaled * c - y[t + 64] * s : scaled * c + y[t - 64] * s;
+    }
+    if (is_q) {
+        a.q_out[at] = B(out);
+        return;
+    }
+    int page = mt.x >> 6;
+    if (a.wrap > 0) page %= a.wrap;
+    const unsigned pg = a.tables[static_cast<long long>(mt.y) * a.table_ld + page];
+    const long long base = (static_cast<long long>(kvh) * a.count + pg) * (64 * kHeadDim);
+    const int slot = mt.x & 63;
+    a.kpool[base + kv_k_at(slot, t)] = B(out);
+    a.vpool[base + kv_v_at(slot, t)] = a.v[at];
+}
+
 // The head's tanh softcap in place: cap * tanh(x / cap).
 extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_softcap(B* x, long long n, float cap) {
     const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;

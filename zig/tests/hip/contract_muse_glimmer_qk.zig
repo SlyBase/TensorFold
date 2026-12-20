@@ -14,6 +14,9 @@ const rows = core.contract.rows;
 /// The global layers' positions in this test end near this one.
 const nope_top: usize = 8192;
 const heads = m.q_heads + m.kv_heads;
+/// A sliding layer's ring of pages in the qk_kv test, and a page's elements (64 positions x 128).
+const kv_wrap = 48;
+const page_elems = hip.mg_attention.page_elems;
 const why = "a head's 128 squares: the bf16 output hides bf16 sums; fp16 overflowing on 255-sized integers is shown";
 
 /// One square, five shuffles and the four waves' partials.
@@ -31,6 +34,13 @@ pub const Qk = struct {
     rope: bool,
     /// A planted control: the launch told one row fewer than the outputs hold.
     short: bool = false,
+    /// tf_mg_qk_kv: K/V into fragment-order pages (48-page ring with RoPE), K gathered for gates, V checked.
+    kv: bool = false,
+    /// Per row: its physical page, the table width and the pages in the pool.
+    page: []u32 = &.{},
+    table_ld: usize = 0,
+    pages: u32 = 0,
+    vbits: []u16 = &.{},
     profile: Profile,
     arena: std.heap.ArenaAllocator,
     shape: c.Shape = undefined,
@@ -42,7 +52,7 @@ pub const Qk = struct {
     /// Each output's working scale: |y_t c| + |y_partner s| (y alone without RoPE), and |y_t| + |y_partner|.
     work: []f64 = &.{},
     span: []f64 = &.{},
-    dev: struct { q: u64 = 0, k: u64 = 0, pos: u64 = 0, inv: u64 = 0, q_out: u64 = 0, k_out: u64 = 0 } = .{},
+    dev: struct { q: u64 = 0, k: u64 = 0, pos: u64 = 0, inv: u64 = 0, q_out: u64 = 0, k_out: u64 = 0, v: u64 = 0, meta: u64 = 0, tables: u64 = 0, kpool: u64 = 0, vpool: u64 = 0 } = .{},
 
     pub fn init(a: std.mem.Allocator, r: *const hip.Runtime, s: hip.Stream, ops: *const mg.Ops, rope: bool, profile: Profile) Qk {
         return .{ .rig = .{ .a = a, .r = r, .s = s }, .ops = ops, .rope = rope, .profile = profile, .arena = .init(a), .inv = m.inverse() };
@@ -55,7 +65,7 @@ pub const Qk = struct {
 
     fn spec(p: *const Qk) c.Spec {
         return .{
-            .name = if (p.short) "hip Muse Glimmer control: qk launched a row short" else if (p.rope) "hip Muse Glimmer qk sliding (RoPE)" else "hip Muse Glimmer qk global (NoPE)",
+            .name = if (p.kv) (if (p.short) "hip Muse Glimmer control: qk_kv launched a row short" else if (p.rope) "hip Muse Glimmer qk_kv sliding (RoPE, ring pages)" else "hip Muse Glimmer qk_kv global (NoPE, pages)") else if (p.short) "hip Muse Glimmer control: qk launched a row short" else if (p.rope) "hip Muse Glimmer qk sliding (RoPE)" else "hip Muse Glimmer qk global (NoPE)",
             .accum = .f32,
             .depth = depth,
             .ops = 12,
@@ -113,11 +123,91 @@ pub const Qk = struct {
         p.dev.inv = if (p.rope) try p.rig.input(std.mem.sliceAsBytes(&p.inv)) else 0;
         p.dev.q_out = try p.rig.output(qb.len * 2);
         p.dev.k_out = try p.rig.output(kb.len * 2);
+        if (p.kv) try p.pages_(a, rng, streams, kb.len);
         return true;
     }
 
+    /// The paged pool: each (stream, page index) a distinct physical page, tables over every index the rows reach.
+    fn pages_(p: *Qk, a: std.mem.Allocator, rng: std.Random, streams: usize, vlen: usize) !void {
+        const wrap: u32 = if (p.rope) kv_wrap else 0;
+        var top: usize = 0;
+        for (p.pos) |pos| top = @max(top, @as(usize, @intCast(pos)) >> 6);
+        p.table_ld = if (wrap > 0) wrap else top + 1;
+        const tables = try a.alloc(u32, streams * p.table_ld);
+        @memset(tables, std.math.maxInt(u32));
+        const meta = try a.alloc(i32, 2 * p.pos.len);
+        p.page = try a.alloc(u32, p.pos.len);
+        p.pages = 0;
+        for (p.pos, 0..) |pos, r| {
+            const st = r % streams;
+            var idx: usize = @as(usize, @intCast(pos)) >> 6;
+            if (wrap > 0) idx %= wrap;
+            const at = st * p.table_ld + idx;
+            if (tables[at] == std.math.maxInt(u32)) {
+                tables[at] = p.pages;
+                p.pages += 1;
+            }
+            p.page[r] = tables[at];
+            meta[2 * r] = pos;
+            meta[2 * r + 1] = @intCast(st);
+        }
+        for (tables) |*t| if (t.* == std.math.maxInt(u32)) {
+            t.* = 0;
+        };
+        p.vbits = try a.alloc(u16, vlen);
+        m.randomBf16(rng, p.vbits, 2);
+        const pool = @as(usize, m.kv_heads) * p.pages * page_elems * 2;
+        p.dev.v = try p.rig.input(std.mem.sliceAsBytes(p.vbits));
+        p.dev.meta = try p.rig.input(std.mem.sliceAsBytes(meta));
+        p.dev.tables = try p.rig.input(std.mem.sliceAsBytes(tables));
+        p.dev.kpool = try p.rig.scratch(pool);
+        p.dev.vpool = try p.rig.scratch(pool);
+    }
+
+    /// K rows gathered out of fragment-order pages into k_out's layout; every V element compared with input bits.
+    fn gatherKv(p: *Qk) !void {
+        const R = p.shape.rows;
+        const pool = @as(usize, m.kv_heads) * p.pages * page_elems;
+        const kgot = std.mem.bytesAsSlice(u16, try p.rig.bytes(p.dev.kpool, pool * 2));
+        const kbuf = try p.rig.a.alloc(u16, R * m.kv_heads * m.head);
+        defer p.rig.a.free(kbuf);
+        for (0..R) |r| for (0..m.kv_heads) |h| {
+            const base = (h * p.pages + p.page[r]) * page_elems;
+            const slot: usize = @as(usize, @intCast(p.pos[r])) & 63;
+            for (0..m.head) |d| kbuf[(r * m.kv_heads + h) * m.head + d] = kgot[base + hip.mg_attention.kAt(slot, d)];
+        };
+        try p.rig.put(p.dev.k_out, std.mem.sliceAsBytes(kbuf));
+        const vgot = std.mem.bytesAsSlice(u16, try p.rig.bytes(p.dev.vpool, pool * 2));
+        for (0..R) |r| for (0..m.kv_heads) |h| {
+            const base = (h * p.pages + p.page[r]) * page_elems;
+            const slot: usize = @as(usize, @intCast(p.pos[r])) & 63;
+            for (0..m.head) |d| if (vgot[base + hip.mg_attention.vAt(slot, d)] != p.vbits[(r * m.kv_heads + h) * m.head + d]) return error.QkKvValueMismatch;
+        };
+    }
+
     pub fn run(p: *Qk) !void {
-        try p.ops.qk(p.rig.s, p.dev.q, p.dev.k, p.dev.pos, p.dev.inv, m.qk_scale, m.rms_eps, p.dev.q_out, p.dev.k_out, p.shape.rows - @intFromBool(p.short and p.shape.rows > 1));
+        const launched = p.shape.rows - @intFromBool(p.short and p.shape.rows > 1);
+        if (p.kv) {
+            try p.ops.qkKv(p.rig.s, .{
+                .q = p.dev.q,
+                .k = p.dev.k,
+                .v = p.dev.v,
+                .meta = p.dev.meta,
+                .inv = p.dev.inv,
+                .q_out = p.dev.q_out,
+                .tables = p.dev.tables,
+                .kpool = p.dev.kpool,
+                .vpool = p.dev.vpool,
+                .qk_scale = m.qk_scale,
+                .eps = m.rms_eps,
+                .table_ld = @intCast(p.table_ld),
+                .wrap = if (p.rope) kv_wrap else 0,
+                .count = p.pages,
+            }, launched);
+            if (!p.short) try p.gatherKv();
+            return p.rig.s.synchronize();
+        }
+        try p.ops.qk(p.rig.s, p.dev.q, p.dev.k, p.dev.pos, p.dev.inv, m.qk_scale, m.rms_eps, p.dev.q_out, p.dev.k_out, launched);
         try p.rig.s.synchronize();
     }
 

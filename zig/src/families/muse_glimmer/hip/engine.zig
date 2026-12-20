@@ -271,7 +271,31 @@ pub const Engine = struct {
         }
     }
 
-    /// K/V into the pages, then prefill (a prompt chunk) or decode/verify and merge, times sigmoid(gate) into `att`.
+    /// QK norms and RoPE: q into `qn`, k and v into layer `li`'s bf16 pages in attention's fragment order.
+    fn qkKv(e: *Engine, li: usize, inv: u64, rows: usize) !void {
+        const d = e.scratch;
+        const kind = kv.kindOf(li);
+        const pool = e.kv.pool(li);
+        const cfg = &e.w.config;
+        try e.ops.qkKv(e.stream, .{
+            .q = d.q,
+            .k = d.k,
+            .v = d.v,
+            .meta = d.meta,
+            .inv = inv,
+            .q_out = d.qn,
+            .tables = e.kv.table(kind),
+            .kpool = pool.k,
+            .vpool = pool.v,
+            .qk_scale = cfg.qk_scale_factor,
+            .eps = cfg.rms_norm_eps,
+            .table_ld = @intCast(e.kv.plan.ld(kind)),
+            .wrap = @intCast(pool.wrap),
+            .count = pool.count,
+        }, rows);
+    }
+
+    /// Prefill or decode/verify and merge over the pages (writing K/V first only for non-bf16 caches).
     fn attend(e: *Engine, li: usize, segments: []const Segment, rows: usize, prompt: bool) !void {
         const d = e.scratch;
         const s = e.stream.handle;
@@ -281,7 +305,7 @@ pub const Engine = struct {
         const ld = e.kv.plan.ld(kind);
         const window = kv.windowOf(kind);
         const rows32: u32 = @intCast(rows);
-        try attn.kvWrite(&e.launcher, pool, .{ .k = d.k, .v = d.v, .meta = d.meta, .tables = table, .table_ld = ld, .rows = rows32 }, s);
+        if (pool.cache != .bf16) try attn.kvWrite(&e.launcher, pool, .{ .k = d.k, .v = d.v, .meta = d.meta, .tables = table, .table_ld = ld, .rows = rows32 }, s);
         if (prompt) {
             const seg = segments[0];
             const row = table + seg.slot * ld * 4;
@@ -332,7 +356,10 @@ pub const Engine = struct {
         try e.ops.rms(s, d.h, e.w.layers[0].input_norm, d.x, rows, hidden, cfg.rms_norm_eps);
         for (e.w.layers, 0..) |l, li| {
             try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16, prompt);
-            try e.ops.qk(s, d.q, d.k, d.pos, if (l.sliding) e.w.inv else 0, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, d.k, rows);
+            const inv = if (l.sliding) e.w.inv else 0;
+            if (e.kv.pool(li).cache == .bf16) {
+                try e.qkKv(li, inv, rows);
+            } else try e.ops.qk(s, d.q, d.k, d.pos, inv, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, d.k, rows);
             try e.attend(li, segments, rows, prompt);
             try e.project(d.att, &.{l.o.part(d.o)}, c.q_width, rows, .bf16, prompt);
             try e.ops.postAddRms(s, d.o, d.h, l.post_attn_norm, cfg.post_norm_eps, l.pre_ffn_norm, cfg.rms_norm_eps, d.x, rows, hidden);

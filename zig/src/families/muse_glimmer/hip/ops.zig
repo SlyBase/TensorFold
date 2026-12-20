@@ -26,12 +26,36 @@ pub const Proj = struct {
 /// The embedding as stored, for the row gather: codes (vocab, k / 2), E4M3 scales (vocab, k / 16), the global scale.
 pub const Table = struct { codes: u64, scales: u64, global: f32, k: usize };
 
+/// tf_mg_qk_kv's launch argument (text.hip QkKvArgs).
+pub const QkKvArgs = extern struct {
+    q: u64,
+    k: u64,
+    v: u64,
+    meta: u64,
+    inv: u64,
+    q_out: u64,
+    tables: u64,
+    kpool: u64,
+    vpool: u64,
+    qk_scale: f32,
+    eps: f32,
+    table_ld: c_int,
+    wrap: c_int,
+    count: u32,
+    pad: c_int = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(QkKvArgs) == 96);
+}
+
 pub const Ops = struct {
     module: hip.Module,
     embed_norm: Function,
     rms_fn: Function,
     post_add: Function,
     qk_fn: Function,
+    qk_kv_fn: Function,
     softcap_fn: Function,
 
     pub fn load(r: *hip.Runtime, device: c_int) !Ops {
@@ -46,6 +70,7 @@ pub const Ops = struct {
             .rms_fn = try module.function("tf_mg_rms"),
             .post_add = try module.function("tf_mg_post_add_rms"),
             .qk_fn = try module.function("tf_mg_qk"),
+            .qk_kv_fn = try module.function("tf_mg_qk_kv"),
             .softcap_fn = try module.function("tf_mg_softcap"),
         };
     }
@@ -85,6 +110,12 @@ pub const Ops = struct {
     /// Per-head QK norms and RoPE where `inv` is set: the q rows into `q_out`, the k rows into `k_out` (may be `k`).
     pub fn qk(o: *const Ops, s: Stream, q: u64, k: u64, pos: u64, inv: u64, qk_scale: f32, eps: f32, q_out: u64, k_out: u64, rows: usize) !void {
         try go(o.qk_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{ q, k, pos, inv, qk_scale, eps, q_out, k_out });
+    }
+
+    /// `qk` with the normed k rows and the v rows written into the bf16 KV pages (tf_mg_kv_write_bf16's layout).
+    pub fn qkKv(o: *const Ops, s: Stream, a: QkKvArgs, rows: usize) !void {
+        if (rows == 0 or a.count == 0 or a.table_ld <= 0 or a.meta % 8 != 0 or a.tables % 4 != 0) return error.Invalid;
+        try go(o.qk_kv_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{a});
     }
 
     pub fn softcap(o: *const Ops, s: Stream, x: u64, n: usize, cap: f32) !void {

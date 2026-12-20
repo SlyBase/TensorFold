@@ -14,33 +14,46 @@ const g = core.contract.gates;
 const Set = struct {
     norms: [std.enums.values(norm.Which).len]norm.Norm = undefined,
     qks: [2]qk.Qk = undefined,
+    qk_kvs: [2]qk.Qk = undefined,
     short: qk.Qk = undefined,
+    short_kv: qk.Qk = undefined,
     softcap: point.Softcap = undefined,
 
     fn init(t: *Set, a: std.mem.Allocator, r: *const hip.Runtime, s: hip.Stream, ops: *const Ops, profile: Profile) void {
         for (&t.norms, std.enums.values(norm.Which)) |*x, w| x.* = .init(a, r, s, ops, w, profile);
         for (&t.qks, [_]bool{ true, false }) |*x, rope| x.* = .init(a, r, s, ops, rope, profile);
+        for (&t.qk_kvs, [_]bool{ true, false }) |*x, rope| {
+            x.* = .init(a, r, s, ops, rope, profile);
+            x.kv = true;
+        }
         t.short = .init(a, r, s, ops, true, profile);
         t.short.short = true;
+        t.short_kv = .init(a, r, s, ops, true, profile);
+        t.short_kv.short = true;
+        t.short_kv.kv = true;
         t.softcap = .init(a, r, s, ops, profile);
     }
 
     fn deinit(t: *Set) void {
         for (&t.norms) |*x| x.deinit();
         for (&t.qks) |*x| x.deinit();
+        for (&t.qk_kvs) |*x| x.deinit();
         t.short.deinit();
+        t.short_kv.deinit();
         t.softcap.deinit();
     }
 
     fn list(t: *Set, a: std.mem.Allocator, out: *std.ArrayList(g.Kernel)) !void {
         for (&t.norms) |*x| try out.append(a, x.kernel());
         for (&t.qks) |*x| try out.append(a, x.kernel());
+        for (&t.qk_kvs) |*x| try out.append(a, x.kernel());
         try out.append(a, t.softcap.kernel());
         try out.append(a, t.short.kernel());
+        try out.append(a, t.short_kv.kernel());
     }
 };
 
-/// Every Muse Glimmer text kernel at the served shapes (smoke: the decode ones), then the planted control.
+/// Every Muse Glimmer text kernel at the served shapes (smoke: the decode ones), then the planted controls.
 pub fn run(a: std.mem.Allocator, _: std.Io, profile: Profile) anyerror!g.Tally {
     var r = try hip.Runtime.open();
     defer r.close();

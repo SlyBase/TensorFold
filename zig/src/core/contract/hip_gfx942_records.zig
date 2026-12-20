@@ -80,12 +80,18 @@ const nv4_rows = [_]Row{
     .{ .symbol = "tf_nv4_pack", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
 };
 
+// Group 29 (muse_glimmer/text.hip) launches after the pinned TSV, measured the same way.
+const mg_text_rows = [_]Row{
+    .{ .symbol = "tf_mg_qk_kv", .usage = .{ .vgprs = 24, .sgprs = 43, .lds = 528, .private = 0, .wave = 64, .bound = 128 }, .agprs = 0 },
+};
+
 pub fn find(symbol: []const u8) ?*const Row {
     for (&rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     for (&affine_traps) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     for (&muse_glimmer_vision) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     for (&nv4_rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     for (&mg_prefill_traps) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+    for (&mg_text_rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     return null;
 }
 
