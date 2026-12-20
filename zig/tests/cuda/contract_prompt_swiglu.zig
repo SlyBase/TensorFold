@@ -1,4 +1,4 @@
-//! prompt_lean's gate/up SwiGLU pair: byte-equal to two lean products then tf_q35_mlp_act, with planted controls.
+//! prompt_lean's gate/up SwiGLU pairs: byte-equal to two lean products then tf_q35_mlp_act or tf_swiglu_rows.
 const std = @import("std");
 const cuda = @import("cuda");
 const core = @import("core");
@@ -24,10 +24,28 @@ const counted = [_]c.Shape{ .{ .rows = 2048, .n = 17408, .k = 5120 }, .{ .rows =
 /// Every bf16 bit pattern as a gate value (row r's gate is r's pattern), against 128 up values a row.
 const sweep_shape = [_]c.Shape{.{ .rows = 65536, .n = 128, .k = 64 }};
 
+/// The rows pair's: Muse Glimmer's gate|up at 512 and 4096 rows, a partial row tile, and the pair's small shapes.
+const rows_served = [_]c.Shape{
+    .{ .rows = 512, .n = 19968, .k = 6656 }, .{ .rows = 4096, .n = 19968, .k = 6656 },
+    .{ .rows = 129, .n = 19968, .k = 6656 }, .{ .rows = 1, .n = 128, .k = 64 },
+    .{ .rows = 17, .n = 256, .k = 1088 },    .{ .rows = 300, .n = 384, .k = 576 },
+};
+
 const rule = "every output byte equals two prompt_lean products, then tf_q35_mlp_act, on the same rows and weights";
+const rows_rule = "every output byte equals two prompt_lean products, then tf_swiglu_rows, on the same rows and weights";
 
 /// What a registration plants or covers: the served launch, a device row count, every gate value, or a control.
 const Form = enum { served, device_rows, sweep, swapped, gate_ulp };
+/// The rows pair passes no device row count (swigluRows' P is 0).
+const rows_forms = [_]Form{ .served, .sweep, .swapped, .gate_ulp };
+
+const names = std.enums.EnumArray(Form, [2][]const u8).init(.{
+    .served = .{ "cuda prompt16 FP4 lean SwiGLU pair", "cuda prompt16 FP4 lean SwiGLU rows" },
+    .device_rows = .{ "cuda prompt16 FP4 lean SwiGLU pair, device row count", "" },
+    .sweep = .{ "cuda prompt16 FP4 lean SwiGLU pair, every bf16 gate value", "cuda prompt16 FP4 lean SwiGLU rows, every bf16 gate value" },
+    .swapped = .{ "control: lean SwiGLU pair with gate and up swapped", "control: lean SwiGLU rows with gate and up swapped" },
+    .gate_ulp = .{ "control: lean SwiGLU pair with the gate's scale one fp32 ulp up", "control: lean SwiGLU rows with the gate's scale one fp32 ulp up" },
+});
 
 /// One FP4 weight's host fixture: e2m1 codes, e4m3 block scales, packed as the loader packs them.
 const Weight = struct {
@@ -70,6 +88,7 @@ pub const Product = struct {
     prompt: *const nvfp4.Prompt,
     act: cuda.Function,
     form: Form = .served,
+    rows_act: ?cuda.act_rows.ActRows = null, // set: the rows pair (LEAN_SWIGLU_ROWS) against tf_swiglu_rows
     gate: cuda.qmmf.Weight = undefined,
     up: cuda.qmmf.Weight = undefined,
     x: u64 = 0,
@@ -81,30 +100,29 @@ pub const Product = struct {
     base: [3]u64 = .{ 0, 0, 0 }, // the separate path's gate, up and act
 
     pub fn kernel(self: *Product) g.Kernel {
-        const name = switch (self.form) {
-            .served => "cuda prompt16 FP4 lean SwiGLU pair",
-            .device_rows => "cuda prompt16 FP4 lean SwiGLU pair, device row count",
-            .sweep => "cuda prompt16 FP4 lean SwiGLU pair, every bf16 gate value",
-            .swapped => "control: lean SwiGLU pair with gate and up swapped",
-            .gate_ulp => "control: lean SwiGLU pair with the gate's scale one fp32 ulp up",
-        };
+        const rows = self.rows_act != null;
         const control = self.form == .swapped or self.form == .gate_ulp;
+        const replaces = if (rows) "two prompt_lean products, then tf_swiglu_rows" else "two prompt_lean products, then tf_q35_mlp_act";
         return .{ .spec = .{
-            .name = name,
+            .name = names.get(self.form)[@intFromBool(rows)],
             .accum = .none,
             .depth = noSums,
             .out = .raw,
-            .replaces = if (control) null else "two prompt_lean products, then tf_q35_mlp_act",
-            .nan = .{ .stated = rule },
+            .replaces = if (control) null else replaces,
+            .nan = .{ .stated = self.stated() },
             .served = switch (self.form) {
                 .sweep => &sweep_shape,
                 .device_rows => &counted,
-                else => &served,
+                else => if (rows) &rows_served else &served,
             },
         }, .ctx = self, .vt = &vt, .control = if (control) .shapes else null };
     }
 
     const vt = g.hooks(Product);
+
+    fn stated(self: *const Product) []const u8 {
+        return if (self.rows_act != null) rows_rule else rule;
+    }
 
     pub fn deinit(self: *Product) void {
         self.rig.deinit();
@@ -165,7 +183,9 @@ pub const Product = struct {
         var up = self.up;
         if (self.form == .swapped) std.mem.swap(cuda.qmmf.Weight, &gate, &up);
         if (self.form == .gate_ulp) gate.scale = std.math.nextAfter(f32, gate.scale, std.math.inf(f32));
-        try self.prompt.swiglu(self.rig.s, self.x, self.k, self.rows, gate, up, self.out, self.rows_at);
+        if (self.rows_act != null) {
+            try self.prompt.swigluRows(self.rig.s, self.x, self.k, self.rows, gate, up, self.out);
+        } else try self.prompt.swiglu(self.rig.s, self.x, self.k, self.rows, gate, up, self.out, self.rows_at);
         try self.rig.s.synchronize();
     }
 
@@ -181,7 +201,10 @@ pub const Product = struct {
         try self.prompt.matmulTile(s, self.x, self.k, self.rows, self.up, self.base[1], .bf16, .lean);
         const act: cuda.DeviceBuffer = .{ .d = self.rig.gpu.d, .ptr = self.base[2], .len = self.rows * self.n * 2 };
         try act.fill8(0xff, s.handle); // as rig.output() poisons: rows past a device count stay unwritten in both
-        try self.activate(self.base[0], self.base[1], self.base[2], self.rows_at);
+        if (self.rows_act) |*rows| {
+            const n = self.n;
+            try rows.swiglu(s, self.base[0], n, self.base[1], n, self.base[2], null, self.rows, n);
+        } else try self.activate(self.base[0], self.base[1], self.base[2], self.rows_at);
     }
 
     pub fn activate(self: *Product, gate: u64, up: u64, out: u64, rows_at: u64) !void {
@@ -202,7 +225,7 @@ pub const Product = struct {
         const got = try self.rig.gpu.gpa.dupe(u8, try self.rig.outputBytes());
         defer self.rig.gpu.gpa.free(got);
         const want = try self.replaced();
-        return if (std.mem.eql(u8, got, want)) null else rule;
+        return if (std.mem.eql(u8, got, want)) null else self.stated();
     }
 
     pub fn count(self: *Product) usize {
@@ -223,22 +246,30 @@ pub const Product = struct {
     }
 };
 
-/// The act kernel's module (qwen35) and the registrations over one prompt module.
+/// The act kernels' modules (qwen35, act_rows) and the registrations over one prompt module: the pair's, then rows'.
 pub const Registrations = struct {
     mod: cuda.Module,
-    items: [5]Product,
+    rows: cuda.act_rows.ActRows,
+    items: [std.enums.values(Form).len + rows_forms.len]Product,
 
     pub fn init(gpu: gpu_check.Gpu, s: cuda.Stream, prompt: *const nvfp4.Prompt) !Registrations {
         var mod = try cuda.Module.load(gpu.d, cuda.kernels.qwen35);
         errdefer mod.unload();
+        var rows = try cuda.act_rows.ActRows.load(gpu.d);
+        errdefer rows.unload();
         const act = try mod.function("tf_q35_mlp_act");
-        var r: Registrations = .{ .mod = mod, .items = undefined };
-        for (&r.items, std.enums.values(Form)) |*p, form| p.* = .{ .rig = .{ .gpu = gpu, .s = s }, .prompt = prompt, .act = act, .form = form };
+        var r: Registrations = .{ .mod = mod, .rows = rows, .items = undefined };
+        const pair = std.enums.values(Form);
+        for (r.items[0..pair.len], pair) |*p, form| p.* = .{ .rig = .{ .gpu = gpu, .s = s }, .prompt = prompt, .act = act, .form = form };
+        for (r.items[pair.len..], rows_forms) |*p, form| {
+            p.* = .{ .rig = .{ .gpu = gpu, .s = s }, .prompt = prompt, .act = act, .form = form, .rows_act = rows };
+        }
         return r;
     }
 
     pub fn deinit(self: *Registrations) void {
         for (&self.items) |*p| p.deinit();
+        self.rows.unload();
         self.mod.unload();
     }
 
