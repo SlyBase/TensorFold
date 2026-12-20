@@ -24,9 +24,17 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     });
 }
 
-/// The family's CPU tests (inert kernels) under `test` and their own step.
-pub fn host(b: *std.Build, family: *Module, test_step: *std.Build.Step) void {
+/// The family's CPU tests (inert kernels) under `test`, and the device logits check against a PyTorch reference.
+pub fn tests(b: *std.Build, family: *Module, device: *Module, hip: *Module, test_step: *std.Build.Step) void {
     const run = b.addRunArtifact(b.addTest(.{ .root_module = family }));
     test_step.dependOn(&run.step);
     b.step("test-muse-glimmer-hip-host", "Muse Glimmer HIP cache layout, split plans, rope table and refusals on the CPU").dependOn(&run.step);
+    const parity = b.addTest(.{ .name = "tf-muse-glimmer-hip-parity-test", .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/hip/muse_glimmer_parity_test.zig"),
+        .target = device.resolved_target.?,
+        .optimize = .ReleaseSafe,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "hip", .module = hip }, .{ .name = "core", .module = hip.import_table.get("core").? }, .{ .name = "muse_glimmer", .module = device } },
+    }), .filters = &.{"muse_glimmer HIP parity:"} });
+    b.step("build-muse-glimmer-hip-parity-test", "Build the teacher-forced logits check against a PyTorch reference").dependOn(&b.addInstallArtifact(parity, .{}).step);
 }
