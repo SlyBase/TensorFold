@@ -15,6 +15,7 @@
 #include "quant/mlx_decoder.hpp"
 #include "quant/tfq6_moe_impl.hpp"
 #include "tiles/wmma12_affine.hpp"
+#include "muse_glimmer/nvfp4_prefill.hpp"
 
 __device__ __forceinline__ float tf_ctl_x(const uint16_t* x, int64_t i) {
     return __uint_as_float(static_cast<uint32_t>(x[i]) << 16);
@@ -469,3 +470,43 @@ extern "C" __global__ __launch_bounds__(512) void tf_ctl_mg_merge_drop_last(mg_a
 extern "C" __global__ __launch_bounds__(256) void tf_ctl_mg_kv_write_plain_v(mg_attn::KvWriteArgs a) {
     mg_attn::kv_write<TfCtlMgPlainV>(a);
 }
+
+// Muse Glimmer's NVFP4 prompt products (muse_glimmer/nvfp4_prefill.hpp), each with one fault of the served tile.
+namespace mg_pre_ctl {
+struct Unordered : mg_pre::Exact {
+    static constexpr bool ordered = false;
+};
+struct ShortTail : mg_pre::Exact {
+    static constexpr bool full_tail = false;
+};
+struct Bf16Sums : mg_pre::Exact {
+    static constexpr bool fp32_sums = false;
+};
+struct DropNan : mg_pre::Exact {
+    static constexpr bool keep_nan = false;
+};
+struct Unrounded : mg_pre::Exact {
+    static constexpr bool round_gu = false;
+};
+}  // namespace mg_pre_ctl
+
+#if TF_DEVICE_WMMA_GFX12
+#define TF_CTL_MG_PRE(name, PAIR, F8, Fault) \
+    extern "C" __global__ __launch_bounds__(mg_pre::THREADS) void name(mg_pre::Args a) { mg_pre::gemm<PAIR, F8, Fault>(a); }
+#else
+#define TF_CTL_MG_PRE(name, PAIR, F8, Fault) \
+    extern "C" __global__ __launch_bounds__(mg_pre::THREADS) void name(mg_pre::Args) {}
+#endif
+
+// Gate 3: the K loop without its LDS barriers, so a wave reads a step another wave has not staged.
+TF_CTL_MG_PRE(tf_ctl_mg_pre_unordered, false, false, mg_pre_ctl::Unordered)
+// Gate 3: the last K step left out; the exact SwiGLU and the FP8 product alike.
+TF_CTL_MG_PRE(tf_ctl_mg_pre_short_tail, false, false, mg_pre_ctl::ShortTail)
+TF_CTL_MG_PRE(tf_ctl_mg_pre_swiglu_short_tail, true, false, mg_pre_ctl::ShortTail)
+TF_CTL_MG_PRE(tf_ctl_mg_pre_fp8_short_tail, false, true, mg_pre_ctl::ShortTail)
+// Gate 4: the accumulators rounded to bf16 after every K step.
+TF_CTL_MG_PRE(tf_ctl_mg_pre_bf16_sums, false, false, mg_pre_ctl::Bf16Sums)
+// Gate 1: a NaN product stored as 0.
+TF_CTL_MG_PRE(tf_ctl_mg_pre_drop_nan, false, false, mg_pre_ctl::DropNan)
+// Gate 3 against gemm_bf16 then tf_silu_mul: silu on the unrounded gate product.
+TF_CTL_MG_PRE(tf_ctl_mg_pre_swiglu_unrounded, true, false, mg_pre_ctl::Unrounded)

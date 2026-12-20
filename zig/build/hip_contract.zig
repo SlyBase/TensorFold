@@ -58,6 +58,14 @@ pub fn steps(b: *std.Build, o: Options) void {
     }), .filters = &.{"index select oracle:"} }));
     o.test_step.dependOn(&index_host.step);
     b.step("test-flashnext-index-contract-hip-host", "The index select contract's oracle on tie and order fixtures without a GPU").dependOn(&index_host.step);
+    const mg_prefill_host = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/hip/contract_mg_prefill_ref.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .imports = &.{.{ .name = "core", .module = o.host.import_table.get("core").? }},
+    }) }));
+    o.test_step.dependOn(&mg_prefill_host.step);
+    b.step("test-mg-prefill-contract-host", "Muse Glimmer prompt products' records, plan and stress inputs without a GPU").dependOn(&mg_prefill_host.step);
     const lighton_ref = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/hip/contract_lighton_ref_test.zig"),
         .target = b.graph.host,

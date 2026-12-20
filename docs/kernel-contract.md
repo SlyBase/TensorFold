@@ -617,6 +617,21 @@ same GPU buffers for both split and single globals; `block` is checked against f
 `16 + K/16 + 1`, a two-stage exact-FP32 stress witness across sequential/pairwise/strided orders, and one planted
 control per kernel swapping the gate/up global scales (`shapes`).
 
+HIP also checks Muse Glimmer's NVFP4 prompt products on gfx12 (`muse_glimmer/nvfp4_prefill.hip`, launches in
+`hip/launches/mg_prefill.zig`, `contract_mg_prefill*.zig`, records in `hip_records_mg_prefill.zig`;
+`tf-hip-kernel-contract image mg_prefill`). The exact arm (`tf_mg_pre_gemm_bf16`) runs in the checkpoint's layout and
+in the decode lane's 2304-byte records, fp32 and bf16 out, at 1 to 4 projections a launch (q|k|v|gate's 16:1:1:16
+split cut to 512/128/128/512), o's and down's K (6656, 19968), rows past a 256-row block and a band of four, and
+M = 8192, each against float64 with depth K. `tf_mg_pre_swiglu_bf16` is held to float64 within a bound derived from
+its rounding points (bf16 g and u, fp32 silu, bf16 silu, the bf16 product), and separately bit-equal to
+`tf_mg_pre_gemm_bf16` then `tf_silu_mul`. The opt-in FP8 arm (`tf_mg_pre_quant_rows` with `tf_mg_pre_gemm_fp8` and
+`tf_mg_pre_swiglu_fp8`) is lossy, so its gates hold it to float64 of its own e4m3 operands (the row scale and the
+weights' power-of-two fold replayed on the host), not to the exact arm; its fidelity is the KL gate's. Stress sums
+mirror K in reverse with one residual term, and SwiGLU's gate falls first, so a bf16 replay overshoots where silu
+cannot hide it. Seven controls (`contract_controls.hip`): no LDS barriers, no last K step (gemm, SwiGLU and FP8),
+bf16 sums between K steps (`sums`), NaN stored as 0 (`nonfinite`), and silu on the unrounded gate (against the
+unfused bytes). Gate 5 holds the five symbols on gfx1201; the other chips keep empty bodies.
+
 HIP also checks EXL3's projections for decode rows (`exl3/exl3.hip`, CUDA's `exl3_block/linear.cu`): `tf_exl3_rot_in`
 (bf16 rows times suh, rotated by 128 and rounded to fp16) and `tf_exl3_linear` at 2, 3, 4, 5, 6 and 8 bits (mul1) on 4
 and 8 waves, each against float64 at deepseek_v41's indexer wk and Engram wkv (and its head at 8 bits) and the plan's

@@ -35,6 +35,7 @@ pub const Group = enum {
     muse_glimmer,
     muse_glimmer_vision,
     mg_attention,
+    mg_prefill,
 };
 pub const group_count = @typeInfo(Group).@"enum".field_names.len;
 

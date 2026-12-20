@@ -96,6 +96,9 @@ __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 struct Exact {
     static constexpr bool ordered = true;    // the K loop's barriers order LDS
     static constexpr bool full_tail = true;  // the last K step is summed
+    static constexpr bool fp32_sums = true;  // the accumulators stay fp32 between K steps
+    static constexpr bool keep_nan = true;   // a NaN product is stored as NaN
+    static constexpr bool round_gu = true;   // SwiGLU's gate and up products are rounded to bf16 first
 };
 
 template <class Fault>
@@ -264,6 +267,14 @@ __device__ __forceinline__ void gemm(const Args& a) {
                         for (int j = 0; j < TN; ++j) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av[i], bv[j], acc[i][j]);
                 }
             }
+            if constexpr (!Fault::fp32_sums) {
+#pragma unroll
+                for (int i = 0; i < TM; ++i)
+#pragma unroll
+                    for (int j = 0; j < TN; ++j)
+#pragma unroll
+                        for (int e = 0; e < 8; ++e) acc[i][j][e] = bf2f(f2bf(acc[i][j][e]));
+            }
             if (s + 1 < steps) stash(buf ^ 1, (d + 1) % PGR);
             lds_sync<Fault>();
         }
@@ -282,8 +293,8 @@ __device__ __forceinline__ void gemm(const Args& a) {
                     const int row = rbase + 16 * i + e;
                     if (row >= a.m) continue;
                     const float xr = F8 ? a.xsc[row] : 1.0f;
-                    const float g = bf2f(f2bf(acc[i][j][e] * fg * xr));
-                    const float u = bf2f(f2bf(acc[i][j + TN / 2][e] * fu * xr));
+                    float g = acc[i][j][e] * fg * xr, u = acc[i][j + TN / 2][e] * fu * xr;
+                    if constexpr (Fault::round_gu) g = bf2f(f2bf(g)), u = bf2f(f2bf(u));
                     y[static_cast<long long>(row) * a.seg[0].ldy + f] = f2bf(bf2f(f2bf(silu(g))) * u);
                 }
         }
@@ -298,7 +309,8 @@ __device__ __forceinline__ void gemm(const Args& a) {
                 for (int e = 0; e < 8; ++e) {
                     const int row = rbase + 16 * i + e;
                     if (row >= a.m) continue;
-                    const float v = acc[i][j][e] * fc * (F8 ? a.xsc[row] : 1.0f);
+                    float v = acc[i][j][e] * fc * (F8 ? a.xsc[row] : 1.0f);
+                    if constexpr (!Fault::keep_nan) v = v == v ? v : 0.0f;
                     const long long at = static_cast<long long>(row) * sg.ldy + col;
                     if (a.y_f32) static_cast<float*>(sg.y)[at] = v;
                     else static_cast<uint16_t*>(sg.y)[at] = f2bf(v);

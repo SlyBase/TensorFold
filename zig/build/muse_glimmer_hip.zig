@@ -17,8 +17,8 @@ pub fn ops(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
 }
 
-const kernel_paths = [_][]const u8{ "muse_glimmer/text.hip", "muse_glimmer/vision.hip", "muse_glimmer/attention.hip" };
-const kernel_strict = [_]bool{ true, true, false };
+const kernel_paths = [_][]const u8{ "muse_glimmer/text.hip", "muse_glimmer/vision.hip", "muse_glimmer/attention.hip", "muse_glimmer/nvfp4_prefill.hip" };
+const kernel_strict = [_]bool{ true, true, false, false };
 
 /// The family's kernel groups after the shared ones, in zig/src/hip/kernels.zig's Group order.
 pub fn groups(comptime Source: type) [kernel_paths.len]Source {
