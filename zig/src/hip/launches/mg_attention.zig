@@ -129,7 +129,7 @@ comptime {
     std.debug.assert(@offsetOf(KvWriteArgs, "ld") == 64 and @offsetOf(KvWriteArgs, "rows") == 80);
 }
 
-/// The BF16 and FP8 entry points; `served` is false off gfx12, whose bodies are empty, and every launch refuses.
+/// The BF16, FP8 and f8mm entry points; `served` is false off gfx12, whose bodies are empty, and every launch refuses.
 pub const Kernels = struct {
     prefill: Function,
     decode: Function,
@@ -140,6 +140,7 @@ pub const Kernels = struct {
     decode8: Function,
     verify8: Function,
     kv_write8: Function,
+    prefill_f8mm: Function,
     served: bool,
 
     pub fn load(m: Module) Error!Kernels {
@@ -153,6 +154,7 @@ pub const Kernels = struct {
             .decode8 = try m.function("tf_mg_attn_decode_fp8"),
             .verify8 = try m.function("tf_mg_attn_verify_fp8"),
             .kv_write8 = try m.function("tf_mg_kv_write_fp8"),
+            .prefill_f8mm = try m.function("tf_mg_attn_prefill_f8mm"),
             .served = if (caps.Caps.of(kernels.arch)) |c| c.matrix == .wmma12 else false,
         };
     }
@@ -303,6 +305,12 @@ pub fn prefill(l: *const Launcher, pool: Pool, c: Chunk, scale: f32, s: S) Error
     if (!l.mg_attention.served or !chunkOk(pool, c)) return invalid("mg_attention prefill");
     const k = l.mg_attention;
     try prefillWith(l, if (pool.cache == .fp8) k.prefill8 else k.prefill, pool, c, scale, s);
+}
+
+/// Opt-in lossy prefill over the FP8 cache with FP8 QK and PV products (Q and P at e4m3): needs the KL gate.
+pub fn prefillF8mm(l: *const Launcher, pool: Pool, c: Chunk, scale: f32, s: S) Error!void {
+    if (!l.mg_attention.served or pool.cache != .fp8 or !chunkOk(pool, c)) return invalid("mg_attention prefill_f8mm");
+    try prefillWith(l, l.mg_attention.prefill_f8mm, pool, c, scale, s);
 }
 
 /// `prefill` on another kernel of the same ABI (the contract's planted controls).

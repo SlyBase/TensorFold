@@ -16,7 +16,8 @@ pub const Path = enum { prefill, decode, verify };
 /// The launch of a path a planted control takes the place of: the attention kernel or the merge.
 pub const Slot = enum { attend, merge };
 pub const Plant = struct { symbol: [:0]const u8, slot: Slot, gate: g.Gate };
-pub const Case = struct { name: []const u8, path: Path, window: u32, gated: bool, cache: mg.Cache = .bf16, plant: ?Plant = null };
+/// f8mm: prefill over the FP8 cache with FP8 products (Q and P at e4m3), opt-in and lossy.
+pub const Case = struct { name: []const u8, path: Path, window: u32, gated: bool, cache: mg.Cache = .bf16, f8mm: bool = false, plant: ?Plant = null };
 
 /// Each path at full and 2,048-key windows on both caches, then the controls: each turns on one Exact fault.
 pub const cases = [_]Case{
@@ -30,6 +31,8 @@ pub const cases = [_]Case{
     .{ .name = "hip mg_attn verify then merge (window 2048)", .path = .verify, .window = 2048, .gated = false },
     .{ .name = "hip mg_attn prefill fp8 (full, gate)", .path = .prefill, .window = 0, .gated = true, .cache = .fp8 },
     .{ .name = "hip mg_attn prefill fp8 (window 2048)", .path = .prefill, .window = 2048, .gated = false, .cache = .fp8 },
+    .{ .name = "hip mg_attn prefill f8mm (full, gate)", .path = .prefill, .window = 0, .gated = true, .cache = .fp8, .f8mm = true },
+    .{ .name = "hip mg_attn prefill f8mm (window 2048)", .path = .prefill, .window = 2048, .gated = false, .cache = .fp8, .f8mm = true },
     .{ .name = "hip mg_attn decode fp8 then merge (full, gate)", .path = .decode, .window = 0, .gated = true, .cache = .fp8 },
     .{ .name = "hip mg_attn decode fp8 then merge (window 2048)", .path = .decode, .window = 2048, .gated = false, .cache = .fp8 },
     .{ .name = "hip mg_attn verify fp8 then merge (full, gate)", .path = .verify, .window = 0, .gated = true, .cache = .fp8 },
@@ -44,6 +47,7 @@ pub const cases = [_]Case{
     .{ .name = "control: mg_attn prefill fp8 keeps masked keys' V", .path = .prefill, .window = 0, .gated = true, .cache = .fp8, .plant = .{ .symbol = "tf_ctl_mg_prefill_fp8_keep_masked_v", .slot = .attend, .gate = .nonfinite } },
     .{ .name = "control: mg_attn decode fp8 drops each row's last tile", .path = .decode, .window = 2048, .gated = false, .cache = .fp8, .plant = .{ .symbol = "tf_ctl_mg_decode_fp8_drop_last_tile", .slot = .attend, .gate = .shapes } },
     .{ .name = "control: mg_attn verify fp8 keeps masked keys' V", .path = .verify, .window = 0, .gated = true, .cache = .fp8, .plant = .{ .symbol = "tf_ctl_mg_verify_fp8_keep_masked_v", .slot = .attend, .gate = .nonfinite } },
+    .{ .name = "control: mg_attn prefill f8mm drops P's e4m3 lift", .path = .prefill, .window = 0, .gated = false, .cache = .fp8, .f8mm = true, .plant = .{ .symbol = "tf_ctl_mg_prefill_f8mm_drop_p_scale", .slot = .attend, .gate = .shapes } },
 };
 
 /// Prompt chunks (rows from position k, n the query heads): from 0, after several pages, and across the window.
@@ -145,7 +149,7 @@ pub const Attn = struct {
         _ = self.arena.reset(.retain_capacity);
         const a = self.arena.allocator();
         const meta = if (p == .prefill) try ref.prefillRows(a, shape.rows, shape.k) else try ref.decodeRows(a, shape.rows, shape.n, shape.k);
-        self.f = try ref.build(a, meta, self.case.window, self.case.cache, self.case.gated, fill, seed);
+        self.f = try ref.build(a, meta, self.case.window, self.case.cache, self.case.f8mm, self.case.gated, fill, seed);
         const f = &self.f;
         self.allow = try a.alloc(f64, self.count());
         self.pool = if (f.cache == .bf16)
@@ -194,7 +198,10 @@ pub const Attn = struct {
         const st = self.rig.s.handle;
         const q8 = self.case.cache == .fp8;
         switch (self.case.path) {
-            .prefill => try mg.prefillWith(self.l, self.pick(.attend, if (q8) k.prefill8 else k.prefill), self.pool, self.chunk, ref.scale, st),
+            .prefill => {
+                const served_fn = if (self.case.f8mm) k.prefill_f8mm else if (q8) k.prefill8 else k.prefill;
+                try mg.prefillWith(self.l, self.pick(.attend, served_fn), self.pool, self.chunk, ref.scale, st);
+            },
             .decode => try mg.decodeWith(self.l, self.pick(.attend, if (q8) k.decode8 else k.decode), self.pool, self.rows, ref.scale, st),
             .verify => {
                 const f = self.pick(.attend, if (q8) k.verify8 else k.verify);
@@ -224,7 +231,7 @@ pub const Attn = struct {
         try ref.reference(self.rig.a, &self.f, want, mag, self.allow);
     }
 
-    /// Each output's derived allowance (bf16 P, fp32 scores and sums, the gate); exact sums on stress inputs.
+    /// Each output's derived allowance (bf16 or e4m3 P, fp32 scores and sums, the gate); exact sums on stress inputs.
     pub fn bounds(self: *Attn, want: []const f64, _: []const f64, allow: []f64) !void {
         if (self.f.fill == .stress) {
             for (want, allow) |w, *x| x.* = c.boundExact(spec(self.case), w);
@@ -293,7 +300,7 @@ pub const KvWrite = struct {
         _ = self.arena.reset(.retain_capacity);
         const a = self.arena.allocator();
         const meta = try ref.decodeRows(a, shape.rows, shape.n, shape.k);
-        const f = try ref.build(a, meta, if (shape.k >= 4096) 2048 else 0, .bf16, false, .random, seed);
+        const f = try ref.build(a, meta, if (shape.k >= 4096) 2048 else 0, .bf16, false, false, .random, seed);
         var prng = std.Random.DefaultPrng.init(seed ^ 0x6b76);
         const rng = prng.random();
         const n = meta.len * mg.kv_width;

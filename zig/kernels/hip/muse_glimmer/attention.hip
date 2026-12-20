@@ -1,6 +1,7 @@
 // Muse Glimmer GQA-16 attention entry points (muse_glimmer/attention.hpp); gfx12 only, other chips get empty bodies.
 
 #include "muse_glimmer/attention.hpp"
+#include "muse_glimmer/attention_f8mm.hpp"
 
 using namespace mg_attn;
 
@@ -48,5 +49,12 @@ extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_fp8(DecodeAr
 extern "C" __global__ __launch_bounds__(256) void tf_mg_kv_write_fp8(KvWriteArgs a) {
 #if TF_DEVICE_WMMA_GFX12
     kv_write_fp8<Exact>(a);
+#endif
+}
+
+// FP8 products over the FP8 cache (muse_glimmer/attention_f8mm.hpp): opt-in, lossy, needs the KL gate.
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_mg_attn_prefill_f8mm(PrefillArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    prefill_f8mm<ExactF8>(a);
 #endif
 }
