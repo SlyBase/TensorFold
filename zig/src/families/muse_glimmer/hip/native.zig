@@ -8,6 +8,7 @@ const eng = @import("engine.zig");
 const Hip = @import("lanes.zig").Hip;
 const max_images = @import("lanes.zig").max_images;
 const vision = @import("muse_glimmer_hip_vision");
+const mdraft = @import("draft.zig");
 
 pub const model_type = "muse_glimmer";
 pub const also_model_types: []const []const u8 = &.{"muse_glimmer_text"};
@@ -18,6 +19,8 @@ pub const prefill_step: u32 = 0;
 pub const slide_refusal = "--slide: Muse Glimmer on HIP has no Sliding Weights learner";
 pub const confidence_refusal = "--mtp-confidence: Muse Glimmer has no MTP head; its drafts come from a DFlash-2 drafter";
 pub const tp_refusal = "--tp: Muse Glimmer on HIP runs on one GPU; serve with --tp 1";
+/// --drafter takes the DFlash-2 assistant (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant, NVFP4 or BF16).
+pub const takes_drafter = true;
 
 pub fn refusal(o: api.Open) ?[]const u8 {
     if (o.tp != 1) return tp_refusal;
@@ -31,6 +34,9 @@ const Owned = struct {
     gpa: std.mem.Allocator,
     e: *eng.Engine,
     h: *Hip,
+    taps: ?*mdraft.Taps = null,
+    draft: ?*serve.draft.Draft = null,
+    costs: serve.costs.Costs = .{},
     startup: []const u8,
     tower: ?*vision.Tower = null,
     offer: vision.Offer = undefined,
@@ -45,6 +51,8 @@ pub const Loaded = struct {
     streams: usize,
     startup: []const u8,
     offer: serve.Offer,
+    /// The DFlash-2 drafter --drafter loaded, its taps already filling the streams' rings (null: none).
+    drafter: ?lanes.drafter.Drafter = null,
 };
 
 fn refuse(a: std.mem.Allocator, problem: *[]const u8, comptime fmt: []const u8, args: anytype) error{Refused} {
@@ -55,8 +63,10 @@ fn refuse(a: std.mem.Allocator, problem: *[]const u8, comptime fmt: []const u8, 
 fn release(ptr: *anyopaque) void {
     const own: *Owned = @ptrCast(@alignCast(ptr));
     own.e.ctx.makeCurrent() catch {};
+    if (own.draft) |d| d.deinit();
     own.h.deinit();
     if (own.tower) |t| t.deinit();
+    if (own.taps) |t| t.deinit();
     own.e.deinit();
     own.gpa.free(own.startup);
     own.gpa.destroy(own);
@@ -67,13 +77,24 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
     _ = eng.cacheAsked(o.cache_gib) catch return refuse(a, problem, "--prompt-cache-gib must be a finite number of GiB, 0 or more", .{});
     // the policy's prefill_step (--policy prefill_step=N) is the prompt chunk; the ring holds a chunk past the window
     const chunk = @max(@as(usize, dev.policy.prefill_step), eng.round_rows);
-    const e = eng.Engine.load(gpa, io, dev, dir, .{ .window = o.window, .streams = o.streams, .chunk = chunk, .fixed = o.fixed, .cache_gib = o.cache_gib, .cache_slots = dev.policy.slots }) catch |err| return refuse(a, problem, "cannot load Muse Glimmer on HIP: {s}", .{@import("sys").optional_libraries.explain(err) orelse @errorName(err)});
+    // the drafter's config first: its weights and a stream's rings are left out of the caches' room
+    const dc: ?serve.draft_config.Config = if (o.drafter) |dd| serve.draft_config.Config.read(gpa, io, dd, mdraft.spec()) catch |err| return refuse(a, problem, "cannot load the drafter {s}: {s}", .{ dd, @errorName(err) }) else null;
+    const spare: usize = if (o.drafter) |dd| mdraft.spareBytes(io, gpa, dd) catch |err| return refuse(a, problem, "cannot read the drafter {s}: {s}", .{ dd, @errorName(err) }) else 0;
+    const stream_spare: usize = if (dc) |x| mdraft.streamBytes(x.n_taps, chunk) + x.ringBytes() else 0;
+    const e = eng.Engine.load(gpa, io, dev, dir, .{ .window = o.window, .streams = o.streams, .chunk = chunk, .fixed = o.fixed, .cache_gib = o.cache_gib, .cache_slots = dev.policy.slots, .spare = spare, .stream_spare = stream_spare }) catch |err| return refuse(a, problem, "cannot load Muse Glimmer on HIP: {s}", .{@import("sys").optional_libraries.explain(err) orelse @errorName(err)});
     errdefer e.deinit();
+    const taps: ?*mdraft.Taps = if (dc) |x| mdraft.Taps.init(gpa, io, e, dir, x.tapLayers()) catch |err| return refuse(a, problem, "cannot make the drafter's tap rings: {s}", .{@errorName(err)}) else null;
+    errdefer if (taps) |t| t.deinit();
+    if (taps) |t| e.taps = t.sink();
     const h = try Hip.init(gpa, e);
     errdefer h.deinit();
+    h.taps = taps;
+    const d: ?*serve.draft.Draft = if (taps) |t| serve.draft.Draft.init(gpa, io, t.target(), o.drafter.?, @min(e.streams(), serve.draft.max_streams)) catch |err| return refuse(a, problem, "cannot load the drafter {s}: {s}", .{ o.drafter.?, @errorName(err) }) else null;
+    errdefer if (d) |x| x.deinit();
+    if (d) |x| try x.reserve(e.streams());
     const own = try gpa.create(Owned);
     errdefer gpa.destroy(own);
-    own.* = .{ .gpa = gpa, .e = e, .h = h, .startup = "" };
+    own.* = .{ .gpa = gpa, .e = e, .h = h, .taps = taps, .draft = d, .startup = "" };
     if (o.vision) |vo| {
         if (vo.max_images == 0 or vo.max_images > max_images or vo.image_tokens == 0)
             return refuse(a, problem, "--vision: Muse Glimmer on HIP takes 1 to {d} images a request and a positive token budget", .{max_images});
@@ -83,7 +104,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
         h.tower = t;
     }
     errdefer if (own.tower) |t| t.deinit();
-    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}, {d:.2} GiB cache each; prompt chunks of {d} rows; prompt cache {d:.2} GiB{s}", .{
+    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}, {d:.2} GiB cache each; prompt chunks of {d} rows; prompt cache {d:.2} GiB{s}{s}", .{
         hip.kernels.arch,
         dev.index,
         @as(f64, @floatFromInt(e.w.bytes)) / (1 << 30),
@@ -93,15 +114,25 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
         chunk,
         @as(f64, @floatFromInt(e.cache_bytes)) / (1 << 30),
         if (own.tower != null) "; image tower (packed MXFP8/NVFP4)" else "",
+        if (d != null) "; DFlash-2 drafter" else "",
     });
     own.startup = startup;
+    var facts = h.facts();
+    if (d) |x| {
+        mdraft.measure(e, dc.?.block, &own.costs) catch |err| return refuse(a, problem, "cannot time the verify windows: {s}", .{@errorName(err)});
+        for (own.costs.window[0..own.costs.windows]) |w| x.setCost(w.width, w.ms);
+        mdraft.applyCosts(&facts, &own.costs);
+        for (own.costs.window[0..own.costs.windows]) |w| std.log.info("muse_glimmer HIP verify window {d} rows {d:.2} ms", .{ w.width, w.ms });
+        for (own.costs.shared[0..own.costs.shareds]) |w| std.log.info("muse_glimmer HIP shared round {d} rows {d:.2} ms", .{ w.width, w.ms });
+    }
     const offered: ?api.Vision = if (own.tower != null) visionOf(&own.offer, o.vision.?) else null;
-    return .{ .backend = h.backend(), .facts = h.facts(), .ctx = own, .deinit = release, .streams = e.streams(), .startup = startup, .offer = .{
+    const drafter = if (d) |x| x.drafter() else null;
+    return .{ .backend = h.backend(), .facts = facts, .ctx = own, .deinit = release, .streams = e.streams(), .startup = startup, .offer = .{
         .vision = offered,
         .cache = if (e.cache_bytes > 0) &h.store else null,
         .kept = if (e.cache_bytes > 0) h.kept() else null,
         .cache_capacity = .{ .budget_bytes = e.cache_bytes, .minimum_state_bytes = @import("snap.zig").bytes(1) },
-    } };
+    }, .drafter = drafter };
 }
 
 /// The server's view of the tower: the image token run wrapped in <|image_start|> and <|image_end|>, as on CUDA.

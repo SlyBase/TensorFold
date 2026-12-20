@@ -7,6 +7,7 @@ pub const disk = @import("disk.zig");
 pub const weights = @import("weights.zig");
 pub const engine = @import("engine.zig");
 pub const lanes = @import("lanes.zig");
+pub const draft = @import("draft.zig");
 pub const native = @import("native.zig");
 
 test {
@@ -17,5 +18,6 @@ test {
     _ = weights;
     _ = engine;
     _ = native;
+    _ = draft;
     @import("std").testing.refAllDecls(lanes.Hip);
 }

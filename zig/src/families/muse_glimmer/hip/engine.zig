@@ -149,8 +149,8 @@ pub const Engine = struct {
     cache_bytes: usize = 0,
     cache_slots: usize = 0,
 
-    /// `cache_gib`: --prompt-cache-gib, held back before the streams (null: up to 1 GiB of what they leave).
-    pub const Options = struct { window: usize, streams: usize, chunk: usize = 2048, fixed: bool = false, cache_gib: ?f64 = null, cache_slots: usize = 0 };
+    /// `cache_gib`: --prompt-cache-gib (null: up to 1 GiB the streams leave); `spare`, `stream_spare`: drafter bytes.
+    pub const Options = struct { window: usize, streams: usize, chunk: usize = 2048, fixed: bool = false, cache_gib: ?f64 = null, cache_slots: usize = 0, spare: usize = 0, stream_spare: usize = 0 };
 
     pub fn load(a: Allocator, io: std.Io, dev: hip.Device, dir: []const u8, o: Options) !*Engine {
         if (o.window == 0 or o.streams == 0 or o.chunk < round_rows) return error.Invalid;
@@ -191,12 +191,13 @@ pub const Engine = struct {
         e.meta = try hip.HostBuffer.alloc(&e.driver, metaBytes(o.chunk));
         errdefer e.meta.free();
         const one = kv.Plan.of(o.window, o.chunk, 1);
-        const free = (try e.ctx.memInfo()).free -| reserve;
+        const free = (try e.ctx.memInfo()).free -| reserve -| o.spare;
         const asked = try cacheAsked(o.cache_gib);
         if (asked) |b| if (b >= free) return error.MuseGlimmerPromptCacheDoesNotFit;
-        const fit = @min(o.streams, (free - (asked orelse 0)) / one.streamBytes());
+        const per = one.streamBytes() + o.stream_spare;
+        const fit = @min(o.streams, (free - (asked orelse 0)) / per);
         if (fit == 0 or (o.fixed and fit != o.streams)) return error.MuseGlimmerCachesDoNotFit;
-        e.cache_bytes = asked orelse @min(default_cache, free - fit * one.streamBytes());
+        e.cache_bytes = asked orelse @min(default_cache, free - fit * per);
         e.cache_slots = o.cache_slots;
         e.kv = try kv.Kv.init(a, &e.driver, kv.Plan.of(o.window, o.chunk, fit));
         e.round = .{};
