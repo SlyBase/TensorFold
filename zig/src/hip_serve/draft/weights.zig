@@ -204,6 +204,8 @@ const Loader = struct {
     ck: *core.Checkpoint,
     stored: Stored,
     packer: ?Packer = null,
+    /// BF16 matrices go to rocBLAS (the target's handle) rather than the dot2 dense tile.
+    blas: bool = false,
 
     /// An (n, k) projection: quantized to MLX affine-4 from BF16, or a ModelOpt checkpoint's own NVFP4 or BF16.
     fn linear(l: Loader, name: []const u8, n: usize, k: usize) !Projection {
@@ -222,6 +224,7 @@ const Loader = struct {
         var buf: [96]u8 = undefined;
         if (!l.ck.has(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{key}))) {
             const t = try l.ck.expect(name, .bf16, &.{ n, k });
+            if (l.blas) return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .bf16 = .{ .weight = t } }), false);
             return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .dense = .{ .weight = t } }), false);
         }
         if (l.packer) |p| if (hip.nvfp4_wmma.fits(n, k)) {
@@ -260,12 +263,12 @@ const Loader = struct {
 };
 
 /// The drafter checkpoint in `dir` (model.safetensors) on the device `d`, shaped as `s`.
-pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape, packer: ?Packer) !Weights {
+pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape, packer: ?Packer, blas: bool) !Weights {
     var ck = try Checkpoint.openModel(gpa, io, dir);
     defer ck.close();
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .stored = stored(&ck), .packer = packer };
+    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .stored = stored(&ck), .packer = packer, .blas = blas };
     w.fc = try l.linear("fc.weight", s.hidden, s.taps * s.hidden);
     w.hidden_norm = try l.vector("hidden_norm.weight", &.{s.hidden});
     w.final_norm = try l.vector("norm.weight", &.{s.hidden});

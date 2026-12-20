@@ -107,6 +107,9 @@ pub const Draft = struct {
     landing: select.Landing = .{},
     costs: [16]lanes.config.Cost = undefined,
     n_costs: usize = 0,
+    /// Whole-block hold passes by stream count (timeHolds): how a full_block target's rounds price holding streams.
+    holds: [hold_counts.len]lanes.depth.HoldCost = undefined,
+    n_holds: usize = 0,
     times: Times = .{},
     shortlist_on: bool = false,
     graphs: frame.Graphs = undefined,
@@ -146,7 +149,7 @@ pub const Draft = struct {
             .shortlist_on = shortlist.headSlices(t.head) != null and c.topk <= 64,
             .graphs = frame.Graphs.init(gpa),
         };
-        d.w = try weights.load(gpa, io, t.driver, dir, weights.Shape.of(c), weights.Packer.of(t.lib, t.stream));
+        d.w = try weights.load(gpa, io, t.driver, dir, weights.Shape.of(c), weights.Packer.of(t.lib, t.stream), t.blas != null);
         errdefer d.w.deinit();
         const drafts = streams * (c.block - 1);
         d.logits = try gpa.alloc(f32, drafts * c.topk);
@@ -274,6 +277,33 @@ pub const Draft = struct {
     fn drop(d: *Draft, o: *Owned) void {
         o.buf.free();
         d.gpa.destroy(o);
+    }
+
+    /// Whole-block holds of 1, 2, 4, 8 and 16 pooled contexts at once (as many as the pool and a frame hold), timed.
+    pub fn timeHolds(d: *Draft) !void {
+        if (!d.t.full_block) return;
+        var items: [hold_counts[hold_counts.len - 1]]dr.Hold = undefined;
+        var contexts: [items.len]*Ctx = undefined;
+        d.n_holds = 0;
+        for (hold_counts) |n| {
+            if (n > d.pool.items.len or n > d.frame_streams) break;
+            for (items[0..n], contexts[0..n], d.pool.items[0..n]) |*it, *ctx, o| {
+                ctx.* = &o.ctx;
+                o.ctx.clear();
+                try d.absorbRows(&o.ctx, d.blank.base(), 1, 0, 1, null);
+                it.* = .{ .stream = undefined, .pending = 0, .position = 2, .depth = @intCast(d.c.block - 1) };
+            }
+            var quickest = std.math.inf(f64);
+            for (0..4) |_| {
+                const t0 = std.Io.Clock.awake.now(d.io);
+                try d.frames(items[0..n], contexts[0..n]);
+                quickest = @min(quickest, ms(d.io, t0));
+            }
+            for (d.pool.items[0..n]) |o| o.ctx.clear();
+            d.holds[d.n_holds] = .{ .streams = @intCast(n), .depth = @intCast(d.c.block - 1), .ms = quickest };
+            d.n_holds += 1;
+            std.log.info("dflash2 hip: whole-block hold of {d} streams {d:.2} ms", .{ n, quickest });
+        }
     }
 
     /// `n` contexts ready in the pool, for the streams the server admits.
@@ -449,6 +479,7 @@ pub const Draft = struct {
             .window_costs = costs,
             .lane_costs = costs,
             .tree_nodes = @intCast(d.tree_nodes),
+            .hold_costs = d.holds[0..d.n_holds],
         };
     }
 
@@ -550,6 +581,9 @@ pub fn absorbStart(it: dr.Absorb, row_bytes: usize, dtype: lanes.backend.Feature
     if (it.rows) |rs| for (rs) |r| if (r >= f.rows) return error.BadDraftRows;
     return it.start;
 }
+
+/// Stream counts timeHolds times a whole-block hold at.
+const hold_counts = [_]usize{ 1, 2, 4, 8, 16 };
 
 /// The least a draft step costs, so the round loop never takes a draft for free.
 pub const min_step_ms = 0.01;

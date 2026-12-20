@@ -92,6 +92,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
     const d: ?*serve.draft.Draft = if (taps) |t| serve.draft.Draft.init(gpa, io, t.target(), o.drafter.?, @min(e.streams(), serve.draft.max_streams)) catch |err| return refuse(a, problem, "cannot load the drafter {s}: {s}", .{ o.drafter.?, @errorName(err) }) else null;
     errdefer if (d) |x| x.deinit();
     if (d) |x| try x.reserve(e.streams());
+    if (d) |x| try x.timeHolds();
     const own = try gpa.create(Owned);
     errdefer gpa.destroy(own);
     own.* = .{ .gpa = gpa, .e = e, .h = h, .taps = taps, .draft = d, .startup = "" };
