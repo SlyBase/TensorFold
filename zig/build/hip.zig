@@ -265,6 +265,17 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     qwen3_run.has_side_effects = true; // the checkpoints and oracle files named by TF_QWEN3_* are not cached inputs
     b.step("qwen3-hip-gpu-build", "Compile the Qwen3 dense GPU checks without running them").dependOn(&qwen3_gpu.step);
     b.step("qwen3-hip-gpu-test", "Qwen3 lastRows on the GPU against transformers (TF_QWEN3_EMBED_*, TF_QWEN3_RERANK_*)").dependOn(&qwen3_run.step);
+    const draft_parity = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/src/hip_serve/draft/parity_gpu_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "hip", .module = gpu.hip }, .{ .name = "core", .module = gpu.core }, .{ .name = "lanes", .module = gpu.lanes }, .{ .name = "hip_serve", .module = gpu.serve } },
+    }) });
+    const draft_parity_run = b.addRunArtifact(draft_parity);
+    draft_parity_run.has_side_effects = true; // the checkpoints and cases TF_DRAFT_PARITY_* name are not cached inputs
+    b.step("draft-parity-hip-gpu-build", "Compile the DFlash2 drafter's first-round parity check without running it").dependOn(&draft_parity.step);
+    b.step("draft-parity-hip-gpu-test", "The DFlash2 drafter's first round against reference taps (TF_DRAFT_PARITY_*)").dependOn(&draft_parity_run.step);
     @import("flashnext_gpu.zig").draftBatch(b, target, optimize, gpu);
     const parse_object = compile(b, .{ .name = hipcc, .resolved = hipcc_resolved, .device_lib = device_lib }, hip_arch, b.path("zig/kernels/hip/ops/vision.hip"), "parse-vision.hsaco");
     @import("nemotron_parse_gpu.zig").gpuTests(b, target, host.hip, parse_object);
@@ -348,6 +359,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
 const checksExe = hip_tools.checksExe;
 const clefExe = hip_tools.clefExe;
 pub const Engine = struct {
+    core: *std.Build.Module,
     hip: *std.Build.Module,
     lanes: *std.Build.Module,
     api: *std.Build.Module,
@@ -473,6 +485,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
         },
     });
     return .{
+        .core = core,
         .hip = hip,
         .lanes = lanes,
         .api = api,

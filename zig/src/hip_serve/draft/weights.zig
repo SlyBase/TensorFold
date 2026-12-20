@@ -1,4 +1,5 @@
-//! The DFlash2 drafter's weights on the HIP device: projections quantized to MLX affine-4 g64 on the host.
+//! The DFlash2 drafter's weights on the HIP device: a BF16 checkpoint's projections quantized to MLX affine-4 g64 on
+//! the host, a ModelOpt checkpoint's as stored (NVFP4 where it quantized them, BF16 where it left them out).
 const std = @import("std");
 const hip = @import("hip");
 const core = @import("core");
@@ -165,17 +166,47 @@ pub fn quantize(gpa: std.mem.Allocator, w: []align(1) const u16, n: usize, k: us
     return .{ .words = words, .scales = scales, .biases = biases, .n = n, .k = k };
 }
 
+/// How a checkpoint keeps its projections: BF16 the loader quantizes, or ModelOpt's as it wrote them.
+pub const Stored = enum { bf16, modelopt };
+
+/// A ModelOpt checkpoint quantizes fc, which every DFlash2 drafter has: its group scales name the format.
+pub fn stored(ck: *const core.Checkpoint) Stored {
+    return if (ck.has("fc.weight_scale")) .modelopt else .bf16;
+}
+
 const Loader = struct {
     gpa: std.mem.Allocator,
     up: hip.Upload,
     ck: *core.Checkpoint,
+    stored: Stored,
 
-    /// A bf16 (n, k) tensor quantized on the host and uploaded as an MLX projection.
+    /// An (n, k) projection: quantized to MLX affine-4 from BF16, or a ModelOpt checkpoint's own NVFP4 or BF16.
     fn linear(l: Loader, name: []const u8, n: usize, k: usize) !Projection {
+        if (l.stored == .modelopt) return l.kept(name, n, k);
         const t = try l.ck.expect(name, .bf16, &.{ n, k });
         var q = try quantize(l.gpa, std.mem.bytesAsSlice(u16, t.bytes), n, k);
         defer q.deinit(l.gpa);
         return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .mlx = q.host() }), false);
+    }
+
+    /// A ModelOpt projection as stored: NVFP4 where `name`'s group scales sit beside it, else its BF16 rows.
+    fn kept(l: Loader, name: []const u8, n: usize, k: usize) !Projection {
+        const suffix = ".weight";
+        if (!std.mem.endsWith(u8, name, suffix)) return error.BadDraftWeights;
+        const key = name[0 .. name.len - suffix.len];
+        var buf: [96]u8 = undefined;
+        if (!l.ck.has(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{key}))) {
+            const t = try l.ck.expect(name, .bf16, &.{ n, k });
+            return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .dense = .{ .weight = t } }), false);
+        }
+        var arena: std.heap.ArenaAllocator = .init(l.gpa);
+        defer arena.deinit();
+        const h = try quant.nvfp4.read(arena.allocator(), l.ck, key);
+        const w = h.weight;
+        if (w.rank != 2 or w.shape[0] != n or w.shape[1] * 2 != k or h.scale.shape[1] * quant.nvfp4.group != k)
+            return error.UnexpectedTensor;
+        const v = try quant.nvfp4.view(try quant.nvfp4.upload(l.up.uploader(), h), false);
+        return .{ .n = v.n, .k = v.k, .nvfp4 = v.matrix };
     }
 
     /// A bf16 vector widened to fp32 on the device, as the target keeps its norms.
@@ -200,7 +231,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []co
     defer ck.close();
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck };
+    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .stored = stored(&ck) };
     w.fc = try l.linear("fc.weight", s.hidden, s.taps * s.hidden);
     w.hidden_norm = try l.vector("hidden_norm.weight", &.{s.hidden});
     w.final_norm = try l.vector("norm.weight", &.{s.hidden});
