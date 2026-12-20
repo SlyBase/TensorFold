@@ -12,8 +12,10 @@ const Stream = cuda.Stream;
 
 /// Prompt rows per prefill chunk.
 pub const prompt_rows: usize = 4096;
-/// Maximum decode rows across all streams in one forward round.
-pub const round_rows: usize = 128;
+/// Maximum decode rows across all streams in one forward round (16 streams x 16 verify rows).
+pub const round_rows: usize = 256;
+/// Max rows per full-attention segment group (max_segs=8 x 16 = 128); bounds decode po/pm/pl at 1M context.
+pub const attn_po_rows: usize = 128;
 pub const full_layers: usize = c.layers / 4; // 13
 pub const sliding_layers: usize = c.layers - full_layers; // 39
 pub const kv_width: usize = c.kv_width; // 256
@@ -291,7 +293,7 @@ pub const Model = struct {
         const qw = m.w.q_width;
         const kvw = m.w.kv_width;
         const inter = m.w.inter;
-        const parts = round_rows * m.chunks() * m.w.q_heads;
+        const parts = attn_po_rows * m.chunks() * m.w.q_heads;
         m.s = .{
             .ids = try m.alloc(r * 4),
             .pos = try m.alloc(r * 4),

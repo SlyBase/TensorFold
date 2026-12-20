@@ -158,9 +158,10 @@ struct Geo {
     static constexpr bool COPY = COPY_, DB_A = DB_A_;
     static constexpr int WARPS = WM * WN, THREADS = (WARPS + (COPY ? 1 : 0)) * 32;
     static constexpr int MT = BM / WM / 16, NT = BN / WN / 8, NB = BN / 64;
+    static constexpr int AH = BM == 256 ? 2 : 1, A_BM = BM / AH;  // BM 256: two 128-row tiles
     struct Stage {
-        uint4 a[KS * PAIR][BM][2];  // PAIR 2: a 64-input step\x27s hi then lo rows
-        uint32_t sa[KS * PAIR][BM];
+        uint4 a[AH][KS * PAIR][A_BM][2];  // PAIR 2: a 64-input step's hi then lo rows
+        uint32_t sa[AH][KS * PAIR][A_BM];
         uint2 b[NB][KS][256];
         uint32_t sb[NB][KS][64];
     };
@@ -168,10 +169,13 @@ struct Geo {
     // Warp wn j-th 8-col fragment; SwiGLU pairs NT/2 gate and up fragments in place.
     template <int OUT>
     __device__ static constexpr int frag(int wn, int j) {
-        return OUT != BF16 ? (j < NT / 2 ? wn * (NT / 2) + j : NB * 4 + wn * (NT / 2) + j - NT / 2) : wn * NT + j;
+        return OUT != BF16 ? (j < NT / 2 ? wn * (NT / 2) + j : (NB / 2) * 8 + wn * (NT / 2) + j - NT / 2) : wn * NT + j;
     }
     static constexpr int SMEM = BAR + 2 * STAGES * 8;
-    static_assert(BM == 128 && STAGES >= 3, "tf_mg4_quant 128-row blocks; a stage refilled one step before its use");
+    static_assert(BYTES == KS * (PAIR * BM * 36 + NB * 2304), "a stage is exactly its bulk copies");
+    static_assert(((BM <= 128 && 128 % BM == 0) || BM == 256) && BM >= 16 && STAGES >= 3 &&
+                      (BM == 128 || PAIR == 2) && (BM != 256 || KS == 1) && (BM == 128 || (!COPY && !DB_A)),
+                  "tf_mg4_quant 128-row blocks: BM < 128 slices one, BM 256 pairs two; a stage refilled before use");
 };
 
 using Wide = Geo<128, 256, 1, 8, 3, 2>;
@@ -179,8 +183,16 @@ using Narrow = Geo<128, 192, 1, 8, 4, 2>;
 using Decode = Geo<128, 128, 1, 8, 3, 2>;
 using Narrow2 = Geo<128, 192, 1, 8, 5, 1, 2>;
 using Pair2 = Geo<128, 128, 1, 8, 3, 1, 2, true, true>;
+// Decode and verify two-term tiles for 1 to 256 rows: the same sums in the same order as Narrow2 and Pair2.
+using Dec2Swi16 = Geo<16, 128, 1, 4, 4, 2, 2>;
+using Dec2Swi64 = Geo<64, 128, 2, 4, 4, 1, 2>;
+using Dec2Swi256 = Geo<256, 128, 2, 4, 4, 1, 2>;
+using Dec2Out16 = Geo<16, 64, 1, 4, 4, 2, 2>;
+using Dec2Out64 = Geo<64, 64, 2, 2, 4, 1, 2>;
 static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Narrow2::SMEM == 80720 &&
               Pair2::SMEM == 41520 && Pair2::THREADS == 288);
+static_assert(Dec2Swi16::SMEM == 46144 && Dec2Swi64::SMEM == 36928 && Dec2Swi256::SMEM == 92224 &&
+              Dec2Out16::SMEM == 27712 && Dec2Out64::SMEM == 27712);
 
 struct Operands {
     const uint8_t* codes;
@@ -212,7 +224,7 @@ struct Mainloop {
         const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
         const int wm = warp / WN, wn = warp % WN;
         const int KG = K / 64, NBt = (N + 63) / 64, steps = KG / KS;
-        const int rt = m0 / BM;
+        const int rt = m0 >> 7, rm = m0 & 127;
 #if !TF_QMM_FRAG
         const uint32_t sel = 0x6420u + (t >> 1) * 0x1111u;
         const int sh = 4 * (t & 1);
@@ -229,22 +241,43 @@ struct Mainloop {
         }
         __syncthreads();
         tf_common::pdl_wait();
-        constexpr int PROD = G::COPY ? G::WARPS : 0, PIECES = 2 + 2 * NB;
+        // A pieces: BM 128 codes and scales; BM 256 both for two row tiles; BM < 128 a slice of each step's plane
+        constexpr int A_PIECES = BM == 128 ? 2 : (BM == 256 ? 4 : 2 * KS * PAIR);
+        constexpr int PROD = G::COPY ? G::WARPS : 0, PIECES = A_PIECES + 2 * NB;
         static_assert(PIECES <= 32, "a lane a piece");
         const uint8_t* src = nullptr;
-        uint32_t dst = 0, stride = 0;
+        uint32_t dst = 0, stride = 0, xfer = 0;
         uint64_t pol = 0;
         if (warp == PROD && lane < PIECES) {
-            if (lane < 2) {
-                stride = (lane == 0 ? 4096 : 512) * PAIR;
-                src = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * stride;
-                dst = lane == 0 ? offsetof(Stage, a) : offsetof(Stage, sa);
+            if (lane < A_PIECES) {
+                if constexpr (BM == 128) {
+                    stride = (lane == 0 ? 4096 : 512) * PAIR;
+                    xfer = KS * stride;
+                    src = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * stride;
+                    dst = lane == 0 ? offsetof(Stage, a) : offsetof(Stage, sa);
+                } else if constexpr (BM == 256) {
+                    const bool is_sa = lane >= 2;
+                    const int ah = lane & 1, rtile = min(rt + ah, (o.M - 1) >> 7);
+                    stride = (is_sa ? 512 : 4096) * PAIR;
+                    xfer = KS * stride;
+                    src = (is_sa ? xs : codes) + static_cast<size_t>(rtile) * KG * stride;
+                    dst = (is_sa ? offsetof(Stage, sa) : offsetof(Stage, a)) + ah * xfer;
+                } else {
+                    const bool is_sa = lane >= KS * PAIR;
+                    const int uh = is_sa ? lane - KS * PAIR : lane, chunk = is_sa ? 512 : 4096;
+                    stride = chunk * PAIR;
+                    xfer = is_sa ? BM * 4 : BM * 32;
+                    src = (is_sa ? xs : codes) + static_cast<size_t>(rt) * KG * stride + static_cast<size_t>(uh) * chunk +
+                          static_cast<size_t>(rm) * (is_sa ? 4 : 32);
+                    dst = (is_sa ? offsetof(Stage, sa) : offsetof(Stage, a)) + uh * xfer;
+                }
                 pol = tf_common::l2_evict_last_policy();
             } else {
-                const int bt = (lane - 2) % NB, sc = (lane - 2) / NB;
+                const int bt = (lane - A_PIECES) % NB, sc = (lane - A_PIECES) / NB;
                 const bool second = OUT != BF16 && bt >= NB / 2;
                 const int tile = min(n0 / 64 + (OUT != BF16 ? bt % (NB / 2) : bt), NBt - 1);
                 stride = sc ? 256 : 2048;
+                xfer = KS * stride;
                 src = (sc ? (second ? ws2 : ws) : reinterpret_cast<const uint8_t*>(second ? w2 : w)) +
                       static_cast<size_t>(tile) * KG * stride;
                 dst = sc ? offsetof(Stage, sb) + bt * KS * 256 : offsetof(Stage, b) + bt * KS * 2048;
@@ -255,7 +288,7 @@ struct Mainloop {
             const uint32_t bar = full + s * 8;
             if (lane == 0) mbar_expect(bar, BYTES);
             __syncwarp();
-            if (lane < PIECES) bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * KS * stride, KS * stride, bar, pol);
+            if (lane < PIECES) bulk(base + s * BYTES + dst, src + static_cast<size_t>(step) * KS * stride, xfer, bar, pol);
         };
         if constexpr (G::COPY) {
             if (warp == PROD) {
@@ -301,16 +334,16 @@ struct Mainloop {
                 if constexpr (G::DB_A) {
                     uint32_t a[2][4], sa[2];
                     const int r0_0 = wm * (BM / WM), r_0 = r0_0 + lrow;
-                    qmm_frag::ldmatrix4(a[0], &p.a[u * PAIR][r_0][mma4::chunk<mma4::A4>(r_0, lchunk)]);
-                    sa[0] = p.sa[u * PAIR][r0_0 + g + (t & 1) * 8];
+                    qmm_frag::ldmatrix4(a[0], &p.a[0][u * PAIR][r_0][mma4::chunk<mma4::A4>(r_0, lchunk)]);
+                    sa[0] = p.sa[0][u * PAIR][r0_0 + g + (t & 1) * 8];
 #pragma unroll
                     for (int idx = 0; idx < MT * PAIR; ++idx) {
                         const int i = idx / PAIR, cur = idx & 1;
                         if (idx + 1 < MT * PAIR) {
                             const int ni = (idx + 1) / PAIR, nh = (idx + 1) % PAIR, nxt = cur ^ 1;
                             const int nr0 = wm * (BM / WM) + ni * 16, nr = nr0 + lrow;
-                            qmm_frag::ldmatrix4(a[nxt], &p.a[u * PAIR + nh][nr][mma4::chunk<mma4::A4>(nr, lchunk)]);
-                            sa[nxt] = p.sa[u * PAIR + nh][nr0 + g + (t & 1) * 8];
+                            qmm_frag::ldmatrix4(a[nxt], &p.a[0][u * PAIR + nh][nr][mma4::chunk<mma4::A4>(nr, lchunk)]);
+                            sa[nxt] = p.sa[0][u * PAIR + nh][nr0 + g + (t & 1) * 8];
                         }
 #pragma unroll
                         for (int j = 0; j < NT; ++j) mma4::mma_fp4(acc[i][j], a[cur], b[j].x, b[j].y, sa[cur], sb[j]);
@@ -318,12 +351,13 @@ struct Mainloop {
                 } else {
 #pragma unroll
                     for (int i = 0; i < MT; ++i) {
-                        const int r0 = wm * (BM / WM) + i * 16, r = r0 + lrow;
+                        const int r0 = wm * (BM / WM) + i * 16;
+                        const int ah = BM == 256 ? r0 >> 7 : 0, rm0 = BM == 256 ? r0 & 127 : r0, r = rm0 + lrow;
 #pragma unroll
                         for (int h = 0; h < PAIR; ++h) {
                             uint32_t a[4];
-                            qmm_frag::ldmatrix4(a, &p.a[u * PAIR + h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
-                            const uint32_t sa = p.sa[u * PAIR + h][r0 + g + (t & 1) * 8];
+                            qmm_frag::ldmatrix4(a, &p.a[ah][u * PAIR + h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
+                            const uint32_t sa = p.sa[ah][u * PAIR + h][rm0 + g + (t & 1) * 8];
 #pragma unroll
                             for (int j = 0; j < NT; ++j) mma4::mma_fp4(acc[i][j], a, b[j].x, b[j].y, sa, sb[j]);
                         }

@@ -291,6 +291,11 @@ pub const W4a4 = struct {
     gemm_swiglu_decode: Function,
     gemm2_swiglu: Function,
     gemm2_swiglu_amax: Function,
+    gemm2_swiglu_d16: Function,
+    gemm2_swiglu_d64: Function,
+    gemm2_swiglu_d256: Function,
+    gemm2_d16: Function,
+    gemm2_d64: Function,
     add_rms_quant2: Function,
     rms_add_rms_quant2: Function,
 
@@ -310,13 +315,19 @@ pub const W4a4 = struct {
     /// Wide (gate|up, down) and Narrow (down at few row tiles).
     pub const smem: u32 = shared(3, 4);
     pub const smem_narrow: u32 = shared(4, 3);
-    /// Two-term rows, stages of 1 step: 2 x 128 rows (32 + 4 B), `tiles` weight tiles (2048 + 256 B), 2 mbarriers.
-    fn shared2(stages: u32, tiles: u32) u32 {
-        return stages * (2 * (bm * 32 + bm * 4) + tiles * (2048 + 256)) + stages * 16;
+    /// Two-term rows, stages of `ks` steps: 2 x `bm_t` rows (36 B/row), `tiles` weights (2304 B), 2 mbarriers.
+    fn shared2BM(bm_t: u32, stages: u32, ks: u32, tiles: u32) u32 {
+        return stages * ks * (2 * (bm_t * 32 + bm_t * 4) + tiles * (2048 + 256)) + stages * 16;
     }
     /// Pair2 (2 blocks/SM, 128-col tile) and Narrow2: projections on two-term rows.
-    pub const smem2: u32 = shared2(3, 2);
-    pub const smem2_narrow: u32 = shared2(5, 3);
+    pub const smem2: u32 = shared2BM(bm, 3, 1, 2);
+    pub const smem2_narrow: u32 = shared2BM(bm, 5, 1, 3);
+    /// Decode and verify tiles for 1 to 256 rows: the same bits as Pair2 and Narrow2.
+    pub const smem2_d16: u32 = shared2BM(16, 4, 2, 2);
+    pub const smem2_d64: u32 = shared2BM(64, 4, 1, 2);
+    pub const smem2_d256: u32 = shared2BM(256, 4, 1, 2);
+    pub const smem2_d16n: u32 = shared2BM(16, 4, 2, 1);
+    pub const smem2_d64n: u32 = shared2BM(64, 4, 1, 1);
     /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
     pub const smem_decode: u32 = shared(3, 2);
 
@@ -341,6 +352,11 @@ pub const W4a4 = struct {
             .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
             .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"),
             .gemm2_swiglu_amax = try mod.function("tf_mg4_gemm2_swiglu_amax"),
+            .gemm2_swiglu_d16 = try mod.function("tf_mg4_gemm2_swiglu_d16"),
+            .gemm2_swiglu_d64 = try mod.function("tf_mg4_gemm2_swiglu_d64"),
+            .gemm2_swiglu_d256 = try mod.function("tf_mg4_gemm2_swiglu_d256"),
+            .gemm2_d16 = try mod.function("tf_mg4_gemm2_d16"),
+            .gemm2_d64 = try mod.function("tf_mg4_gemm2_d64"),
             .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
             .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
         };
@@ -352,6 +368,11 @@ pub const W4a4 = struct {
         try q.gemm_swiglu_decode.allowDynamicShared(smem_decode);
         try q.gemm2_swiglu.allowDynamicShared(smem2);
         try q.gemm2_swiglu_amax.allowDynamicShared(smem2);
+        try q.gemm2_swiglu_d16.allowDynamicShared(smem2_d16);
+        try q.gemm2_swiglu_d64.allowDynamicShared(smem2_d64);
+        try q.gemm2_swiglu_d256.allowDynamicShared(smem2_d256);
+        try q.gemm2_d16.allowDynamicShared(smem2_d16n);
+        try q.gemm2_d64.allowDynamicShared(smem2_d64n);
         return q;
     }
 
@@ -374,7 +395,7 @@ pub const W4a4 = struct {
         a.add(int(ldx));
         a.add(int(k));
         for ([_]u64{ codes, sf, inv }) |v| a.add(v);
-        try go(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a);
+        try goDep(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a, rows <= 256);
     }
 
     /// out [rows, w.n] = x w^T on two-term rows: Pair2 (2 blocks/SM, 128-col tile; band 4 at K > 8192 for L2 fit).
@@ -383,10 +404,18 @@ pub const W4a4 = struct {
         try q.rows2Pre(s, w, codes, sf, inv, w.scale, out, rows);
     }
 
-    /// Two-term GEMM on already-quantized codes/sf (inv == 0 for static-scale Q2 outputs from gateUp2Q2).
+    /// Two-term GEMM on quantized rows: 1-row-tile kernels to 256 rows, Pair2 past; the same bits either way.
     pub fn rows2Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, rows: usize) !void {
-        const b: usize = if (w.k > 8192) 4 else band;
-        try productEx(s, q.gemm2, threads2, smem2, 128, b, codes, sf, inv, w, alpha, null, 0, out, rows, false);
+        if (rows <= 16 and w.k % 128 == 0) {
+            try productTile(s, q.gemm2_d16, 16, 128, smem2_d16n, 64, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
+        } else if (rows <= 64) {
+            try productTile(s, q.gemm2_d64, 64, 128, smem2_d64n, 64, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
+        } else if (rows <= 256 and w.n <= 16384) {
+            try productTile(s, q.gemm2_narrow, bm, threads, smem2_narrow, 192, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
+        } else {
+            const b: usize = if (w.k > 8192) 4 else band;
+            try productEx(s, q.gemm2, threads2, smem2, 128, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);
+        }
     }
 
     /// y [rows, inter] = swiglu(gate x, up x) on two-term rows, tf_swiglu_rows' epilogue; codes, sf: rows to 128 x k.
@@ -395,9 +424,15 @@ pub const W4a4 = struct {
         try gateUp2Rows(q, s, gate, up, y, codes, sf, inv, rows);
     }
 
-    /// gateUp2 on rows already quantized (addRmsQuant2): Pair2 64-feature SwiGLU tiles.
+    /// gateUp2 on quantized rows (addRmsQuant2): 1-row-tile kernels to 256 rows, Pair2 64-feature tiles past.
     pub fn gateUp2Rows(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
-        try productEx(s, q.gemm2_swiglu, threads2, smem2, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, false);
+        if (rows <= 16 and gate.k % 128 == 0) {
+            try productTile(s, q.gemm2_swiglu_d16, 16, 128, smem2_d16, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
+        } else if (rows <= 192) {
+            try productTile(s, q.gemm2_swiglu_d64, 64, 256, smem2_d64, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
+        } else if (rows <= 256) {
+            try productTile(s, q.gemm2_swiglu_d256, 256, 256, smem2_d256, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
+        } else try productEx(s, q.gemm2_swiglu, threads2, smem2, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, false);
     }
 
     /// One-pass two-term per-token quant using precomputed bit-exact row_amax (uint32_t order-preserving abs max).
@@ -497,7 +532,12 @@ pub const W4a4 = struct {
     }
 
     fn productEx(s: Stream, f: Function, block_threads: usize, shared_bytes: u32, cols: usize, grp_band: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
-        const rows_t = (rows + bm - 1) / bm;
+        return productTile(s, f, bm, block_threads, shared_bytes, cols, grp_band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, pdl);
+    }
+
+    /// One launch over `bm_t`-row tiles x `cols`-output tiles, `grp_band` row tiles a raster band.
+    fn productTile(s: Stream, f: Function, bm_t: usize, block_threads: usize, shared_bytes: u32, cols: usize, grp_band: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
+        const rows_t = (rows + bm_t - 1) / bm_t;
         var a: Args = .{};
         for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
         a.add(alpha);
@@ -541,11 +581,9 @@ pub const W4a4 = struct {
 };
 
 test "W4A4 prompt tile shared bytes match muse_glimmer_w4a4.cu" {
-    try std.testing.expectEqual(@as(u32, 82992), W4a4.smem);
-    try std.testing.expectEqual(@as(u32, 92224), W4a4.smem_narrow);
-    try std.testing.expectEqual(@as(u32, 41520), W4a4.smem2);
-    try std.testing.expectEqual(@as(u32, 80720), W4a4.smem2_narrow);
-    try std.testing.expectEqual(@as(u32, 55344), W4a4.smem_decode);
+    const W = W4a4;
+    const got = [_]u32{ W.smem, W.smem_narrow, W.smem2, W.smem2_narrow, W.smem2_d16, W.smem2_d64, W.smem2_d16n, W.smem2_d64n, W.smem2_d256, W.smem_decode };
+    try std.testing.expectEqualSlices(u32, &.{ 82992, 92224, 41520, 80720, 46144, 36928, 27712, 27712, 92224, 55344 }, &got);
 }
 
 test "attention geometry matches tf_pattn_gqa_128 and AttnSegs layout" {

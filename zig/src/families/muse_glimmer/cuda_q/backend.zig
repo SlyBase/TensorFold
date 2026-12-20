@@ -449,10 +449,25 @@ pub const Backend = struct {
         if (total > round_rows) return error.RoundTooWide;
         try mdl.forward(x.m, x.k, x.s, chains, false, 0, total);
         var at: usize = 0;
-        for (windows, 0..) |w, i| {
-            const l = x.lanes.getPtr(w.stream).?;
-            try x.drawRows(l, x.m.s.logits, at, l.rows.items.len, w.positions[0], ring + at, i);
-            at += l.rows.items.len;
+        var i: usize = 0;
+        while (i < windows.len) {
+            const l = x.lanes.getPtr(windows[i].stream).?;
+            if (!l.sampled) {
+                const start = at;
+                while (i < windows.len) : (i += 1) {
+                    const wl = x.lanes.getPtr(windows[i].stream).?;
+                    if (wl.sampled) break;
+                    at += wl.rows.items.len;
+                }
+                const run = at - start;
+                @memset(x.greedy[ring + start ..][0..run], true);
+                const v = c.vocab;
+                try x.k.round.argmax(x.s, x.m.s.logits + start * v * 2, x.picks.ptr + (ring + start) * @sizeOf(Pick), run, v, v);
+            } else {
+                try x.drawRows(l, x.m.s.logits, at, l.rows.items.len, windows[i].positions[0], ring + at, i);
+                at += l.rows.items.len;
+                i += 1;
+            }
         }
         var got: [round_rows]u32 = undefined;
         try x.tokens(ring, got[0..total]);

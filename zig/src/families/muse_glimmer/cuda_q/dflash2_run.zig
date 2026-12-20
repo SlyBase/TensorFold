@@ -3,6 +3,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const lanes = @import("lanes");
 const wts = @import("weights.zig");
+const kern = @import("kernels.zig");
 const mdl = @import("model.zig");
 const dc = @import("dflash2_config.zig");
 const df = @import("dflash2.zig");
@@ -27,16 +28,25 @@ const int = dc.int;
 const ceil = dc.ceil;
 const selWalk = dc.selWalk;
 
+fn canW4a4(self: *const Drafter, w: cuda.qmmf.Weight, rows: usize) bool {
+    if (self.tk.w4a4 == null or !kern.W4a4.eligible2(w)) return false;
+    return ((rows + 127) / 128) * 128 * w.k <= mdl.prompt_rows * self.m.w.inter;
+}
+
+fn project2(self: *const Drafter, w: wts.Proj, x_in: u64, out: u64, rows: usize) !void {
+    if (w == .nvfp4 and canW4a4(self, w.nvfp4, rows)) {
+        const ms = self.m.s;
+        return self.tk.w4a4.?.rows2(self.s, w.nvfp4, x_in, ms.q4_codes, ms.q4_scales, ms.q4_inv, out, rows);
+    }
+    try project(self, w, x_in, out, rows, true);
+}
+
 fn project(self: *const Drafter, w: wts.Proj, x_in: u64, out: u64, rows: usize, prompt_mode: bool) !void {
     const lin = self.tk.linear();
     if (prompt_mode and w == .nvfp4 and rows > 16) {
         return lin.prompt(self.s, w, .{ .x = x_in, .part = self.part }, out, rows);
     }
-    var at: usize = 0;
-    while (at < rows) : (at += 128) {
-        const n = @min(128, rows - at);
-        try lin.decode(self.s, w, .{ .x = x_in + at * w.inputs() * 2, .part = self.part }, out + at * w.outputs() * 2, n);
-    }
+    try lin.decode(self.s, w, .{ .x = x_in, .part = self.part }, out, rows);
 }
 
 fn projectMany(self: *const Drafter, ws: []const wts.Proj, x_in: u64, outs: []const u64, rows: usize) !void {
@@ -127,7 +137,12 @@ pub fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
             const row: usize = @intCast((f.offset + (at - it.start)) % mdl.tap_rows);
             const n: usize = @intCast(@min(end - at, @min(mdl.tap_rows - row, absorb_rows)));
             if (self.abs_rows + n > absorb_rows or self.pieces.items.len == max_pieces) try flushAbsorb(self);
-            try project(self, self.fc, ring_base + row * width, self.fcx + self.abs_rows * self.cfg.hidden * 2, n, true);
+            try self.d.check(self.d.api.cuMemcpyDtoDAsync_v2(
+                self.tap_in + self.abs_rows * width,
+                ring_base + row * width,
+                n * width,
+                self.s.handle,
+            ), "cuMemcpyDtoDAsync");
             self.pieces.appendAssumeCapacity(.{ .lane = l, .begin = self.abs_rows, .pos = at });
             self.abs_rows += n;
             at += n;
@@ -142,6 +157,9 @@ fn flushAbsorb(self: *Drafter) !void {
     const rows = self.abs_rows;
     if (rows == 0) return;
     const ps = self.pieces.items;
+    if (rows >= 16) {
+        try project2(self, self.fc, self.tap_in, self.fcx, rows);
+    } else try project(self, self.fc, self.tap_in, self.fcx, rows, false);
     try launchAddNorm(self, self.fcx, 0, self.hidden_norm, self.hctx, rows);
     var h_csegs: [num_layers * max_pieces]PrepSeg = undefined;
     for (0..self.cfg.layers) |i| {
@@ -153,7 +171,7 @@ fn flushAbsorb(self: *Drafter) !void {
     const kvw = self.kv_heads * head_dim;
     for (0..self.cfg.layers) |i| {
         const L = &self.layers[i];
-        if (rows <= 128) {
+        if (rows <= 256) {
             try projectMany(self, &.{ L.k, L.v }, self.hctx, &.{ self.k_abs, self.v_abs }, rows);
         } else {
             try project(self, L.k, self.hctx, self.k_abs, rows, true);
@@ -193,9 +211,9 @@ fn holdBatch(self: *Drafter, items: []const dr.Hold) !void {
     const n1 = S * draft_depth;
     try runBlock(self, ls[0..S], pending[0..S], anchors[0..S]);
 
-    var vals: [max_batch * draft_depth * 16]f32 = undefined;
-    var ids: [max_batch * draft_depth * 16]u32 = undefined;
-    var hid: [max_batch * draft_depth * 256]u16 = undefined;
+    const vals = self.h_vals;
+    const ids = self.h_ids;
+    const hid = self.h_hid;
     try self.s.synchronize();
     try self.d.check(self.d.api.cuMemcpyDtoH_v2(vals[0 .. n1 * 16].ptr, self.vals, n1 * 16 * 4), "cuMemcpyDtoH");
     try self.d.check(self.d.api.cuMemcpyDtoH_v2(ids[0 .. n1 * 16].ptr, self.top_ids, n1 * 16 * 4), "cuMemcpyDtoH");
@@ -296,8 +314,23 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
         try project(self, L.aconv.proj, self.x, self.dyn, rows, false);
         try launchConv(self, self.x, L.aconv.base, self.xc, rows, 0);
 
-        try project(self, L.q, self.xc, self.q_raw, rows, false);
-        try projectMany(self, &.{ L.k, L.v }, self.xc, &.{ self.k_raw, self.v_raw }, rows);
+        if (rows > 32 and L.q == .nvfp4 and L.k == .nvfp4 and L.v == .nvfp4 and
+            canW4a4(self, L.q.nvfp4, rows) and canW4a4(self, L.k.nvfp4, rows) and canW4a4(self, L.v.nvfp4, rows))
+        {
+            const ms = self.m.s;
+            const q4 = self.tk.w4a4.?;
+            try q4.quantize2(self.s, self.xc, L.q.nvfp4.k, L.q.nvfp4.k, rows, ms.q4_codes, ms.q4_scales, ms.q4_inv);
+            try q4.rows2Pre(self.s, L.q.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.q.nvfp4.scale, self.q_raw, rows);
+            try q4.rows2Pre(self.s, L.k.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.k.nvfp4.scale, self.k_raw, rows);
+            try q4.rows2Pre(self.s, L.v.nvfp4, ms.q4_codes, ms.q4_scales, ms.q4_inv, L.v.nvfp4.scale, self.v_raw, rows);
+        } else if (rows > 32) {
+            try project2(self, L.q, self.xc, self.q_raw, rows);
+            try project2(self, L.k, self.xc, self.k_raw, rows);
+            try project2(self, L.v, self.xc, self.v_raw, rows);
+        } else {
+            try project(self, L.q, self.xc, self.q_raw, rows, false);
+            try projectMany(self, &.{ L.k, L.v }, self.xc, &.{ self.k_raw, self.v_raw }, rows);
+        }
         const pseg = self.psegs + i * S * @sizeOf(PrepSeg);
         try launchPrep(self, self.q_raw, L.q_norm, L.k_norm, pseg, S, self.q_rot, rows, self.heads, 0, q_w, 0, 0, 0);
         try packKv(self, self.k_raw, self.v_raw, rows);
@@ -323,16 +356,23 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
             try cuda.launch.launch(self.dk.attn_merge, .{ .grid = .{ .x = ceil(rows * self.heads, 8) }, .block = .{ .x = 256 } }, self.s, &b);
         }
 
-        try project(self, L.o, self.att, self.y, rows, false);
+        if (rows > 32) {
+            try project2(self, L.o, self.att, self.y, rows);
+        } else try project(self, L.o, self.att, self.y, rows, false);
         try launchConv(self, self.y, L.aconv.base, self.yc, rows, 1);
 
         try launchAddNorm(self, self.resid, self.yc, L.post_norm, self.x, rows);
         try project(self, L.mconv.proj, self.x, self.dyn, rows, false);
         try launchConv(self, self.x, L.mconv.base, self.xc, rows, 0);
 
-        try projectMany(self, &.{ L.gate, L.up }, self.xc, &.{ self.mg, self.mu }, rows);
-        try self.tk.act.swiglu(self.s, self.mg, self.inter, self.mu, self.inter, self.act, null, rows, self.inter);
-        try project(self, L.down, self.act, self.y, rows, false);
+        if (L.gate == .nvfp4 and L.up == .nvfp4 and canW4a4(self, L.gate.nvfp4, rows) and canW4a4(self, L.up.nvfp4, rows) and L.gate.nvfp4.n == L.up.nvfp4.n and L.gate.nvfp4.n % 128 == 0) {
+            const ms = self.m.s;
+            try self.tk.w4a4.?.gateUp2(self.s, self.xc, L.gate.nvfp4, L.up.nvfp4, self.act, ms.q4_codes, ms.q4_scales, ms.q4_inv, rows);
+        } else {
+            try projectMany(self, &.{ L.gate, L.up }, self.xc, &.{ self.mg, self.mu }, rows);
+            try self.tk.act.swiglu(self.s, self.mg, self.inter, self.mu, self.inter, self.act, null, rows, self.inter);
+        }
+        try project2(self, L.down, self.act, self.y, rows);
         try launchConv(self, self.y, L.mconv.base, self.yc, rows, 1);
     }
 
@@ -358,7 +398,9 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
     }
 
     // Target lm_head + draft softcap (when configured) -> top-16 + selector hidden projection
-    try project(self, self.m.w.head, self.tk_head, self.logits, n1, false);
+    if (n1 > 30) {
+        try project2(self, self.m.w.head, self.tk_head, self.logits, n1);
+    } else try project(self, self.m.w.head, self.tk_head, self.logits, n1, false);
     {
         if (cfg.softcap) |cap| try self.tk.act.softcap(self.s, self.logits, self.logits, n1, cfg.vocab, cap);
         {
@@ -422,13 +464,21 @@ pub fn calibrate(self: *Drafter) !dr.Facts {
     });
     for (self.costs[0..windows]) |*cc| cc.ms = widest;
 
-    // Rows past the windows: one chain as wide as a shared round, so its price is measured, not scaled from 16 rows
+    // Rows past the windows: <=16-row chains matching a shared round, bounded by attn_po_rows per segment group
     const wide: [dc.shared_widths[dc.shared_widths.len - 1]]u32 = @splat(0);
+    var chs: [max_batch]mdl.Chain = undefined;
     for (dc.shared_widths, &self.shared) |w, *cost| {
+        var nc: usize = 0;
+        var at: usize = 0;
+        while (at < w) : (nc += 1) {
+            const n = @min(@as(usize, windows), w - at);
+            chs[nc] = .{ .slot = 0, .p0 = at, .tokens = wide[at .. at + n] };
+            at += n;
+        }
         var ms: [3]f64 = undefined;
         for (0..4) |run| {
             const t0 = nowNs(self.io);
-            try mdl.forward(self.m, self.tk, self.s, &.{.{ .slot = 0, .p0 = 0, .tokens = wide[0..w] }}, false, 0, w);
+            try mdl.forward(self.m, self.tk, self.s, chs[0..nc], false, 0, w);
             try self.s.synchronize();
             if (run > 0) ms[run - 1] = msSince(self.io, t0);
         }
@@ -436,8 +486,8 @@ pub fn calibrate(self: *Drafter) !dr.Facts {
         cost.* = .{ .width = w, .ms = ms[1] };
     }
     self.n_shared = dc.shared_widths.len;
-    std.log.info("Muse Glimmer 1.5 DFlash-2 shared verify: 24/32/48/64/96/128 rows in {d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2} ms", .{
-        self.shared[0].ms, self.shared[1].ms, self.shared[2].ms, self.shared[3].ms, self.shared[4].ms, self.shared[5].ms,
+    std.log.info("Muse Glimmer 1.5 DFlash-2 shared verify: 24/32/48/64/96/128/192/256 rows in {d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2} ms", .{
+        self.shared[0].ms, self.shared[1].ms, self.shared[2].ms, self.shared[3].ms, self.shared[4].ms, self.shared[5].ms, self.shared[6].ms, self.shared[7].ms,
     });
     std.log.info("Muse Glimmer 1.5 DFlash-2 calibrated: verify 1..16 rows in {d:.2}..{d:.2} ms, draft block {d:.2} ms ({d:.3} ms/draft)", .{
         self.costs[0].ms, self.costs[windows - 1].ms, block_ms, self.step_ms,

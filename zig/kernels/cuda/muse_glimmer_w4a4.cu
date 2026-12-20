@@ -50,6 +50,8 @@ extern "C" __global__ void __launch_bounds__(256)
 extern "C" __global__ void __launch_bounds__(256)
     tf_mg4_quant_row2(const __nv_bfloat16* __restrict__ x, int ldx, int K, uint8_t* __restrict__ codes,
                       uint8_t* __restrict__ scales, float* __restrict__ inv) {
+    tf_common::pdl_wait();
+    tf_common::pdl_launch();
     const int row = blockIdx.x, nb = K / 16;
     const uint4* src = reinterpret_cast<const uint4*>(x + static_cast<size_t>(row) * ldx);
     float amax = 0.0f;
@@ -261,6 +263,17 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2) tf_mg4_g
 extern "C" __global__ void __launch_bounds__(tf_mg4::Decode::THREADS, 1) tf_mg4_gemm_swiglu_decode(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Decode, tf_mg4::SWIGLU>(TF_MG4_PASS);
 }
+
+// Decode and verify two-term tiles, 1 to 256 rows (kernels.zig rows2Pre, gateUp2Rows).
+#define TF_MG4_DEC2(name, G, OUT)                                                           \
+    extern "C" __global__ void __launch_bounds__(tf_mg4::G::THREADS, 1) name(TF_MG4_ARGS) { \
+        tf_mg4::gemm<tf_mg4::G, tf_mg4::OUT>(TF_MG4_PASS);                                  \
+    }
+TF_MG4_DEC2(tf_mg4_gemm2_swiglu_d16, Dec2Swi16, SWIGLU)
+TF_MG4_DEC2(tf_mg4_gemm2_swiglu_d64, Dec2Swi64, SWIGLU)
+TF_MG4_DEC2(tf_mg4_gemm2_swiglu_d256, Dec2Swi256, SWIGLU)
+TF_MG4_DEC2(tf_mg4_gemm2_d16, Dec2Out16, BF16)
+TF_MG4_DEC2(tf_mg4_gemm2_d64, Dec2Out64, BF16)
 
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
     tf_mg4_gemm2_swiglu_amax(TF_MG4_ARGS, uint32_t* __restrict__ row_amax) {

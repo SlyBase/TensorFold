@@ -6,136 +6,22 @@ const tc = @import("check.zig");
 const rig_ = @import("contract_rig.zig");
 const quant = @import("contract_muse_glimmer_quant.zig");
 const fuse = @import("contract_muse_glimmer_fuse.zig");
+const meta = @import("contract_muse_glimmer_gemm_spec.zig");
 
 const contract = core.contract;
 const c = contract.spec;
 const g = contract.gates;
 const threads = contract.reference_threads;
-const bm = quant.bm;
 const band = 8; // kernels.zig W4a4.band
 const eps = 0x1p-24;
 const fp4 = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
 
-/// tf_mg4_gemm (Wide 128x256), _narrow (Narrow 128x192), _swiglu (Wide, 128 gate + 128 up), gemm2's two-term rows.
-pub const Kind = enum { wide, narrow, swiglu, wide2, narrow2, swiglu2 };
-
-/// The gate/up pairs: two weights, bf16(silu(gate) * up) out.
-fn paired(kind: Kind) bool {
-    return kind == .swiglu or kind == .swiglu2;
-}
-
-fn cols(kind: Kind) usize {
-    return switch (kind) {
-        .wide => 256,
-        .wide2 => 128,
-        .narrow, .narrow2 => 192,
-        .swiglu => 128,
-        .swiglu2 => 64,
-    };
-}
-
-/// Row terms a weight input: gemm2's rows hold hi then lo codes at 64-input steps 2s and 2s + 1 for weight step s.
-fn rowTerms(kind: Kind) usize {
-    return if (kind == .wide2 or kind == .narrow2 or kind == .swiglu2) 2 else 1;
-}
-
-/// kernels.zig W4a4.smem, smem_narrow, smem2 (Wide2, its SwiGLU too) and smem2_narrow.
-fn smem(kind: Kind) u32 {
-    return switch (kind) {
-        .wide, .swiglu => 82992,
-        .narrow => 92224,
-        .wide2, .swiglu2 => 41520,
-        .narrow2 => 80720,
-    };
-}
-
-fn blockThreads(kind: Kind) u32 {
-    return if (kind == .wide2 or kind == .swiglu2) 288 else 256;
-}
-
-/// The gate-3 baselines: each kernel with frag_b1's B fragments, in the same image.
-fn baseline(kind: Kind) [:0]const u8 {
-    return switch (kind) {
-        .wide => "tf_mg4_gemm_b1",
-        .narrow => "tf_mg4_gemm_narrow_b1",
-        .swiglu => "tf_mg4_gemm_swiglu_b1",
-        .wide2 => "tf_mg4_gemm2_b1",
-        .narrow2 => "tf_mg4_gemm2_narrow_b1",
-        .swiglu2 => "tf_mg4_gemm2_swiglu_b1",
-    };
-}
-
-fn symbol(kind: Kind) [:0]const u8 {
-    return switch (kind) {
-        .wide => "tf_mg4_gemm",
-        .narrow => "tf_mg4_gemm_narrow",
-        .swiglu => "tf_mg4_gemm_swiglu",
-        .wide2 => "tf_mg4_gemm2",
-        .narrow2 => "tf_mg4_gemm2_narrow",
-        .swiglu2 => "tf_mg4_gemm2_swiglu",
-    };
-}
-
-/// A 64-input mma step a link, after the products inside it.
-fn stepDepth(s: c.Shape) usize {
-    return s.k / 64 + 64;
-}
-
-/// gemm2: two mma a 64-input weight step.
-fn stepDepth2(s: c.Shape) usize {
-    return 2 * s.k / 64 + 64;
-}
-
-// A launch has one alpha (two for SwiGLU), so a non-finite alpha would make every output non-finite and prove nothing.
-const rule = "FP4 codes hold no NaN: a NaN, a +Inf and a -Inf in inv (token rows) and a 0x7f e4m3 block scale in a row " ++
-    "and in a weight column; every output's class equals float64's on the formula";
-
-const down = [_]c.Shape{ .{ .rows = 512, .n = 6656, .k = 19968 }, .{ .rows = 129, .n = 6656, .k = 19968 }, .{ .rows = 300, .n = 6656, .k = 19968 } };
-// Wide takes down past 8 row tiles (W4a4.narrow_rows_t), so 1,152 rows is its least served call
-const wide = down ++ [_]c.Shape{.{ .rows = 1152, .n = 6656, .k = 19968 }};
-const gate_up = [_]c.Shape{ .{ .rows = 512, .n = 19968, .k = 6656 }, .{ .rows = 129, .n = 19968, .k = 6656 }, .{ .rows = 300, .n = 19968, .k = 6656 } };
-// TF_MG_ATTN4=two: qkvg (8,704 from 6,656) and o (6,656 from 4,096) on two-term rows, Narrow2 then Wide2 past 8 tiles
-const attn = [_]c.Shape{ .{ .rows = 512, .n = 8704, .k = 6656 }, .{ .rows = 300, .n = 6656, .k = 4096 } };
-const attn_wide = [_]c.Shape{ .{ .rows = 512, .n = 8192, .k = 6656 }, .{ .rows = 1152, .n = 8704, .k = 6656 }, .{ .rows = 1152, .n = 6656, .k = 4096 } };
-const wide2 = wide ++ attn_wide;
-const narrow2 = down ++ attn;
-
-/// Down (hidden 6,656 from 19,968), gate|up (19,968 features each from 6,656) and attention, at served rows and edges.
-pub fn spec(kind: Kind, control: bool) c.Spec {
-    const n_tile: c.Tile = if (paired(kind)) .{ .size = 128, .step = 128, .min = 128 } else .{ .size = cols(kind), .step = 64, .min = 64 };
-    const names = [6][2][]const u8{
-        .{ "cuda muse_glimmer tf_mg4_gemm (W4A4 128x256 tiles)", "control: muse_glimmer tf_mg4_gemm told whole column tiles only" },
-        .{ "cuda muse_glimmer tf_mg4_gemm_narrow (W4A4 128x192 tiles)", "control: muse_glimmer tf_mg4_gemm_narrow told whole column tiles only" },
-        .{ "cuda muse_glimmer tf_mg4_gemm_swiglu (W4A4 gate and up, SwiGLU)", "control: muse_glimmer tf_mg4_gemm_swiglu told whole row tiles only" },
-        .{ "cuda muse_glimmer tf_mg4_gemm2 (W4A4 two-term rows, 128x256 tiles)", "control: muse_glimmer tf_mg4_gemm2 told whole column tiles only" },
-        .{ "cuda muse_glimmer tf_mg4_gemm2_narrow (W4A4 two-term rows, 128x192 tiles)", "control: muse_glimmer tf_mg4_gemm2_narrow told whole column tiles only" },
-        .{ "cuda muse_glimmer tf_mg4_gemm2_swiglu (W4A4 two-term rows, gate and up, SwiGLU)", "control: muse_glimmer tf_mg4_gemm2_swiglu told whole row tiles only" },
-    };
-    return .{
-        .name = names[@backingInt(kind)][@intFromBool(control)],
-        .accum = .f32,
-        .depth = if (rowTerms(kind) == 2) stepDepth2 else stepDepth,
-        .ops = if (paired(kind)) 0 else 2,
-        .out = .bf16,
-        .nan = .{ .stated = rule },
-        .replaces = if (control) null else switch (kind) {
-            .wide => "tf_mg4_gemm_b1 (B fragments nibble by nibble)",
-            .narrow => "tf_mg4_gemm_narrow_b1 (B fragments nibble by nibble)",
-            .swiglu => "tf_mg4_gemm_swiglu_b1 (B fragments nibble by nibble)",
-            .wide2 => "tf_mg4_gemm2_b1 (B fragments nibble by nibble)",
-            .narrow2 => "tf_mg4_gemm2_narrow_b1 (B fragments nibble by nibble)",
-            .swiglu2 => "tf_mg4_gemm2_swiglu_b1 (B fragments nibble by nibble)",
-        },
-        .tiles = .{ .{ .size = bm }, n_tile, .{ .size = 128, .step = 128, .min = 128 } },
-        .served = switch (kind) {
-            .wide => &wide,
-            .narrow => &down,
-            .wide2 => &wide2,
-            .narrow2 => &narrow2,
-            .swiglu, .swiglu2 => &gate_up,
-        },
-    };
-}
+pub const Kind = meta.Kind;
+const paired = meta.paired;
+const rowTerms = meta.rowTerms;
+const stepDepth = meta.stepDepth;
+const stepDepth2 = meta.stepDepth2;
+pub const spec = meta.spec;
 
 /// f32 x and y (k a multiple of 8) in float64: the sum of products and of their magnitudes.
 fn dot(x: []const f32, y: []const f32) [2]f64 {
@@ -250,7 +136,7 @@ pub const Gemm = struct {
 
     /// Random codes, scales 2^-3 to 2^2 and alphas, inv on odd row counts; non-finite as `rule`, stress as `stress`.
     pub fn prepare(self: *Gemm, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
-        const step: usize = if (paired(self.kind)) 128 else 64;
+        const step: usize = if (paired(self.kind) and !meta.isDecode(self.kind)) 128 else 64;
         if (shape.rows == 0 or shape.n == 0 or shape.n % step != 0 or shape.k == 0 or shape.k % 128 != 0) return false;
         self.free();
         self.rig.reset();
@@ -368,25 +254,24 @@ pub const Gemm = struct {
 
     /// One launch as W4a4.product makes it; the controls are told N or M rounded down to whole tiles.
     pub fn run(self: *Gemm) !void {
-        try self.launch(self.f, self.dev[7]);
+        try self.launch(self.f, self.dev[7], meta.rowTile(self.kind), meta.cols(self.kind), meta.threads(self.kind), meta.smem(self.kind), self.control);
     }
 
     /// The baseline's bytes on the same inputs and launch.
     pub fn replaced(self: *Gemm) ![]const u8 {
-        try self.launch(self.base_f, self.base);
+        try self.launch(self.base_f, self.base, meta.baseRowTile(self.kind), meta.baseCols(self.kind), meta.baseThreads(self.kind), meta.baseSmem(self.kind), false);
         return self.rig.bytes(self.base, self.shape.rows * self.shape.n * 2);
     }
 
-    fn launch(self: *Gemm, f: cuda.Function, out: u64) !void {
+    fn launch(self: *Gemm, f: cuda.Function, out: u64, bm_t: usize, w: usize, blk: u32, sh: u32, plant: bool) !void {
         const x = self.shape;
-        const w = cols(self.kind);
         var rows = x.rows;
         var n = x.n;
-        if (self.control) {
-            if (paired(self.kind)) rows -= rows % bm else n -= n % w;
+        if (plant) {
+            if (paired(self.kind) or meta.isDecode(self.kind)) rows -= rows % bm_t else n -= n % w;
         }
         if (rows > 0 and n > 0) {
-            const rows_t = (rows + bm - 1) / bm;
+            const rows_t = (rows + bm_t - 1) / bm_t;
             var a: cuda.Args = .{};
             for (self.dev[0..5]) |p| a.add(p);
             a.add(self.alpha[0]);
@@ -397,7 +282,7 @@ pub const Gemm = struct {
             const b: usize = if (self.kind == .wide2 and x.k > 8192) 4 else band;
             for ([_]usize{ rows, n, x.k, @min(rows_t, b) }) |v| a.add(@as(c_int, @intCast(v)));
             const grid: u32 = @intCast(rows_t * ((n + w - 1) / w));
-            try cuda.launch.launch(f, .{ .grid = .{ .x = grid }, .block = .{ .x = blockThreads(self.kind) }, .shared = smem(self.kind) }, self.rig.s, &a);
+            try cuda.launch.launch(f, .{ .grid = .{ .x = grid }, .block = .{ .x = blk }, .shared = sh }, self.rig.s, &a);
         }
         try self.rig.s.synchronize();
     }
@@ -542,7 +427,7 @@ pub const Set = struct {
     mod: ?cuda.Module = null,
     pack: ?cuda.modelopt.Packer = null,
     quants: [6]quant.Quant = undefined,
-    gemms: [12]Gemm = undefined,
+    gemms: [2 * meta.count]Gemm = undefined,
     norms: ?cuda.norms.Norms = null,
     fuses: [7]fuse.Fuse = undefined,
     used: bool = false,
@@ -558,10 +443,10 @@ pub const Set = struct {
         }
         for (&self.gemms, 0..) |*x, i| {
             const kind: Kind = @fromBackingInt(@intCast(i / 2));
-            const f = try m.function(symbol(kind));
-            try f.allowDynamicShared(smem(kind));
-            const b = try m.function(baseline(kind));
-            try b.allowDynamicShared(smem(kind));
+            const f = try m.function(meta.symbol(kind));
+            try f.allowDynamicShared(meta.smem(kind));
+            const b = try m.function(meta.baseline(kind));
+            try b.allowDynamicShared(meta.baseSmem(kind));
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .base_f = b, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };
         }
         self.norms = try cuda.norms.Norms.load(gpu.d);

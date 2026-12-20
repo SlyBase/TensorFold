@@ -48,13 +48,29 @@ extern "C" __global__ void __launch_bounds__(256) tf_round_bf16_argmax(const uin
     const uint32_t row = blockIdx.x, lane = threadIdx.x;
     float best = -INFINITY;
     uint32_t id = INVALID, mask = 0;
-    for (uint64_t token = lane; token < vocab; token += 256) {
-        const float value = __uint_as_float(static_cast<uint32_t>(logits[static_cast<uint64_t>(row) * stride + token]) << 16);
+    const uint16_t* row_ptr = logits + static_cast<uint64_t>(row) * stride;
+    auto update = [&](uint32_t bits, uint32_t tok) {
+        const float value = __uint_as_float(bits << 16);
         if (!isfinite(value)) mask |= isnan(value) ? 1u : value > 0 ? 2u : 4u;
-        else if (id == INVALID || value > best || (value == best && token < id)) {
+        else if (id == INVALID || value > best || (value == best && tok < id)) {
             best = value;
-            id = static_cast<uint32_t>(token);
+            id = tok;
         }
+    };
+    const uint32_t vec_n = ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) ? (vocab & ~7u) : 0u;
+    const uint4* vec_ptr = reinterpret_cast<const uint4*>(row_ptr);
+    for (uint32_t v = lane; v < (vec_n >> 3); v += 256) {
+        const uint4 pack = vec_ptr[v];
+        const uint32_t base = v << 3;
+        const uint32_t ws[4] = {pack.x, pack.y, pack.z, pack.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            update(ws[k] & 0xFFFFu, base + 2 * k);
+            update(ws[k] >> 16, base + 2 * k + 1);
+        }
+    }
+    for (uint32_t token = vec_n + lane; token < vocab; token += 256) {
+        update(static_cast<uint32_t>(row_ptr[token]), token);
     }
     values[lane] = best;
     ids[lane] = id;

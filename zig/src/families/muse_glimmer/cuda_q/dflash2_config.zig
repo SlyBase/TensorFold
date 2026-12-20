@@ -19,12 +19,12 @@ pub const num_layers: usize = 5;
 pub const num_taps: usize = 5;
 pub const attn_chunk: usize = 128;
 pub const attn_shared: u32 = 2 * attn_chunk * head_dim * 2; // 65536
-pub const max_batch: usize = 8; // streams drafted in one GPU batch (8 * 16 = 128 rows)
+pub const max_batch: usize = 16; // streams drafted in one GPU batch (16 * 16 = 256 rows)
 pub const absorb_rows: usize = 512;
 pub const max_pieces: usize = 64;
 pub const windows: usize = 16;
 /// Shared verify rows timed at load past the windows (a round of several streams), up to the model's round rows.
-pub const shared_widths = [_]u32{ 24, 32, 48, 64, 96, 128 };
+pub const shared_widths = [_]u32{ 24, 32, 48, 64, 96, 128, 192, 256 };
 
 /// DFlash-2 draft config parsed from the assistant checkpoint config.json.
 pub const DConfig = struct {

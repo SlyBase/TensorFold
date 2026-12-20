@@ -93,6 +93,7 @@ pub const Drafter = struct {
     topk_i: u64 = 0, // i32, the same shape
     topk_bad: u64 = 0, // i32 [max_batch * draft_depth, topk_chunks]: a nonfinite logit in the chunk
     hid: u64 = 0, // bf16 [max_batch * draft_depth, 256]
+    tap_in: u64 = 0, // bf16 [absorb_rows, num_taps * hidden]
     fcx: u64 = 0, // bf16 [absorb_rows, hidden]
     hctx: u64 = 0, // bf16 [absorb_rows, hidden]
     k_abs: u64 = 0, // bf16 [absorb_rows, 1024]
@@ -102,6 +103,9 @@ pub const Drafter = struct {
     csegs: u64 = 0, // PrepSeg [layers * max_pieces]
     part: u64 = 0, // qmmf slice partials
     s_bufs: std.ArrayList(DeviceBuffer) = .empty,
+    h_vals: []f32 = &.{},
+    h_ids: []u32 = &.{},
+    h_hid: []u16 = &.{},
 
     // Runtime state
     lanes: std.AutoHashMapUnmanaged(*const Stream, *Lane) = .empty,
@@ -262,7 +266,11 @@ pub const Drafter = struct {
         self.topk_i = try self.allocS(max_n1 * dc.topk_chunks * 16 * 4);
         self.topk_bad = try self.allocS(max_n1 * dc.topk_chunks * 4);
         self.hid = try self.allocS(max_n1 * cfg.sel_rank * 2);
+        self.tap_in = try self.allocS(absorb_rows * num_taps * cfg.hidden * 2);
         self.fcx = try self.allocS(absorb_rows * cfg.hidden * 2);
+        self.h_vals = try gpa.alloc(f32, max_n1 * cfg.sel_top_k);
+        self.h_ids = try gpa.alloc(u32, max_n1 * cfg.sel_top_k);
+        self.h_hid = try gpa.alloc(u16, max_n1 * cfg.sel_rank);
         self.hctx = try self.allocS(absorb_rows * cfg.hidden * 2);
         self.k_abs = try self.allocS(absorb_rows * kv_w * 2);
         self.v_abs = try self.allocS(absorb_rows * kv_w * 2);
@@ -318,6 +326,9 @@ pub const Drafter = struct {
         self.w_bufs.deinit(self.gpa);
         if (self.pred_cb.len > 0) self.gpa.free(self.pred_cb);
         if (self.succ_cb.len > 0) self.gpa.free(self.succ_cb);
+        if (self.h_vals.len > 0) self.gpa.free(self.h_vals);
+        if (self.h_ids.len > 0) self.gpa.free(self.h_ids);
+        if (self.h_hid.len > 0) self.gpa.free(self.h_hid);
         self.dk.unload();
         self.gpa.destroy(self);
     }

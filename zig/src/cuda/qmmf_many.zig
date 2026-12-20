@@ -27,7 +27,7 @@ pub fn locate(counts: []const usize, block: usize) ?struct { part: usize, tile: 
 }
 
 pub fn eligible(l: q.Lane, rows: usize, parts: []const Many) bool {
-    if (rows == 0 or rows > 128 or parts.len < 2 or parts.len > 4) return false;
+    if (rows == 0 or rows > 256 or parts.len < 2 or parts.len > 4) return false;
     const first = parts[0].w;
     const sk = q.slices(first);
     if (first.mode != .fp4 or first.k == 0 or first.k % 64 != 0) return false;
@@ -69,18 +69,19 @@ pub fn matmulMany(l: q.Lane, s: Stream, x: u64, ldx: usize, rows: usize, parts: 
     args.add(x);
     args.add(descriptors);
     for ([_]usize{ rows, w.k, p.sk, if (rows == 1) w.k else ldx, band }) |v| args.add(@as(i32, @intCast(v)));
+    const use_cluster = p.cluster or (p.fused and l.clusters and p.sk > 1);
     const tile: usize = if (bm == 16) 0 else if (bm == 32) 1 else 2;
-    try launch.launch(l.many[tile * 2 + @intFromBool(p.cluster)], .{
+    try launch.launch(l.many[tile * 2 + @intFromBool(use_cluster)], .{
         .grid = .{ .x = @intCast(total), .z = p.sk },
         .block = .{ .x = 128 },
         .shared = q.sharedBytes(.fp4, p.bm),
-        .cluster = if (p.cluster) .{ .x = 1, .y = 1, .z = p.sk } else null,
+        .cluster = if (use_cluster) .{ .x = 1, .y = 1, .z = p.sk } else null,
         .pdl = l.pdl,
     }, s, &args);
 }
 
 test "qmmf many: every uneven member tile maps exactly once at every decode row tile" {
-    for ([_]usize{ 1, 2, 8, 16, 17, 32, 64, 65, 128 }) |rows| {
+    for ([_]usize{ 1, 2, 8, 16, 17, 32, 64, 65, 128, 192, 256 }) |rows| {
         const ns = [_]usize{ 1, 65, 127, 2047 };
         var counts: [4]usize = undefined;
         for (&counts, ns) |*count, n| count.* = tiles(rows, n);
@@ -118,9 +119,11 @@ test "qmmf many: incompatible modes K slices and output aliases retain separate-
     parts[1].out = parts[0].out + 2;
     try std.testing.expect(!eligible(lane, 16, &parts));
     parts[1].out = 0x20000;
+    try std.testing.expect(eligible(lane, 256, &parts));
+    try std.testing.expect(!eligible(lane, 257, &parts));
     lane.clusters = false;
     try std.testing.expect(!eligible(lane, 16, &parts));
-    try std.testing.expect(!eligible(lane, 129, &parts));
+    try std.testing.expect(!eligible(lane, 256, &parts));
 }
 
 test "qmmf many: compatible members launch once and incompatible members call matmulOut separately" {
