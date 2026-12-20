@@ -13,11 +13,13 @@ pub const Target = be.Backend;
 pub const State = snap.Saved;
 pub const probe_seed: u64 = 0x6d67;
 
-/// As snap.each lays them: each sliding layer's ring tail K then V, then each full layer's rows from 0, K then V.
+/// As snap.each lays them: sliding ring tails K then V, full layers' rows from 0 K then V, then any tapped rows.
 pub fn parts(t: *const Target, at: u32, out: anytype, a: Allocator) !void {
     const row: u64 = t.m.w.kv_width * 2;
     for (0..2 * mdl.sliding_layers) |_| try out.append(a, .{ .bytes = snap.tail(at) * row });
     for (0..2 * mdl.full_layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * row, .row = @intCast(row) });
+    const tb = t.m.tapRowBytes();
+    if (tb > 0) try out.append(a, .{ .bytes = snap.taps(at) * tb });
 }
 
 pub fn buffers(st: *const State) [2]?cuda.DeviceBuffer {
@@ -44,9 +46,9 @@ pub fn drop(t: *Target, st: *State) void {
     t.dropState(st);
 }
 
-/// The KV form past what the probe shows: the layer split, a row, the sliding window and the page.
-pub fn facts(t: *const Target) [5]u64 {
-    return .{ mdl.sliding_layers, mdl.full_layers, t.m.w.kv_width, c.sliding_window, kern.page };
+/// The KV form past what the probe shows: the layer split, a row, the sliding window, the page and a tapped row.
+pub fn facts(t: *const Target) [6]u64 {
+    return .{ mdl.sliding_layers, mdl.full_layers, t.m.w.kv_width, c.sliding_window, kern.page, t.m.tapRowBytes() };
 }
 
 const testing = std.testing;
@@ -73,6 +75,8 @@ test "Muse Glimmer disk: the parts are snap.each's runs in its order and sum to 
     m.rings = 1 << 40;
     m.ids = &ids;
     m.caps = &caps;
+    m.n_taps = 0;
+    m.tap_buf = null;
     var t: Target = undefined;
     t.m = &m;
     for ([_]u32{ 1, 511, 512, 2047, 2048, 3000, 4000 }) |at| {
@@ -87,6 +91,6 @@ test "Muse Glimmer disk: the parts are snap.each's runs in its order and sum to 
             off += p.bytes;
             try testing.expect(std.mem.indexOfScalar(u64, ends.items, off) != null); // a part ends where a run does
         }
-        try testing.expectEqual(snap.bytesFor(at, w.kv_width), off);
+        try testing.expectEqual(snap.bytesOf(&m, at), off);
     }
 }

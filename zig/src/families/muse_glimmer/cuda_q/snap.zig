@@ -1,4 +1,4 @@
-//! Muse Glimmer 1.5 prompt-cache states: sliding-window rings + full-attention paged KV up to position `at`.
+//! Muse Glimmer 1.5 prompt-cache states: sliding-window rings, full-attention paged KV and tapped rows up to `at`.
 const std = @import("std");
 const cuda = @import("cuda");
 const c = @import("config.zig");
@@ -14,15 +14,25 @@ pub fn tail(at: usize) usize {
     return @min(at, c.sliding_window - 1);
 }
 
-pub fn bytesFor(at: usize, kv_w: usize) u64 {
+/// Tapped rows a state keeps: those below `at` the drafter's window plus a block reads.
+pub fn taps(at: usize) usize {
+    return @min(at, c.sliding_window + 16);
+}
+
+/// A state's bytes; `tap_b` is a tapped row's (0 without a drafter).
+pub fn bytesFor(at: usize, kv_w: usize, tap_b: usize) u64 {
     const rb: u64 = kv_w * 2;
     const sliding_b: u64 = @as(u64, mdl.sliding_layers) * 2 * tail(at) * rb;
     const full_b: u64 = @as(u64, mdl.full_layers) * 2 * at * rb;
-    return sliding_b + full_b;
+    return sliding_b + full_b + @as(u64, taps(at)) * tap_b;
 }
 
 pub fn bytes(at: usize) u64 {
-    return bytesFor(at, mdl.kv_width);
+    return bytesFor(at, mdl.kv_width, 0);
+}
+
+pub fn bytesOf(m: *const mdl.Model, at: usize) u64 {
+    return bytesFor(at, m.w.kv_width, m.tapRowBytes());
 }
 
 pub fn each(m: *const mdl.Model, slot: usize, at: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), dev: u64, off: usize, len: usize) anyerror!void) !void {
@@ -62,6 +72,18 @@ pub fn each(m: *const mdl.Model, slot: usize, at: usize, ctx: anytype, comptime 
             }
         }
     }
+    // 3. Tapped rows: the last taps(at) positions of the slot's tap ring
+    const tb = m.tapRowBytes();
+    if (tb == 0) return;
+    const base = m.tapRing(slot) orelse return error.NoTaps;
+    var p = at - taps(at);
+    while (p < at) {
+        const row = p % mdl.tap_rows;
+        const run = @min(at - p, mdl.tap_rows - row);
+        try f(ctx, base + row * tb, off, run * tb);
+        off += run * tb;
+        p += run;
+    }
 }
 
 const Copy = struct { d: *const cuda.Driver, s: cuda.Stream, buf: u64, out: bool };
@@ -82,7 +104,7 @@ pub fn save(gpa: std.mem.Allocator, m: *const mdl.Model, s: cuda.Stream, slot: u
 
 /// An empty state at `at`, for the disk store to fill before it restores.
 pub fn blank(gpa: std.mem.Allocator, m: *const mdl.Model, at: u32) !*Saved {
-    var buf = try cuda.DeviceBuffer.alloc(m.d, @max(@as(usize, @intCast(bytesFor(at, m.w.kv_width))), 256));
+    var buf = try cuda.DeviceBuffer.alloc(m.d, @max(@as(usize, @intCast(bytesOf(m, at))), 256));
     errdefer buf.free();
     const saved = try gpa.create(Saved);
     saved.* = .{ .at = at, .buf = buf };
@@ -103,4 +125,5 @@ pub fn drop(gpa: std.mem.Allocator, saved: *Saved) void {
 test "snapshot byte size matches run total" {
     const at: usize = 2500;
     try std.testing.expectEqual(@as(u64, 39 * 2 * 2047 * 512 + 13 * 2 * 2500 * 512), bytes(at));
+    try std.testing.expectEqual(bytes(at) + 2064 * 66560, bytesFor(at, mdl.kv_width, 66560));
 }

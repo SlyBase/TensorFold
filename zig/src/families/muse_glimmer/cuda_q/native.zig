@@ -118,7 +118,7 @@ pub fn ledgerPool(p: *anyopaque) ?*kv.Pool {
 
 pub fn snap_bytes(p: *anyopaque, at: u32) u64 {
     const t: *const be.Backend = @ptrCast(@alignCast(p));
-    return snap.bytesFor(at, t.m.w.kv_width);
+    return snap.bytesOf(t.m, at);
 }
 
 pub fn snap_save(p: *anyopaque, owner: ?*anyopaque, at: u32) !*anyopaque {

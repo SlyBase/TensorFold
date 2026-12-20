@@ -203,6 +203,7 @@ pub const Backend = struct {
         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
         try snap.restore(x.m, x.s, l.slot, k);
         l.len = k.at;
+        l.hi = k.at;
     }
 
     pub fn dropState(x: *Backend, k: *snap.Saved) void {
@@ -320,7 +321,7 @@ pub const Backend = struct {
         l.spans = &.{};
     }
 
-    fn resumeAt(x: *Backend, s: *Stream, l: *const Lane, len: usize) usize {
+    fn resumeAt(x: *Backend, s: *Stream, l: *Lane, len: usize) usize {
         const saved = s.reuse.saved orelse return 0;
         const k: *const snap.Saved = @ptrCast(@alignCast(saved));
         if (k.at != s.reuse.at or k.at == 0 or k.at >= len) {
@@ -332,13 +333,11 @@ pub const Backend = struct {
             return 0;
         };
         s.cached = k.at;
-        // The drafter keeps no taps in the prompt cache: re-run the restored rows it reads (window plus a block).
-        if (s.drafts) {
-            const from = (len - 1) -| (c.sliding_window + 16);
-            if (from < k.at) {
-                s.rebuilt = @intCast(from);
-                return from;
-            }
+        l.hi = k.at;
+        // The state kept the tapped rows the DFlash-2 drafter reads (window plus a block); it absorbs them from there.
+        if (s.drafts and x.m.n_taps > 0) {
+            const from = @max((len - 1) -| (c.sliding_window + 16), k.at - snap.taps(k.at));
+            if (from < k.at) s.rebuilt = @intCast(from);
         }
         return k.at;
     }
