@@ -15,10 +15,9 @@ pub const block: usize = 256;
 pub const record: usize = 2304;
 /// Projections one launch may group.
 pub const most_parts: usize = 4;
-/// Rows one launch serves; `go` runs wider calls in slices of this many.
-pub const most_rows: usize = 128;
-/// Waves a workgroup (quant/nvfp4_wmma.hpp's kNv4LdsWaves).
+/// Waves a workgroup (quant/nvfp4_wmma.hpp's kNv4LdsWaves), and r16's (kNv4R16Waves).
 const waves: u32 = 8;
+const r16_waves: u32 = 4;
 
 /// What the launch stores: f32, BF16, or BF16 silu(part 0) * part 1 into part 0's out (gate | up, equal shapes).
 pub const Epi = enum(c_int) { f32 = 0, bf16 = 1, swiglu = 2 };
@@ -57,10 +56,24 @@ pub fn fits(n: usize, k: usize) bool {
     return n > 0 and k > 0 and n % 32 == 0 and k % block == 0 and k <= std.math.maxInt(c_int);
 }
 
+/// The kernel a launch takes: r16/r32/r64 to 64 rows (SwiGLU pairs at 17-32), then wide slices picked by tile count.
+pub const Kind = enum { r16, r32, r32_pair, r64, w64, w128, w128_pair };
+
+pub fn choose(m: usize, epi: Epi, tiles16: usize) Kind {
+    if (m <= 16) return .r16;
+    if (m <= 32) return if (epi == .swiglu) .r32_pair else .r32;
+    if (m <= 64) return .r64;
+    if (epi == .swiglu or tiles16 >= 2048 or (tiles16 <= 480 and m > 128)) return .w128_pair;
+    return if (tiles16 > 480) .w64 else .w128;
+}
+
+/// Columns one tile unit covers: two tiles for the pair kernel off SwiGLU.
+fn unitCols(kind: Kind, epi: Epi) usize {
+    return if (kind == .w128_pair and epi != .swiglu) 32 else 16;
+}
+
 pub const Kernels = struct {
-    /// Up to 16, 32, 64 and 128 rows, and SwiGLU's 17 to 32 rows with gate and up on one wave.
-    rows: [4]Function,
-    pair32: Function,
+    fns: std.EnumArray(Kind, Function),
     pack_fn: Function,
     /// Only gfx12 builds carry the WMMA bodies; elsewhere the symbols trap and `go` refuses.
     wmma12: bool,
@@ -68,8 +81,15 @@ pub const Kernels = struct {
     /// `tiles` is dot2_tiles.hip's module.
     pub fn load(tiles: Module, wmma12: bool) Error!Kernels {
         return .{
-            .rows = .{ try tiles.function("tf_nv4_r16"), try tiles.function("tf_nv4_r32"), try tiles.function("tf_nv4_r64"), try tiles.function("tf_nv4_r128") },
-            .pair32 = try tiles.function("tf_nv4_r32_pair"),
+            .fns = .init(.{
+                .r16 = try tiles.function("tf_nv4_r16"),
+                .r32 = try tiles.function("tf_nv4_r32"),
+                .r32_pair = try tiles.function("tf_nv4_r32_pair"),
+                .r64 = try tiles.function("tf_nv4_r64"),
+                .w64 = try tiles.function("tf_nv4_w64"),
+                .w128 = try tiles.function("tf_nv4_w128"),
+                .w128_pair = try tiles.function("tf_nv4_w128_pair"),
+            }),
             .pack_fn = try tiles.function("tf_nv4_pack"),
             .wmma12 = wmma12,
         };
@@ -93,23 +113,20 @@ pub const Kernels = struct {
     pub fn go(k: *const Kernels, r: *const runtime.Runtime, x: u64, ldx: usize, m: usize, kdim: usize, parts: []const Part, epi: Epi, s: abi.Stream) Error!void {
         if (!k.wmma12) return error.Invalid;
         const base = try args(x, ldx, m, kdim, parts, epi);
-        const width: usize = if (epi == .f32) 4 else 2;
-        var done: usize = 0;
-        while (done < m) : (done += most_rows) {
-            const rows = @min(most_rows, m - done);
-            const which: usize = if (rows <= 16) 0 else if (rows <= 32) 1 else if (rows <= 64) 2 else 3;
-            const pair = which == 1 and epi == .swiglu;
-            var a = retile(base, parts, epi);
-            a.x = x + done * ldx * 2;
-            a.m = @intCast(rows);
-            for (a.mem[0..parts.len], parts) |*mem, p| mem.out = p.out + done * p.ldo * width;
-            // eight waves a workgroup, one tile each; SwiGLU's gate and up take two waves unless paired
-            const per: u32 = if (epi == .swiglu and !pair) waves / 2 else waves;
-            var la: hl.Args = .{};
-            try la.add(a);
-            const grid: u32 = (@as(u32, @intCast(a.tiles)) + per - 1) / per;
-            try go_(r, if (pair) k.pair32 else k.rows[which], .{ .x = grid }, .{ .x = waves * 32 }, s, &la);
-        }
+        const kind = choose(m, epi, @intCast(retile(base, parts, epi, 16).tiles));
+        const a = retile(base, parts, epi, unitCols(kind, epi));
+        const tiles: u32 = @intCast(a.tiles);
+        var la: hl.Args = .{};
+        try la.add(a);
+        // one tile unit a wave; narrow SwiGLU's gate and up take two waves unless paired; wide kernels add row slices
+        const w: u32 = if (kind == .r16) r16_waves else waves;
+        const grid: u32 = switch (kind) {
+            .r16, .r32, .r64 => ceilDiv(tiles, if (epi == .swiglu) w / 2 else w),
+            .r32_pair => ceilDiv(tiles, waves),
+            .w64 => ceilDiv(tiles, waves) * ceilDiv(@intCast(m), 64),
+            .w128, .w128_pair => ceilDiv(tiles, waves) * ceilDiv(@intCast(m), 128),
+        };
+        try go_(r, k.fns.get(kind), .{ .x = grid }, .{ .x = w * 32 }, s, &la);
     }
 
     fn go_(r: *const runtime.Runtime, f: Function, grid: hl.Dim3, blk: hl.Dim3, s: abi.Stream, a: *hl.Args) Error!void {
@@ -120,7 +137,7 @@ pub const Kernels = struct {
 
 /// The launch's arguments before tiling, every refusal checked here.
 pub fn args(x: u64, ldx: usize, m: usize, kdim: usize, parts: []const Part, epi: Epi) Error!Args {
-    if (m == 0 or parts.len == 0 or parts.len > most_parts or ldx < kdim or x % 16 != 0 or ldx % 8 != 0) return error.Invalid;
+    if (m == 0 or m > std.math.maxInt(c_int) or parts.len == 0 or parts.len > most_parts or ldx < kdim or x % 16 != 0 or ldx % 8 != 0) return error.Invalid;
     if (epi == .swiglu and (parts.len != 2 or parts[0].n != parts[1].n)) return error.Invalid;
     var a: Args = .{ .x = x, .ldx = @intCast(ldx), .m = 0, .k = @intCast(kdim), .members = @intCast(parts.len), .epi = @backingInt(epi), .tiles = 0, .mem = undefined };
     for (&a.mem) |*mem| mem.* = .{ .pack = 0, .out = 0, .global = 0, .n = 0, .ldo = 0, .tiles = 0 };
@@ -128,13 +145,17 @@ pub fn args(x: u64, ldx: usize, m: usize, kdim: usize, parts: []const Part, epi:
         if (!fits(p.n, kdim) or p.ldo < p.n or p.pack % 16 != 0) return error.Invalid;
         a.mem[i] = .{ .pack = p.pack, .out = p.out, .global = p.global, .n = @intCast(p.n), .ldo = @intCast(p.ldo), .tiles = 0 };
     }
+    a.m = @intCast(m);
     return a;
 }
 
-/// Each member's cumulative 16-column tiles; SwiGLU counts gate's only.
-fn retile(a: Args, parts: []const Part, epi: Epi) Args {
+fn ceilDiv(a: u32, b: u32) u32 {
+    return (a + b - 1) / b;
+}
+
+/// Each member's cumulative tile units of `cols` columns; SwiGLU counts gate's 16-column tiles only.
+fn retile(a: Args, parts: []const Part, epi: Epi, cols: usize) Args {
     var b = a;
-    const cols: usize = 16;
     var total: usize = 0;
     for (parts, 0..) |p, i| {
         if (epi == .swiglu and i == 1) {
@@ -158,6 +179,17 @@ test "records keep the checkpoint's byte count" {
     try std.testing.expectEqual(@as(usize, 6656 * 4096 / 2 + 6656 * 4096 / 16), packBytes(6656, 4096));
     try std.testing.expect(!fits(6656, 4000));
     try std.testing.expect(!fits(6640, 4096));
+}
+
+test "the pick follows the measured table" {
+    try std.testing.expectEqual(Kind.r16, choose(16, .swiglu, 1248));
+    try std.testing.expectEqual(Kind.r32_pair, choose(17, .swiglu, 1248));
+    try std.testing.expectEqual(Kind.r64, choose(64, .f32, 416));
+    try std.testing.expectEqual(Kind.w128_pair, choose(65, .swiglu, 1248));
+    try std.testing.expectEqual(Kind.w64, choose(128, .bf16, 544));
+    try std.testing.expectEqual(Kind.w128, choose(128, .f32, 416));
+    try std.testing.expectEqual(Kind.w128_pair, choose(129, .f32, 416));
+    try std.testing.expectEqual(Kind.w128_pair, choose(128, .f32, 12628));
 }
 
 test "refusals" {

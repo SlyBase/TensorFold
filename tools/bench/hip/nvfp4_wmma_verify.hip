@@ -35,38 +35,47 @@ struct Part {
     int n, ldo;
 };
 
-// The launch policy of zig/src/hip/launches/nvfp4_wmma.zig: one tile a wave on eight-wave workgroups, slices of 128 rows.
+// The launch policy of zig/src/hip/launches/nvfp4_wmma.zig (choose, unitCols, go).
 static void go(const void* x, int m, int k, const Part* parts, int np, int epi, hipStream_t s) {
-    const int width = epi == 0 ? 4 : 2;
-    for (int done = 0; done < m; done += 128) {
-        const int rows = std::min(128, m - done);
-        const bool pair = epi == 2 && rows > 16 && rows <= 32;
-        Nv4Wmma a{};
-        a.x = static_cast<const char*>(x) + static_cast<size_t>(done) * k * 2;
-        a.ldx = k;
-        a.m = rows;
-        a.k = k;
-        a.members = np;
-        a.epi = epi;
-        int tiles = 0;
-        for (int i = 0; i < np; ++i) {
-            auto& M = a.mem[i];
-            M.pack = parts[i].pack;
-            M.out = static_cast<char*>(parts[i].out) + static_cast<size_t>(done) * parts[i].ldo * width;
-            M.global = parts[i].global;
-            M.n = parts[i].n;
-            M.ldo = parts[i].ldo;
-            if (!(epi == 2 && i == 1)) tiles += parts[i].n / 16;
-            M.tiles = tiles;
-        }
-        a.tiles = tiles;
-        const int per = epi == 2 && !pair ? 4 : 8;
-        const int grid = (tiles + per - 1) / per;
-        if (pair) tf_nv4_r32_pair<<<grid, 256, 0, s>>>(a);
-        else if (rows <= 16) tf_nv4_r16<<<grid, 256, 0, s>>>(a);
-        else if (rows <= 32) tf_nv4_r32<<<grid, 256, 0, s>>>(a);
-        else if (rows <= 64) tf_nv4_r64<<<grid, 256, 0, s>>>(a);
-        else tf_nv4_r128<<<grid, 256, 0, s>>>(a);
+    int tiles16 = 0;
+    for (int i = 0; i < np; ++i) tiles16 += epi == 2 && i == 1 ? 0 : parts[i].n / 16;
+    enum { R16, R32, R32_PAIR, R64, W64, W128, W128_PAIR } kind;
+    if (m <= 16) kind = R16;
+    else if (m <= 32) kind = epi == 2 ? R32_PAIR : R32;
+    else if (m <= 64) kind = R64;
+    else if (epi == 2 || tiles16 >= 2048 || (tiles16 <= 480 && m > 128)) kind = W128_PAIR;
+    else kind = tiles16 > 480 ? W64 : W128;
+    const int cols = kind == W128_PAIR && epi != 2 ? 32 : 16;
+    Nv4Wmma a{};
+    a.x = x;
+    a.ldx = k;
+    a.m = m;
+    a.k = k;
+    a.members = np;
+    a.epi = epi;
+    int tiles = 0;
+    for (int i = 0; i < np; ++i) {
+        auto& M = a.mem[i];
+        M.pack = parts[i].pack;
+        M.out = parts[i].out;
+        M.global = parts[i].global;
+        M.n = parts[i].n;
+        M.ldo = parts[i].ldo;
+        if (!(epi == 2 && i == 1)) tiles += parts[i].n / cols;
+        M.tiles = tiles;
+    }
+    a.tiles = tiles;
+    const int waves = kind == R16 ? 4 : 8, per = epi == 2 && kind != R32_PAIR ? waves / 2 : waves;
+    const int narrow = (tiles + per - 1) / per;
+    const int wide = (tiles + 7) / 8 * ((m + (kind == W64 ? 63 : 127)) / (kind == W64 ? 64 : 128));
+    switch (kind) {
+        case R16: tf_nv4_r16<<<narrow, 128, 0, s>>>(a); break;
+        case R32: tf_nv4_r32<<<narrow, 256, 0, s>>>(a); break;
+        case R32_PAIR: tf_nv4_r32_pair<<<narrow, 256, 0, s>>>(a); break;
+        case R64: tf_nv4_r64<<<narrow, 256, 0, s>>>(a); break;
+        case W64: tf_nv4_w64<<<wide, 256, 0, s>>>(a); break;
+        case W128: tf_nv4_w128<<<wide, 256, 0, s>>>(a); break;
+        case W128_PAIR: tf_nv4_w128_pair<<<wide, 256, 0, s>>>(a); break;
     }
 }
 
@@ -134,7 +143,7 @@ static void verify(const std::vector<int>& ms) {
         l.down = make_pack(H, F);
     }
     uint8_t* head = make_pack(V, H);
-    const int MM = 128;
+    const int MM = 256;
     void *xh, *xq, *xf, *oq, *oh, *of, *ol;
     CK(hipMalloc(&xh, MM * H * 2));
     CK(hipMalloc(&xq, MM * Q * 2));
@@ -169,8 +178,11 @@ static void verify(const std::vector<int>& ms) {
             go(xh, m, H, &ph, 1, 0, s);
         });
         const float hd = timed(s, 5, [&] { go(xh, m, H, &ph, 1, 0, s); });
-        printf("  m=%3d  verify %7.3f ms (%5.1f%% of roof)  52 layers %7.3f ms  lm_head %6.3f ms  one layer (warm-ish) %6.1f us\n", m, all,
-               total / 635e6 / all * 100, all - hd, hd, one * 1000);
+        // BF16 WMMA roof: 2 m flops a weight (bytes * 16 / 9 weights) at the measured 196 TFLOPS
+        const double flops = 2.0 * m * total * 16 / 9;
+        const double roof = std::max(total / 635e6, flops / 196e9);
+        printf("  m=%3d  verify %7.3f ms (%5.1f%% of %.2f ms roof, %5.1f TFLOPS)  52 layers %7.3f ms  lm_head %6.3f ms  one layer (warm-ish) %6.1f us\n", m,
+               all, roof / all * 100, roof, flops / all / 1e9, all - hd, hd, one * 1000);
     }
 }
 
@@ -193,9 +205,9 @@ static void baseline(const std::vector<int>& ms) {
             p[i] = make_pack(sh.n, sh.k);
         }
         void *x, *out;
-        CK(hipMalloc(&x, 128 * sh.k * 2));
-        CK(hipMemset(x, 0x3c, 128 * sh.k * 2));
-        CK(hipMalloc(&out, static_cast<size_t>(128) * sh.n * 4));
+        CK(hipMalloc(&x, 256 * sh.k * 2));
+        CK(hipMemset(x, 0x3c, 256 * sh.k * 2));
+        CK(hipMalloc(&out, static_cast<size_t>(256) * sh.n * 4));
         const double wb = static_cast<double>(sh.n) * sh.k * 9 / 16;
         for (int m : ms) {
             tf::rocm::Nvfp4 a{};
@@ -245,7 +257,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "usage: %s verify|baseline [m,...]\n", argv[0]);
         return 2;
     }
-    std::vector<int> ms = {1, 2, 4, 8, 16, 32, 64, 128};
+    std::vector<int> ms = {1, 2, 4, 8, 16, 32, 64, 128, 256};
     if (argc > 2) {
         ms.clear();
         for (char* p = argv[2]; *p;) {

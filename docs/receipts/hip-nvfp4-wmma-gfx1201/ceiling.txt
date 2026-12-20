@@ -1,0 +1,9 @@
+WMMA + LDS fragments, full card              MW= 8 NT=2 waves= 8 grid=2048   177.8 TFLOPS
++ NVFP4 dequant, full card                   MW= 8 NT=2 waves= 8 grid=2048   153.6 TFLOPS
+WMMA + LDS, 128 workgroups                   MW= 8 NT=2 waves= 8 grid= 128   173.7 TFLOPS
++ dequant, 128 workgroups                    MW= 8 NT=2 waves= 8 grid= 128   146.4 TFLOPS
++ barriers + streamed weights (w128_pair)    MW= 8 NT=2 waves= 8 grid= 128   142.9 TFLOPS
+same, one tile a wave (w128)                 MW= 8 NT=1 waves= 8 grid= 128   135.4 TFLOPS
+same, 16 waves of 64 rows                    MW= 4 NT=2 waves=16 grid= 128   114.4 TFLOPS
+same, 256 rows a wave                        MW=16 NT=1 waves= 8 grid= 128   150.0 TFLOPS
+256 rows a wave without dequant              MW=16 NT=1 waves= 8 grid= 128   169.8 TFLOPS

@@ -10,7 +10,7 @@ const g = contract.gates;
 const quant = core.quant;
 const nw = hip.nvfp4_wmma;
 
-/// The registrations: three epilogues, one row a launch against all rows, and the two planted controls.
+/// The registrations: three epilogues, one row a launch against all rows, and the three planted controls.
 pub const Mode = enum {
     f32,
     bf16,
@@ -21,11 +21,14 @@ pub const Mode = enum {
     ctl_bf16_sum,
     /// One-row launches summing each step's K halves high half first: red at gate 3 against the all-rows launch.
     ctl_halves,
+    /// The 128-row wide kernel with each 16-deep step summed in BF16: red at gate 4.
+    ctl_wide_bf16_sum,
 
     pub fn symbol(m: Mode) [:0]const u8 {
         return switch (m) {
             .ctl_bf16_sum => "tf_ctl_nv4_bf16_sum",
             .ctl_halves => "tf_ctl_nv4_halves",
+            .ctl_wide_bf16_sum => "tf_ctl_nv4_wide_bf16_sum",
             else => unreachable,
         };
     }
@@ -38,9 +41,9 @@ pub const Mode = enum {
         };
     }
 
-    fn control(m: Mode) ?g.Gate {
+    pub fn control(m: Mode) ?g.Gate {
         return switch (m) {
-            .ctl_bf16_sum => .sums,
+            .ctl_bf16_sum, .ctl_wide_bf16_sum => .sums,
             .ctl_halves => .shapes,
             else => null,
         };
@@ -52,30 +55,33 @@ fn depth(s: c.Shape) usize {
     return @FieldType(hip.Launcher, "dense").depthWmma12(s.k);
 }
 
-/// Every row slice (16, 32, 64 and 128 rows, 129 in two slices) at k 256 to 1024 and 16384, one to three groups.
+/// Every `choose` pick: r16, r32, r64, w128, w128_pair (129+ rows or 2048+ tiles), w64 (481-2047 tiles); 1-3 groups.
 const served = [_]c.Shape{
-    .{ .rows = 1, .n = 64, .k = 256 },    .{ .rows = 7, .n = 128, .k = 512 },   .{ .rows = 16, .n = 96, .k = 1024 },
-    .{ .rows = 17, .n = 256, .k = 256 },  .{ .rows = 32, .n = 64, .k = 1024 },  .{ .rows = 33, .n = 160, .k = 512 },
-    .{ .rows = 64, .n = 256, .k = 1024 }, .{ .rows = 65, .n = 64, .k = 512 },   .{ .rows = 128, .n = 128, .k = 256 },
-    .{ .rows = 129, .n = 96, .k = 1024 }, .{ .rows = 1, .n = 64, .k = 16384 },  .{ .rows = 7, .n = 64, .k = 16384 },
-    .{ .rows = 17, .n = 64, .k = 16384 }, .{ .rows = 32, .n = 96, .k = 16384 }, .{ .rows = 33, .n = 64, .k = 16384 },
+    .{ .rows = 1, .n = 64, .k = 256 },    .{ .rows = 7, .n = 128, .k = 512 },    .{ .rows = 16, .n = 96, .k = 1024 },
+    .{ .rows = 17, .n = 256, .k = 256 },  .{ .rows = 32, .n = 64, .k = 1024 },   .{ .rows = 33, .n = 160, .k = 512 },
+    .{ .rows = 64, .n = 256, .k = 1024 }, .{ .rows = 65, .n = 64, .k = 512 },    .{ .rows = 100, .n = 256, .k = 256 },
+    .{ .rows = 128, .n = 128, .k = 256 }, .{ .rows = 129, .n = 96, .k = 1024 },  .{ .rows = 200, .n = 160, .k = 256 },
+    .{ .rows = 256, .n = 64, .k = 512 },  .{ .rows = 100, .n = 7712, .k = 256 }, .{ .rows = 65, .n = 32768, .k = 256 },
+    .{ .rows = 1, .n = 64, .k = 16384 },  .{ .rows = 7, .n = 64, .k = 16384 },   .{ .rows = 33, .n = 64, .k = 16384 },
 };
 
-/// SwiGLU: gate and up on two waves meeting in LDS, on one wave (pair) from 17 to 32 rows.
+/// SwiGLU: gate and up on two waves meeting in LDS to 64 rows, paired at 17-32 rows and on the wide kernel past 64.
 const served_swiglu = [_]c.Shape{
     .{ .rows = 1, .n = 64, .k = 256 },   .{ .rows = 7, .n = 128, .k = 1024 }, .{ .rows = 16, .n = 64, .k = 512 },
     .{ .rows = 17, .n = 96, .k = 256 },  .{ .rows = 32, .n = 64, .k = 1024 }, .{ .rows = 33, .n = 128, .k = 512 },
-    .{ .rows = 64, .n = 96, .k = 512 },  .{ .rows = 65, .n = 64, .k = 256 },  .{ .rows = 128, .n = 64, .k = 512 },
-    .{ .rows = 129, .n = 32, .k = 256 }, .{ .rows = 4, .n = 64, .k = 4096 },
+    .{ .rows = 64, .n = 96, .k = 512 },  .{ .rows = 65, .n = 64, .k = 256 },  .{ .rows = 100, .n = 128, .k = 256 },
+    .{ .rows = 128, .n = 64, .k = 512 }, .{ .rows = 129, .n = 32, .k = 256 }, .{ .rows = 200, .n = 96, .k = 256 },
+    .{ .rows = 256, .n = 64, .k = 256 }, .{ .rows = 4, .n = 64, .k = 4096 },
 };
 
 /// The controls' own shapes: one launch of up to 16 rows for gate 4, each row slice's baseline for gate 3.
 const served_bf16_sum = [_]c.Shape{.{ .rows = 4, .n = 64, .k = 4096 }};
-const served_halves = [_]c.Shape{ .{ .rows = 7, .n = 64, .k = 1024 }, .{ .rows = 17, .n = 96, .k = 512 }, .{ .rows = 65, .n = 128, .k = 256 } };
+const served_halves = [_]c.Shape{ .{ .rows = 7, .n = 64, .k = 1024 }, .{ .rows = 17, .n = 96, .k = 512 }, .{ .rows = 200, .n = 128, .k = 256 } };
+const served_wide_bf16_sum = [_]c.Shape{.{ .rows = 200, .n = 64, .k = 4096 }};
 
 pub fn spec(m: Mode) c.Spec {
     const tiles: [3]c.Tile = switch (m) {
-        .f32, .bf16, .swiglu, .rows => .{ .{ .size = nw.most_rows }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = nw.block, .step = nw.block, .min = nw.block } },
+        .f32, .bf16, .swiglu, .rows => .{ .{ .size = 128 }, .{ .size = 32, .step = 32, .min = 32 }, .{ .size = nw.block, .step = nw.block, .min = nw.block } },
         else => .{ .{}, .{}, .{} },
     };
     return .{
@@ -86,6 +92,7 @@ pub fn spec(m: Mode) c.Spec {
             .rows => "hip tf_nv4 NVFP4 W4A16 WMMA, one row a launch",
             .ctl_bf16_sum => "control: NVFP4 WMMA tile summed in bf16",
             .ctl_halves => "control: NVFP4 WMMA one-row launch summing K halves high first",
+            .ctl_wide_bf16_sum => "control: NVFP4 WMMA wide 128-row tile summed in bf16",
         },
         .accum = .f32,
         .depth = depth,
@@ -96,6 +103,7 @@ pub fn spec(m: Mode) c.Spec {
             .swiglu => &served_swiglu,
             .ctl_bf16_sum => &served_bf16_sum,
             .ctl_halves => &served_halves,
+            .ctl_wide_bf16_sum => &served_wide_bf16_sum,
             else => &served,
         },
         .tiles = tiles,
@@ -259,8 +267,8 @@ pub const Nv4 = struct {
         return buf[0..t.split.len];
     }
 
-    /// A planted kernel shaped as tf_nv4_r16: up to 16 rows, a 16-column tile a wave, eight waves a workgroup.
-    fn launchPlanted(t: *Nv4, f: hip.Function, x: u64, m: usize, ps: []const nw.Part) !void {
+    /// A planted kernel: a 16-column tile a wave, eight waves a workgroup; wide adds 128-row slices to the grid.
+    fn launchPlanted(t: *Nv4, f: hip.Function, x: u64, m: usize, ps: []const nw.Part, wide: bool) !void {
         const s = t.shape;
         var a = try nw.args(x, s.k, m, s.k, ps, .f32);
         var total: usize = 0;
@@ -272,7 +280,7 @@ pub const Nv4 = struct {
         a.m = @intCast(m);
         var la: hip.launch.Args = .{};
         try la.add(a);
-        try hip.launch.launch(f, .{ .grid = .{ .x = @intCast((total + 7) / 8) }, .block = .{ .x = 256 } }, t.rig.s, &la);
+        try hip.launch.launch(f, .{ .grid = .{ .x = @intCast((total + 7) / 8 * if (wide) (m + 127) / 128 else 1) }, .block = .{ .x = 256 } }, t.rig.s, &la);
     }
 
     pub fn run(t: *Nv4) !void {
@@ -284,10 +292,10 @@ pub const Nv4 = struct {
                 const all = t.parts(t.out + r * s.n * 4, &buf);
                 for (all) |part| {
                     const x = t.dx + r * s.k * 2;
-                    if (t.planted) |f| try t.launchPlanted(f, x, 1, &.{part}) else try t.l.nvfp4_wmma.go(t.l.r, x, s.k, 1, s.k, &.{part}, .f32, t.rig.s.handle);
+                    if (t.planted) |f| try t.launchPlanted(f, x, 1, &.{part}, false) else try t.l.nvfp4_wmma.go(t.l.r, x, s.k, 1, s.k, &.{part}, .f32, t.rig.s.handle);
                 }
             },
-            .ctl_bf16_sum => try t.launchPlanted(t.planted.?, t.dx, s.rows, t.parts(t.out, &buf)),
+            .ctl_bf16_sum, .ctl_wide_bf16_sum => try t.launchPlanted(t.planted.?, t.dx, s.rows, t.parts(t.out, &buf), t.mode == .ctl_wide_bf16_sum),
             else => try t.l.nvfp4_wmma.go(t.l.r, t.dx, s.k, s.rows, s.k, t.parts(t.out, &buf), t.mode.epi(), t.rig.s.handle),
         }
         try t.rig.s.synchronize();

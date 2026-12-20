@@ -352,7 +352,7 @@ fn run(a: std.mem.Allocator, io: std.Io) !usize {
     defer for (&nv4_wmma) |*x| x.deinit();
     if (l.nvfp4_wmma.wmma12) {
         for (&nv4_wmma) |*x| {
-            if (x.mode == .ctl_bf16_sum or x.mode == .ctl_halves) x.planted = try ctl.function(x.mode.symbol());
+            if (x.mode.control() != null) x.planted = try ctl.function(x.mode.symbol());
             try kernels.append(a, x.kernel());
         }
     } else std.debug.print("N/A  hip tf_nv4 NVFP4 W4A16 WMMA: not served off gfx12\n", .{});

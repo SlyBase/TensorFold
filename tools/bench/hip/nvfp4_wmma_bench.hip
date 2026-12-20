@@ -120,16 +120,36 @@ static uint32_t rnd() {
 
 // The launch policy of zig/src/hip/launches/nvfp4_wmma.zig: one tile a wave on eight-wave workgroups, SwiGLU's gate
 // and up meeting in LDS except at 17 to 32 rows, where one wave reads both.
-static void launch(const Nv4Wmma& a, hipStream_t s) {
-    const int m = a.m;
-    const bool pair = a.epi == 2 && m > 16 && m <= 32;
-    const int per = a.epi == 2 && !pair ? 4 : 8;
-    const int grid = (a.tiles + per - 1) / per;
-    if (pair) tf_nv4_r32_pair<<<grid, 256, 0, s>>>(a);
-    else if (m <= 16) tf_nv4_r16<<<grid, 256, 0, s>>>(a);
-    else if (m <= 32) tf_nv4_r32<<<grid, 256, 0, s>>>(a);
-    else if (m <= 64) tf_nv4_r64<<<grid, 256, 0, s>>>(a);
-    else tf_nv4_r128<<<grid, 256, 0, s>>>(a);
+// The launch policy of zig/src/hip/launches/nvfp4_wmma.zig. Up to 64 rows: one tile a wave on eight-wave
+// workgroups (four up to 16 rows), SwiGLU's gate and up meeting in LDS except at 17 to 32 rows, where one wave reads both. More rows: the
+// wide kernels with row slices in the grid, picked by tile count.
+enum Kind { R16, R32, R32_PAIR, R64, W64, W128, W128_PAIR };
+static Kind choose(int m, int epi, int tiles16) {
+    if (m <= 16) return R16;
+    if (m <= 32) return epi == 2 ? R32_PAIR : R32;
+    if (m <= 64) return R64;
+    if (epi == 2 || tiles16 >= 2048 || (tiles16 <= 480 && m > 128)) return W128_PAIR;
+    return tiles16 > 480 ? W64 : W128;
+}
+// Columns one tile unit covers: two tiles for the pair kernel off SwiGLU.
+static int unit_cols(Kind k, int epi) { return k == W128_PAIR && epi != 2 ? 32 : 16; }
+
+static void launch(const Nv4Wmma& a, Kind k, hipStream_t s) {
+    if (k <= R64) {
+        const int waves = k == R16 ? 4 : 8;
+        const int per = a.epi == 2 && k != R32_PAIR ? waves / 2 : waves;
+        const int grid = (a.tiles + per - 1) / per;
+        if (k == R16) tf_nv4_r16<<<grid, 128, 0, s>>>(a);
+        else if (k == R32) tf_nv4_r32<<<grid, 256, 0, s>>>(a);
+        else if (k == R32_PAIR) tf_nv4_r32_pair<<<grid, 256, 0, s>>>(a);
+        else tf_nv4_r64<<<grid, 256, 0, s>>>(a);
+        return;
+    }
+    const int rows = k == W64 ? 64 : 128, slices = (a.m + rows - 1) / rows;
+    const int grid = (a.tiles + 7) / 8 * slices;
+    if (k == W64) tf_nv4_w64<<<grid, 256, 0, s>>>(a);
+    else if (k == W128) tf_nv4_w128<<<grid, 256, 0, s>>>(a);
+    else tf_nv4_w128_pair<<<grid, 256, 0, s>>>(a);
 }
 
 int main(int argc, char** argv) {
@@ -138,7 +158,7 @@ int main(int argc, char** argv) {
                           "gu_plain:39936:6656:2", "down:6656:19968", "lm_head:202048:6656", "dkv:2048:6656:2"};
     std::vector<std::string> args;
     int reps = 20;
-    std::vector<int> ms = {1, 2, 4, 8, 16, 32, 64, 128};
+    std::vector<int> ms = {1, 2, 4, 8, 16, 32, 64, 128, 256};
     bool check = true;
     for (int i = 1; i < argc; ++i) {
         std::string s = argv[i];
@@ -177,7 +197,7 @@ int main(int argc, char** argv) {
     hipEvent_t e0, e1;
     CK(hipEventCreate(&e0));
     CK(hipEventCreate(&e1));
-    const int MMAX = 128;
+    const int MMAX = 256;
 
     for (const Shape& sh : shapes) {
         const int N = sh.n, K = sh.k, mem = sh.members;
@@ -227,7 +247,7 @@ int main(int argc, char** argv) {
             a.members = sh.epi == 2 ? 2 : mem;
             a.epi = sh.epi;
             int tiles = 0;
-            const int cols_per = 16;
+            const int cols_per = unit_cols(choose(m, sh.epi, (sh.epi == 2 ? nper : N) / 16), sh.epi);
             for (int i = 0; i < a.members; ++i) {
                 auto& M = a.mem[i];
                 M.pack = dc[l] + static_cast<size_t>(i) * nper * K / 16 * 9;
@@ -240,7 +260,7 @@ int main(int argc, char** argv) {
             }
             if (sh.epi == 2) a.mem[1].tiles = tiles;
             a.tiles = tiles;
-            return std::make_pair(a, tiles);
+            return std::make_pair(a, choose(m, sh.epi, (sh.epi == 2 ? nper : N) / 16));
         };
 
         // exactness and row invariance
@@ -249,9 +269,9 @@ int main(int argc, char** argv) {
         long long bad = 0;
         if (check) {
             for (int m : ms) {
-                auto [a, grid] = make(0, m);
+                auto [a, kind] = make(0, m);
                 CK(hipMemsetAsync(dout, 0xff, static_cast<size_t>(MMAX) * N * 4, st));
-                launch(a, st);
+                launch(a, kind, st);
                 CK(hipStreamSynchronize(st));
                 std::vector<uint8_t> o(static_cast<size_t>(m) * ocols * osz);
                 CK(hipMemcpy(o.data(), dout, o.size(), hipMemcpyDeviceToHost));
@@ -321,7 +341,7 @@ int main(int argc, char** argv) {
                sh.name.c_str(), N, K, mem, sh.epi, L, worst, worst <= 1 ? "PASS" : "FAIL", bad,
                bad == 0 ? "PASS" : "FAIL");
         {
-            std::vector<std::pair<Nv4Wmma, int>> as;
+            std::vector<std::pair<Nv4Wmma, Kind>> as;
             for (int l = 0; l < L; ++l) as.push_back(make(l, 1));
             const int pt = N / 16;
             for (int v : {0, -1, -2}) {
@@ -347,15 +367,15 @@ int main(int argc, char** argv) {
             }
         }
         for (int m : ms) {
-            std::vector<std::pair<Nv4Wmma, int>> as;
+            std::vector<std::pair<Nv4Wmma, Kind>> as;
             for (int l = 0; l < L; ++l) as.push_back(make(l, m));
-            for (int l = 0; l < L; ++l) launch(as[l].first, st);
+            for (int l = 0; l < L; ++l) launch(as[l].first, as[l].second, st);
             CK(hipStreamSynchronize(st));
             std::vector<float> t;
             for (int rr = 0; rr < 5; ++rr) {
                 CK(hipEventRecord(e0, st));
                 for (int i = 0; i < reps; ++i)
-                    for (int l = 0; l < L; ++l) launch(as[l].first, st);
+                    for (int l = 0; l < L; ++l) launch(as[l].first, as[l].second, st);
                 CK(hipEventRecord(e1, st));
                 CK(hipEventSynchronize(e1));
                 float ms_;

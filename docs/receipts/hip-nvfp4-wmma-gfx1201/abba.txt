@@ -1,0 +1,34 @@
+== old
+whole verify: 52 layers x 272.2 MB + lm_head 756.5 MB = 14.911 GB; roof at 635 GB/s 23.48 ms
+  m=  1  verify  25.325 ms ( 92.7% of roof)  52 layers  24.106 ms  lm_head  1.219 ms  one layer (warm-ish)  466.8 us
+  m= 16  verify  26.185 ms ( 89.7% of roof)  52 layers  24.883 ms  lm_head  1.302 ms  one layer (warm-ish)  475.2 us
+  m= 64  verify  41.153 ms ( 57.1% of roof)  52 layers  39.441 ms  lm_head  1.711 ms  one layer (warm-ish)  703.1 us
+  m=128  verify  83.238 ms ( 28.2% of roof)  52 layers  79.606 ms  lm_head  3.632 ms  one layer (warm-ish) 1615.0 us
+== new
+whole verify: 52 layers x 272.2 MB + lm_head 756.5 MB = 14.911 GB; roof at 635 GB/s 23.48 ms
+  m=  1  verify  24.800 ms ( 94.7% of 23.48 ms roof,   2.1 TFLOPS)  52 layers  23.588 ms  lm_head  1.212 ms  one layer (warm-ish)  457.4 us
+  m=  2  verify  24.872 ms ( 94.4% of 23.48 ms roof,   4.3 TFLOPS)  52 layers  23.656 ms  lm_head  1.216 ms  one layer (warm-ish)  457.4 us
+  m=  4  verify  24.931 ms ( 94.2% of 23.48 ms roof,   8.5 TFLOPS)  52 layers  23.705 ms  lm_head  1.227 ms  one layer (warm-ish)  458.8 us
+  m=  8  verify  25.127 ms ( 93.5% of 23.48 ms roof,  16.9 TFLOPS)  52 layers  23.867 ms  lm_head  1.259 ms  one layer (warm-ish)  462.6 us
+  m= 16  verify  25.627 ms ( 91.6% of 23.48 ms roof,  33.1 TFLOPS)  52 layers  24.325 ms  lm_head  1.302 ms  one layer (warm-ish)  469.2 us
+  m= 32  verify  28.601 ms ( 82.1% of 23.48 ms roof,  59.3 TFLOPS)  52 layers  27.237 ms  lm_head  1.364 ms  one layer (warm-ish)  514.6 us
+  m= 64  verify  41.047 ms ( 57.2% of 23.48 ms roof,  82.7 TFLOPS)  52 layers  39.305 ms  lm_head  1.742 ms  one layer (warm-ish)  747.2 us
+  m=128  verify  68.995 ms ( 50.2% of 34.62 ms roof,  98.4 TFLOPS)  52 layers  66.213 ms  lm_head  2.782 ms  one layer (warm-ish) 1295.6 us
+  m=256  verify 134.808 ms ( 51.4% of 69.25 ms roof, 100.7 TFLOPS)  52 layers 129.251 ms  lm_head  5.557 ms  one layer (warm-ish) 2564.2 us
+== new
+whole verify: 52 layers x 272.2 MB + lm_head 756.5 MB = 14.911 GB; roof at 635 GB/s 23.48 ms
+  m=  1  verify  24.811 ms ( 94.6% of 23.48 ms roof,   2.1 TFLOPS)  52 layers  23.604 ms  lm_head  1.206 ms  one layer (warm-ish)  458.0 us
+  m=  2  verify  24.892 ms ( 94.3% of 23.48 ms roof,   4.3 TFLOPS)  52 layers  23.676 ms  lm_head  1.216 ms  one layer (warm-ish)  457.2 us
+  m=  4  verify  24.936 ms ( 94.2% of 23.48 ms roof,   8.5 TFLOPS)  52 layers  23.711 ms  lm_head  1.226 ms  one layer (warm-ish)  461.4 us
+  m=  8  verify  25.126 ms ( 93.5% of 23.48 ms roof,  16.9 TFLOPS)  52 layers  23.868 ms  lm_head  1.258 ms  one layer (warm-ish)  462.9 us
+  m= 16  verify  25.636 ms ( 91.6% of 23.48 ms roof,  33.1 TFLOPS)  52 layers  24.334 ms  lm_head  1.302 ms  one layer (warm-ish)  469.0 us
+  m= 32  verify  28.686 ms ( 81.9% of 23.48 ms roof,  59.1 TFLOPS)  52 layers  27.316 ms  lm_head  1.370 ms  one layer (warm-ish)  509.9 us
+  m= 64  verify  41.046 ms ( 57.2% of 23.48 ms roof,  82.7 TFLOPS)  52 layers  39.331 ms  lm_head  1.715 ms  one layer (warm-ish)  744.9 us
+  m=128  verify  69.041 ms ( 50.1% of 34.62 ms roof,  98.3 TFLOPS)  52 layers  66.243 ms  lm_head  2.798 ms  one layer (warm-ish) 1313.9 us
+  m=256  verify 135.534 ms ( 51.1% of 69.25 ms roof, 100.1 TFLOPS)  52 layers 129.957 ms  lm_head  5.578 ms  one layer (warm-ish) 2566.4 us
+== old
+whole verify: 52 layers x 272.2 MB + lm_head 756.5 MB = 14.911 GB; roof at 635 GB/s 23.48 ms
+  m=  1  verify  25.335 ms ( 92.7% of roof)  52 layers  24.116 ms  lm_head  1.218 ms  one layer (warm-ish)  469.1 us
+  m= 16  verify  26.006 ms ( 90.3% of roof)  52 layers  24.707 ms  lm_head  1.298 ms  one layer (warm-ish)  477.7 us
+  m= 64  verify  41.018 ms ( 57.2% of roof)  52 layers  39.289 ms  lm_head  1.729 ms  one layer (warm-ish)  722.5 us
+  m=128  verify  83.596 ms ( 28.1% of roof)  52 layers  79.947 ms  lm_head  3.648 ms  one layer (warm-ish) 1625.8 us
