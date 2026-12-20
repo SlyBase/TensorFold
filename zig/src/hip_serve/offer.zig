@@ -23,6 +23,8 @@ pub const Offer = struct {
     /// The family's own store; null whenever its cache is off (no budget or no slots).
     cache: ?*api.prompt_cache.Store = null,
     cache_capacity: ?api.PromptCacheCapacity = null,
+    /// --prompt-cache-disk: the cache's states as images on disk (null: the RAM tier alone).
+    kept: ?Kept = null,
     warm_turns: bool = false,
     /// The family's frame word for an image prompt, in its cache key (LaneHost.frame_key).
     frame_key: ?*const fn (images: []const api.Image) u32 = null,
@@ -34,11 +36,23 @@ pub const Offer = struct {
     policy: ?[]const u8 = null,
 };
 
+/// What the disk tier asks of a family: its states' image (also its store's `rows`), their form, a save and drop.
+pub const Kept = struct {
+    ctx: *anyopaque,
+    image: *const api.prompt_cache.rows.Image,
+    /// The KV form past what the probe shows, bound into the disk identity.
+    facts: []const u64,
+    /// The served window: a whole state at it is what the store's permit takes.
+    longest: u32,
+    save: *const fn (ctx: *anyopaque, s: *lanes.Stream, at: u32) anyerror!api.prompt_cache.Saved,
+    drop: *const fn (ctx: *anyopaque, saved: api.prompt_cache.Saved) void,
+};
+
 test "an empty offer is text only with the host's defaults" {
     const std = @import("std");
     const o: Offer = .{};
     try std.testing.expect(o.text_generation and o.embeddings == null and !o.decides and o.rerank == null and o.readouts == null and o.window == null);
     try std.testing.expect(o.vision == null and o.cache == null and o.cache_capacity == null and !o.warm_turns);
     try std.testing.expect(o.frame_key == null and o.thinking_budget == null and o.on_thread == null and o.policy == null);
-    try std.testing.expect(o.ocr == null);
+    try std.testing.expect(o.ocr == null and o.kept == null);
 }

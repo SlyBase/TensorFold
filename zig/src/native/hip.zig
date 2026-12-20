@@ -343,7 +343,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
         .warm_turns = offer.warm_turns,
         .thinking_budget = offer.thinking_budget orelse true,
     });
-    h.host.cache = offer.cache;
+    h.host.cache = try @import("hip_disk.zig").attached(a, io, o, offer, loaded.backend);
     h.host.frame_key = offer.frame_key;
     h.host.on_thread = offer.on_thread;
     h.host.memory = .{ .read = readMemory };

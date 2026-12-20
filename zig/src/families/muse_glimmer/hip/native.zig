@@ -99,6 +99,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
     return .{ .backend = h.backend(), .facts = h.facts(), .ctx = own, .deinit = release, .streams = e.streams(), .startup = startup, .offer = .{
         .vision = offered,
         .cache = if (e.cache_bytes > 0) &h.store else null,
+        .kept = if (e.cache_bytes > 0) h.kept() else null,
         .cache_capacity = .{ .budget_bytes = e.cache_bytes, .minimum_state_bytes = @import("snap.zig").bytes(1) },
     } };
 }

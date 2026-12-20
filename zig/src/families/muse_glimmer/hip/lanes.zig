@@ -7,6 +7,7 @@ const vision = @import("muse_glimmer_hip_vision");
 const hip = @import("hip");
 const pc = @import("engine_api").prompt_cache;
 const snap = @import("snap.zig");
+const disk = @import("disk.zig");
 
 const Engine = eng.Engine;
 const glue = serve.backend;
@@ -68,7 +69,9 @@ pub const Hip = struct {
     pub fn deinit(h: *Hip) void {
         var it = h.streams.map.valueIterator();
         while (it.next()) |lane| h.release(lane.*);
+        const rows = h.store.disk;
         h.store.deinit();
+        if (rows) |r| r.deinit();
         h.streams.deinit();
         h.tp.deinit();
         h.gpa.free(h.taken);
@@ -248,7 +251,45 @@ pub const Hip = struct {
         snap.drop(of(ptr).gpa, @ptrCast(@alignCast(saved)));
     }
 
-    const snapshots: pc.Snapshots.VTable = .{ .bytes = snapBytes, .save = snapSave, .restore = snapRestore, .drop = snapDrop };
+    const snapshots: pc.Snapshots.VTable = .{ .bytes = snapBytes, .save = snapSave, .restore = snapRestore, .drop = snapDrop, .rows = &image };
+
+    /// The states' disk image (disk.zig), copied on the engine's stream.
+    pub const image: pc.rows.Image = .{ .parts = imageParts, .gather = imageGather, .blank = imageBlank, .scatter = imageScatter };
+
+    fn imageParts(_: *anyopaque, at: u32, out: *std.ArrayList(pc.rows.image.Part), a: std.mem.Allocator) anyerror!void {
+        try disk.parts(at, out, a);
+    }
+
+    fn imageCopy(ptr: *anyopaque, saved: pc.Saved, ranges: []const pc.rows.image.Range, host: []u8, out: bool) !void {
+        const h = of(ptr);
+        glue.bind(&h.e.ctx);
+        try disk.copy(h.e.stream, @ptrCast(@alignCast(saved)), ranges, host, out);
+    }
+
+    fn imageGather(ptr: *anyopaque, saved: pc.Saved, ranges: []const pc.rows.image.Range, out: []u8) anyerror!void {
+        try imageCopy(ptr, saved, ranges, out, true);
+    }
+
+    fn imageScatter(ptr: *anyopaque, saved: pc.Saved, ranges: []const pc.rows.image.Range, in: []const u8) anyerror!void {
+        try imageCopy(ptr, saved, ranges, @constCast(in), false);
+    }
+
+    fn imageBlank(ptr: *anyopaque, at: u32) anyerror!pc.Saved {
+        const h = of(ptr);
+        glue.bind(&h.e.ctx);
+        return @ptrCast(try snap.blank(h.gpa, &h.e.driver, at));
+    }
+
+    const disk_facts = disk.facts();
+
+    /// The disk tier's view of the cache (--prompt-cache-disk).
+    pub fn kept(h: *Hip) serve.Kept {
+        return .{ .ctx = h, .image = &image, .facts = &disk_facts, .longest = @intCast(h.e.window), .save = keptSave, .drop = snapDrop };
+    }
+
+    fn keptSave(ptr: *anyopaque, s: *lanes.Stream, at: u32) anyerror!pc.Saved {
+        return snapSave(ptr, s, at);
+    }
 
     pub fn keepRows(_: *Hip, lane: *Lane, rows: usize) !void {
         const pending = lane.pending orelse return error.NoPendingRows;

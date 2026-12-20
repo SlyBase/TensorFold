@@ -9,6 +9,7 @@ pub const backend = @import("backend.zig");
 pub const costs = @import("costs.zig");
 pub const Options = @import("options.zig").Options;
 pub const Offer = @import("offer.zig").Offer;
+pub const Kept = @import("offer.zig").Kept;
 pub const vision = @import("vision.zig");
 pub const cancel = @import("cancel.zig");
 pub const draft_config = @import("draft/config.zig");

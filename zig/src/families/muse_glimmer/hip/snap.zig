@@ -95,9 +95,16 @@ fn copyOne(d: Device, cp: Copy) anyerror!void {
 
 /// A new state holding slot `slot`'s pages at `at`, copied on `stream` (in order before the slot's next chunk).
 pub fn save(gpa: std.mem.Allocator, r: *const hip.Runtime, stream: hip.Stream, k: *const kv.Kv, slot: usize, at: u32) !*Saved {
+    const saved = try blank(gpa, r, at);
+    errdefer drop(gpa, saved);
+    try each(k, slot, at, Device{ .buf = saved.buf, .way = .save, .stream = stream, .pools = k }, copyOne);
+    return saved;
+}
+
+/// An empty state at `at`, for the disk tier to fill before it restores.
+pub fn blank(gpa: std.mem.Allocator, r: *const hip.Runtime, at: u32) !*Saved {
     var buf = try hip.DeviceBuffer.alloc(r, @max(bytes(at), 256));
     errdefer buf.free();
-    try each(k, slot, at, Device{ .buf = buf, .way = .save, .stream = stream, .pools = k }, copyOne);
     const saved = try gpa.create(Saved);
     saved.* = .{ .at = at, .buf = buf };
     return saved;

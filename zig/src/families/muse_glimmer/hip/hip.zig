@@ -3,6 +3,7 @@ pub const config = @import("muse_glimmer_config");
 pub const ops = @import("ops.zig");
 pub const kv = @import("kv.zig");
 pub const snap = @import("snap.zig");
+pub const disk = @import("disk.zig");
 pub const weights = @import("weights.zig");
 pub const engine = @import("engine.zig");
 pub const lanes = @import("lanes.zig");
@@ -12,6 +13,7 @@ test {
     _ = ops;
     _ = kv;
     _ = snap;
+    _ = disk;
     _ = weights;
     _ = engine;
     _ = native;
