@@ -292,7 +292,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
     const mg = x.wide;
     const mu = x.wide + rows * inter * 2;
 
-    // W4A4 gate|up, static input_scale (last-row KL 0.011 / 0.0065 vs W4A16): prompt rows by default; TF_MG_MLP4 picks.
+    // One-term W4A4 gate|up, static input_scale (TF_MG_MLP4=prompt or gate_up); the default is two-term (ffn2).
     const mlp4 = k.w4a4 != null and (k.mlp4 == .gate_up or (prompt and k.mlp4 == .prompt));
     var full_at: usize = 0;
     var sliding_at: usize = 0;

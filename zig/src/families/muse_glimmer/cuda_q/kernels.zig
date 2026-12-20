@@ -65,8 +65,8 @@ pub const Kernels = struct {
     merge: Function,
     embed_nvfp4: Function,
     w4a4: ?W4a4 = null,
-    down4: Down4 = .off, // TF_MG_DOWN4 at load: how prompt MLP down takes its rows
-    mlp4: Mlp4 = .prompt, // TF_MG_MLP4 at load: which MLP rows take W4A4
+    down4: Down4 = .two, // TF_MG_DOWN4 at load: how prompt MLP down takes its rows
+    mlp4: Mlp4 = .two, // TF_MG_MLP4 at load: which MLP rows take W4A4
     attn4: Attn4 = .off, // TF_MG_ATTN4 at load: whether prompt qkvg and o take two-term W4A4 rows
 
     pub fn load(ctx: *const cuda.Context) !Kernels {
@@ -111,9 +111,11 @@ pub const Kernels = struct {
         k.qk.pdl = true;
         errdefer k.win.unload();
         k.w4a4 = if ((try ctx.capability()) / 10 == 12) try W4a4.load(d) else null;
-        k.down4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_DOWN4", 0)));
-        k.mlp4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_MLP4", 0)));
-        k.attn4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_ATTN4", 0)));
+        const env = @import("sys").environment;
+        k.mlp4 = @fromBackingInt(@intCast(try env.read(u32, "TF_MG_MLP4", @backingInt(Mlp4.two))));
+        // unset TF_MG_DOWN4 follows TF_MG_MLP4: two-term down with two-term gate|up (ffn2), else W4A16
+        k.down4 = @fromBackingInt(@intCast(try env.read(u32, "TF_MG_DOWN4", @backingInt(if (k.mlp4 == .two) Down4.two else Down4.off))));
+        k.attn4 = @fromBackingInt(@intCast(try env.read(u32, "TF_MG_ATTN4", 0)));
         return k;
     }
 
@@ -189,9 +191,9 @@ pub const Kernels = struct {
     }
 };
 
-/// TF_MG_DOWN4: prompt down on W4A16 (default), one-term per-token W4A4 rows, or two-term (hi + lo) W4A4 rows.
+/// TF_MG_DOWN4: prompt down on W4A16, one-term per-token or two-term (hi + lo) W4A4 rows (default with MLP4 two).
 pub const Down4 = enum(u32) { off, one, two };
-/// TF_MG_MLP4: W4A4 prompt MLPs (default); W4A4 gate|up on all rows, W4A16 down; W4A16; or two-term prompt gate|up.
+/// TF_MG_MLP4: W4A4 prompt MLPs; W4A4 gate|up on all rows, W4A16 down; W4A16; or two-term prompt gate|up (default).
 pub const Mlp4 = enum(u32) { prompt, gate_up, off, two };
 /// TF_MG_ATTN4: prompt qkvg and o on W4A16 (default), both on two-term W4A4 rows, or only qkvg or o.
 pub const Attn4 = enum(u32) {
