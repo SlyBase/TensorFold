@@ -67,6 +67,7 @@ pub const Kernels = struct {
     w4a4: ?W4a4 = null,
     down4: Down4 = .off, // TF_MG_DOWN4 at load: how prompt MLP down takes its rows
     mlp4: Mlp4 = .prompt, // TF_MG_MLP4 at load: which MLP rows take W4A4
+    attn4: Attn4 = .off, // TF_MG_ATTN4 at load: whether prompt qkvg and o take two-term W4A4 rows
 
     pub fn load(ctx: *const cuda.Context) !Kernels {
         const d = ctx.d;
@@ -112,6 +113,7 @@ pub const Kernels = struct {
         k.w4a4 = if ((try ctx.capability()) / 10 == 12) try W4a4.load(d) else null;
         k.down4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_DOWN4", 0)));
         k.mlp4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_MLP4", 0)));
+        k.attn4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_ATTN4", 0)));
         return k;
     }
 
@@ -189,8 +191,10 @@ pub const Kernels = struct {
 
 /// TF_MG_DOWN4: prompt down on W4A16 (default), one-term per-token W4A4 rows, or two-term (hi + lo) W4A4 rows.
 pub const Down4 = enum(u32) { off, one, two };
-/// TF_MG_MLP4: W4A4 prompt MLPs (default); W4A4 gate|up on every row, prompt and decode, W4A16 down; or W4A16 only.
-pub const Mlp4 = enum(u32) { prompt, gate_up, off };
+/// TF_MG_MLP4: W4A4 prompt MLPs (default); W4A4 gate|up on all rows, W4A16 down; W4A16; or two-term prompt gate|up.
+pub const Mlp4 = enum(u32) { prompt, gate_up, off, two };
+/// TF_MG_ATTN4: prompt qkvg and o on W4A16 (default) or on two-term W4A4 rows.
+pub const Attn4 = enum(u32) { off, two };
 
 /// muse_glimmer_w4a4.cu: the prompt MLP as trained, NVFP4 rows x NVFP4 weights on the block-scaled FP4 mma.
 pub const W4a4 = struct {
@@ -204,6 +208,7 @@ pub const W4a4 = struct {
     gemm2: Function,
     gemm2_narrow: Function,
     gemm_swiglu_decode: Function,
+    gemm2_swiglu: Function,
 
     /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
     pub const Scales = enum { static, token };
@@ -224,7 +229,7 @@ pub const W4a4 = struct {
     fn shared2(stages: u32, tiles: u32) u32 {
         return stages * (2 * (bm * 32 + bm * 4) + tiles * (2048 + 256)) + stages * 16;
     }
-    /// Wide2 and Narrow2: down on two-term rows.
+    /// Wide2 (and its gate|up SwiGLU) and Narrow2: projections on two-term rows.
     pub const smem2: u32 = shared2(4, 4);
     pub const smem2_narrow: u32 = shared2(5, 3);
     /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
@@ -244,6 +249,7 @@ pub const W4a4 = struct {
             .gemm2 = try mod.function("tf_mg4_gemm2"),
             .gemm2_narrow = try mod.function("tf_mg4_gemm2_narrow"),
             .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
+            .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"),
         };
         try q.gemm.allowDynamicShared(smem);
         try q.gemm_narrow.allowDynamicShared(smem_narrow);
@@ -251,6 +257,7 @@ pub const W4a4 = struct {
         try q.gemm2.allowDynamicShared(smem2);
         try q.gemm2_narrow.allowDynamicShared(smem2_narrow);
         try q.gemm_swiglu_decode.allowDynamicShared(smem_decode);
+        try q.gemm2_swiglu.allowDynamicShared(smem2);
         return q;
     }
 
@@ -259,6 +266,35 @@ pub const W4a4 = struct {
         return gate.mode == .fp4 and up.mode == .fp4 and down.mode == .fp4 and gate.act > 0 and up.act == gate.act and
             down.act > 0 and gate.n == up.n and gate.k == up.k and gate.k % 128 == 0 and down.k == gate.n and
             down.k % 128 == 0 and gate.n % 128 == 0 and down.n % 64 == 0;
+    }
+
+    /// Whether `w` takes two-term rows: NVFP4 qmm.pack, 64-input steps, 64-feature tiles.
+    pub fn eligible2(w: cuda.qmmf.Weight) bool {
+        return w.mode == .fp4 and w.k % 64 == 0 and w.n % 64 == 0;
+    }
+
+    /// x [rows, k] bf16 to two-term per-token rows (hi + lo on one g) in gemm2's tiles; codes, sf: rows to 128 x k.
+    fn quantize2(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
+        var a: Args = .{};
+        a.add(x);
+        a.add(int(ldx));
+        a.add(int(k));
+        for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+        try go(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a);
+    }
+
+    /// out [rows, w.n] = x w^T on two-term rows: two mma a weight fragment, term 0 then 1; ~100x less row error.
+    pub fn rows2(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
+        try q.quantize2(s, x, w.k, w.k, rows, codes, sf, inv);
+        if ((rows + bm - 1) / bm <= narrow_rows_t) {
+            try product(s, q.gemm2_narrow, smem2_narrow, 192, codes, sf, inv, w, w.scale, null, 0, out, rows);
+        } else try product(s, q.gemm2, smem2, 256, codes, sf, inv, w, w.scale, null, 0, out, rows);
+    }
+
+    /// y [rows, inter] = swiglu(gate x, up x) on two-term rows, tf_swiglu_rows' epilogue; codes, sf: rows to 128 x k.
+    pub fn gateUp2(q: *const W4a4, s: Stream, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
+        try q.quantize2(s, x, gate.k, gate.k, rows, codes, sf, inv);
+        try product(s, q.gemm2_swiglu, smem2, 128, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows);
     }
 
     /// x [rows, k] bf16 to NVFP4 codes and e4m3 scales in the GEMMs' 128-row tiles, and (token) fp32 inv [rows].
@@ -328,19 +364,7 @@ pub const W4a4 = struct {
 
     /// out = down(y) on one-term per-token or two-term W4A4 rows (`down4` not off); codes, sf: rows to 128.
     pub fn downRows(q: *const W4a4, s: Stream, dw: cuda.qmmf.Weight, down4: Down4, y: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
-        if (down4 == .two) {
-            // two-term rows: hi + lo NVFP4 on one global scale, two mma a weight fragment; ~100x less row error
-            var a: Args = .{};
-            a.add(y);
-            a.add(int(dw.k));
-            a.add(int(dw.k));
-            for ([_]u64{ codes, sf, inv }) |v| a.add(v);
-            try go(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a);
-            if ((rows + bm - 1) / bm <= narrow_rows_t) {
-                try product(s, q.gemm2_narrow, smem2_narrow, 192, codes, sf, inv, dw, dw.scale, null, 0, out, rows);
-            } else try product(s, q.gemm2, smem2, 256, codes, sf, inv, dw, dw.scale, null, 0, out, rows);
-            return;
-        }
+        if (down4 == .two) return q.rows2(s, dw, y, codes, sf, inv, out, rows);
         // down's rows on per-token scales: last-row KL 0.020 / 0.012 vs static's 0.028 / 0.013 (24 / 72 prompts)
         try q.quantize(s, .token, y, rows, dw.k, dw.act, codes, sf, inv);
         const ad = dw.scale;

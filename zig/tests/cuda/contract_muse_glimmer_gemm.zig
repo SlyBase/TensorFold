@@ -15,28 +15,33 @@ const band = 8; // kernels.zig W4a4.band
 const eps = 0x1p-24;
 const fp4 = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
 
-/// tf_mg4_gemm (Wide 128x256), _narrow (Narrow 128x192), _swiglu (Wide, 128 gate + 128 up), and gemm2's two-term rows.
-pub const Kind = enum { wide, narrow, swiglu, wide2, narrow2 };
+/// tf_mg4_gemm (Wide 128x256), _narrow (Narrow 128x192), _swiglu (Wide, 128 gate + 128 up), gemm2's two-term rows.
+pub const Kind = enum { wide, narrow, swiglu, wide2, narrow2, swiglu2 };
+
+/// The gate/up pairs: two weights, bf16(silu(gate) * up) out.
+fn paired(kind: Kind) bool {
+    return kind == .swiglu or kind == .swiglu2;
+}
 
 fn cols(kind: Kind) usize {
     return switch (kind) {
         .wide, .wide2 => 256,
         .narrow, .narrow2 => 192,
-        .swiglu => 128,
+        .swiglu, .swiglu2 => 128,
     };
 }
 
 /// Row terms a weight input: gemm2's rows hold hi then lo codes at 64-input steps 2s and 2s + 1 for weight step s.
 fn rowTerms(kind: Kind) usize {
-    return if (kind == .wide2 or kind == .narrow2) 2 else 1;
+    return if (kind == .wide2 or kind == .narrow2 or kind == .swiglu2) 2 else 1;
 }
 
-/// kernels.zig W4a4.smem, smem_narrow, smem2 and smem2_narrow.
+/// kernels.zig W4a4.smem, smem_narrow, smem2 (Wide2, its SwiGLU too) and smem2_narrow.
 fn smem(kind: Kind) u32 {
     return switch (kind) {
         .wide, .swiglu => 82992,
         .narrow => 92224,
-        .wide2 => 73792,
+        .wide2, .swiglu2 => 73792,
         .narrow2 => 80720,
     };
 }
@@ -48,6 +53,7 @@ fn symbol(kind: Kind) [:0]const u8 {
         .swiglu => "tf_mg4_gemm_swiglu",
         .wide2 => "tf_mg4_gemm2",
         .narrow2 => "tf_mg4_gemm2_narrow",
+        .swiglu2 => "tf_mg4_gemm2_swiglu",
     };
 }
 
@@ -69,29 +75,37 @@ const down = [_]c.Shape{ .{ .rows = 512, .n = 6656, .k = 19968 }, .{ .rows = 129
 // Wide takes down past 8 row tiles (W4a4.narrow_rows_t), so 1,152 rows is its least served call
 const wide = down ++ [_]c.Shape{.{ .rows = 1152, .n = 6656, .k = 19968 }};
 const gate_up = [_]c.Shape{ .{ .rows = 512, .n = 19968, .k = 6656 }, .{ .rows = 129, .n = 19968, .k = 6656 }, .{ .rows = 300, .n = 19968, .k = 6656 } };
+// TF_MG_ATTN4=two: qkvg (8,704 from 6,656) and o (6,656 from 4,096) on two-term rows, Narrow2 then Wide2 past 8 tiles
+const attn = [_]c.Shape{ .{ .rows = 512, .n = 8704, .k = 6656 }, .{ .rows = 300, .n = 6656, .k = 4096 } };
+const attn_wide = [_]c.Shape{ .{ .rows = 1152, .n = 8704, .k = 6656 }, .{ .rows = 1152, .n = 6656, .k = 4096 } };
+const wide2 = wide ++ attn_wide;
+const narrow2 = down ++ attn;
 
-/// Down (hidden 6,656 from 19,968) and gate|up (19,968 features each from 6,656), at served prompt rows and edges.
+/// Down (hidden 6,656 from 19,968), gate|up (19,968 features each from 6,656) and attention, at served rows and edges.
 pub fn spec(kind: Kind, control: bool) c.Spec {
-    const n_tile: c.Tile = if (kind == .swiglu) .{ .size = 128, .step = 128, .min = 128 } else .{ .size = cols(kind), .step = 64, .min = 64 };
-    const names = [5][2][]const u8{
+    const n_tile: c.Tile = if (paired(kind)) .{ .size = 128, .step = 128, .min = 128 } else .{ .size = cols(kind), .step = 64, .min = 64 };
+    const names = [6][2][]const u8{
         .{ "cuda muse_glimmer tf_mg4_gemm (W4A4 128x256 tiles)", "control: muse_glimmer tf_mg4_gemm told whole column tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm_narrow (W4A4 128x192 tiles)", "control: muse_glimmer tf_mg4_gemm_narrow told whole column tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm_swiglu (W4A4 gate and up, SwiGLU)", "control: muse_glimmer tf_mg4_gemm_swiglu told whole row tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm2 (W4A4 two-term rows, 128x256 tiles)", "control: muse_glimmer tf_mg4_gemm2 told whole column tiles only" },
         .{ "cuda muse_glimmer tf_mg4_gemm2_narrow (W4A4 two-term rows, 128x192 tiles)", "control: muse_glimmer tf_mg4_gemm2_narrow told whole column tiles only" },
+        .{ "cuda muse_glimmer tf_mg4_gemm2_swiglu (W4A4 two-term rows, gate and up, SwiGLU)", "control: muse_glimmer tf_mg4_gemm2_swiglu told whole row tiles only" },
     };
     return .{
         .name = names[@backingInt(kind)][@intFromBool(control)],
         .accum = .f32,
         .depth = if (rowTerms(kind) == 2) stepDepth2 else stepDepth,
-        .ops = if (kind == .swiglu) 0 else 2,
+        .ops = if (paired(kind)) 0 else 2,
         .out = .bf16,
         .nan = .{ .stated = rule },
         .tiles = .{ .{ .size = bm }, n_tile, .{ .size = 128, .step = 128, .min = 128 } },
         .served = switch (kind) {
-            .wide, .wide2 => &wide,
-            .narrow, .narrow2 => &down,
-            .swiglu => &gate_up,
+            .wide => &wide,
+            .narrow => &down,
+            .wide2 => &wide2,
+            .narrow2 => &narrow2,
+            .swiglu, .swiglu2 => &gate_up,
         },
     };
 }
@@ -191,7 +205,7 @@ pub const Gemm = struct {
     }
 
     fn sides(self: *const Gemm) usize {
-        return if (self.kind == .swiglu) 2 else 1;
+        return if (paired(self.kind)) 2 else 1;
     }
 
     /// A row's FP4 inputs: k, or 2k for gemm2's hi and lo terms.
@@ -207,7 +221,7 @@ pub const Gemm = struct {
 
     /// Random codes, scales 2^-3 to 2^2 and alphas, inv on odd row counts; non-finite as `rule`, stress as `stress`.
     pub fn prepare(self: *Gemm, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
-        const step: usize = if (self.kind == .swiglu) 128 else 64;
+        const step: usize = if (paired(self.kind)) 128 else 64;
         if (shape.rows == 0 or shape.n == 0 or shape.n % step != 0 or shape.k == 0 or shape.k % 128 != 0) return false;
         self.free();
         self.rig.reset();
@@ -245,7 +259,7 @@ pub const Gemm = struct {
             self.inv[2] = -std.math.inf(f32);
             self.xs[3 * pk / 16 + 4 * (rowTerms(self.kind) - 1)] = 0x7f; // gemm2: a lo term's scale
             self.ws[0][5 * k / 16 + 1] = 0x7f;
-            if (self.kind == .swiglu) self.ws[1][6 * k / 16 + 2] = 0x7f;
+            if (paired(self.kind)) self.ws[1][6 * k / 16 + 2] = 0x7f;
         }
         self.deq = try a.alloc(f32, rows * pk);
         for (self.deq, 0..) |*v, i| v.* = self.value(self.xc, self.xs, i);
@@ -329,7 +343,7 @@ pub const Gemm = struct {
         var rows = x.rows;
         var n = x.n;
         if (self.control) {
-            if (self.kind == .swiglu) rows -= rows % bm else n -= n % w;
+            if (paired(self.kind)) rows -= rows % bm else n -= n % w;
         }
         if (rows > 0 and n > 0) {
             const rows_t = (rows + bm - 1) / bm;
@@ -389,7 +403,7 @@ pub const Gemm = struct {
         const iv: f64 = if (self.token) self.inv[r] else 1;
         const al = [2]f64{ self.alpha[0], self.alpha[1] };
         const v = [2]f64{ al[0] * iv * sum[0], al[1] * iv * sum[1] };
-        if (self.kind != .swiglu) {
+        if (!paired(self.kind)) {
             job.out[o] = v[0];
             if (job.sim == null) job.mag[o] = @abs(al[0] * iv) * abs[0];
             return;
@@ -399,7 +413,8 @@ pub const Gemm = struct {
         job.mag[o] = 0;
         if (!std.math.isFinite(job.out[o])) return;
         // each sum within gamma(depth) of its terms (0 when exact), then alpha and inv in fp32, then bf16
-        const gam = if (self.exact) 0 else c.gamma(@floatFromInt(stepDepth(self.shape)), eps);
+        const depth = if (rowTerms(self.kind) == 2) stepDepth2(self.shape) else stepDepth(self.shape);
+        const gam = if (self.exact) 0 else c.gamma(@floatFromInt(depth), eps);
         var ends: [2][2]f64 = undefined;
         for (&ends, v, abs, al) |*e, x, m, scale| {
             const work = @abs(scale * iv) * gam * m;
@@ -426,7 +441,7 @@ pub const Gemm = struct {
     /// Every output's float64 value and its sums' magnitude, over up to 8 threads of column ranges.
     pub fn reference(self: *Gemm, want: []f64, mag: []f64) !void {
         const a = self.rig.gpu.gpa;
-        if (self.kind == .swiglu) {
+        if (paired(self.kind)) {
             a.free(self.lo);
             a.free(self.hi);
             self.lo = &.{};
@@ -466,12 +481,12 @@ pub const Gemm = struct {
 
     /// SwiGLU: the distance from float64 to the far end of the output's interval; the others keep the generic bound.
     pub fn bounds(self: *Gemm, want: []const f64, _: []const f64, allow: []f64) !void {
-        if (self.kind != .swiglu) return;
+        if (!paired(self.kind)) return;
         for (allow, want, self.lo, self.hi) |*l, w, lo, hi| l.* = @max(@max(w - lo, hi - w), 0);
     }
 
     pub fn intervals(self: *Gemm, low: []f64, high: []f64) !void {
-        if (self.kind != .swiglu) {
+        if (!paired(self.kind)) {
             @memset(low, -std.math.floatMax(f64));
             @memset(high, std.math.floatMax(f64));
             return;
@@ -481,12 +496,12 @@ pub const Gemm = struct {
     }
 };
 
-/// The eight kernels' registrations with their planted controls; on GPUs other than sm_12x the image does not load.
+/// The nine kernels' registrations with their planted controls; on GPUs other than sm_12x the image does not load.
 pub const Set = struct {
     mod: ?cuda.Module = null,
     pack: ?cuda.modelopt.Packer = null,
     quants: [6]quant.Quant = undefined,
-    gemms: [10]Gemm = undefined,
+    gemms: [12]Gemm = undefined,
     used: bool = false,
 
     pub fn add(self: *Set, gpu: tc.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !void {

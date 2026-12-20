@@ -56,11 +56,24 @@ const Pass = struct {
             try p.projectMany(&.{ l.mlp_gate, l.mlp_up }, x.x, &.{ mg, mu }, rows);
             try p.k.act.swiglu(p.s, mg, inter, mu, inter, x.y, null, rows, inter);
         }
-        // TF_MG_DOWN4 takes prompt down after W4A16 gate|up too (TF_MG_MLP4=off)
+        try p.mlpDown(l, rows);
+    }
+
+    /// x.o = down(x.y): TF_MG_DOWN4 takes prompt down after W4A16 or two-term gate|up (TF_MG_MLP4=off or two).
+    fn mlpDown(p: Pass, l: wts.Layer, rows: usize) !void {
+        const x = p.m.s;
         const ws = if (p.prompt and p.k.down4 != .off and p.k.w4a4 != null) mlpW4a4(l) else null;
         if (ws) |w| {
             try p.k.w4a4.?.downRows(p.s, w[2], p.k.down4, x.y, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
         } else try p.project(l.mlp_down, x.y, x.o, rows);
+    }
+
+    /// A prompt attention projection on two-term W4A4 rows (TF_MG_ATTN4=two), or as project() takes it.
+    fn attnProject(p: Pass, w: wts.Proj, x: u64, out: u64, rows: usize) !void {
+        if (p.prompt and p.k.attn4 == .two and w == .nvfp4 and kern.W4a4.eligible2(w.nvfp4)) {
+            if (p.k.w4a4) |*q| return q.rows2(p.s, w.nvfp4, x, p.m.s.q4_codes, p.m.s.q4_scales, p.m.s.q4_inv, out, rows);
+        }
+        return p.project(w, x, out, rows);
     }
 
     fn slidingAttn(p: Pass, idx: usize) !void {
@@ -118,6 +131,15 @@ const Pass = struct {
         }
     }
 };
+
+/// gate and up when they take two-term rows (TF_MG_MLP4=two): NVFP4, one shape.
+fn gateUpTwo(l: wts.Layer) ?[2]cuda.qmmf.Weight {
+    if (l.mlp_gate != .nvfp4 or l.mlp_up != .nvfp4) return null;
+    const g = l.mlp_gate.nvfp4;
+    const u = l.mlp_up.nvfp4;
+    const ok = kern.W4a4.eligible2(g) and kern.W4a4.eligible2(u) and g.n == u.n and g.k == u.k and g.n % 128 == 0;
+    return if (ok) .{ g, u } else null;
+}
 
 /// The MLP's three NVFP4 weights when they take the W4A4 prompt path.
 fn mlpW4a4(l: wts.Layer) ?[3]cuda.qmmf.Weight {
@@ -304,7 +326,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         var ld: [4]usize = .{ qw, kvw, kvw, qw };
         var at: [4]u64 = .{ q_raw, k_raw, v_raw, g_raw };
         if (one) |f| {
-            try p.project(f, x.x, x.wide, rows);
+            try p.attnProject(f, x.x, x.wide, rows);
             ld = @splat(qkvg_w);
             at = .{ x.wide, x.wide + qw * 2, x.wide + (qw + kvw) * 2, x.wide + (qw + 2 * kvw) * 2 };
         } else {
@@ -356,13 +378,18 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
 
         // Elementwise sigmoid attention gate + o_proj + post-attention RMSNorm
         try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
-        try p.project(l.o, x.y, x.o, rows);
+        try p.attnProject(l.o, x.y, x.o, rows);
         try k.norms.rms(s, x.o, .bf16, l.post_attn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
         try k.norms.addRmsH(s, x.r, x.h, l.pre_ffn_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
 
         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
         const w4a4 = if (mlp4) mlpW4a4(l) else null;
-        if (w4a4) |ws| {
+        const two = if (prompt and k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
+        if (two) |gu| {
+            // two-term gate|up rows with the SwiGLU epilogue, then down as TF_MG_DOWN4 takes it
+            try k.w4a4.?.gateUp2(s, x.x, gu[0], gu[1], x.y, x.q4_codes, x.q4_scales, x.q4_inv, rows);
+            try p.mlpDown(l, rows);
+        } else if (w4a4) |ws| {
             if (k.mlp4 == .gate_up) {
                 try k.w4a4.?.gateUp(s, x.x, ws[0], ws[1], x.y, x.q4_codes, x.q4_scales, rows);
                 try p.project(l.mlp_down, x.y, x.o, rows);

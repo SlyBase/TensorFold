@@ -3,5 +3,6 @@ const Rule = @import("environment.zig").Rule;
 
 pub const rules = [_]Rule{
     .{ .name = "TF_MG_DOWN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "one", "two" }, .forms = "off (prompt MLP down on W4A16, the default), one (one-term per-token W4A4 rows) or two (two-term hi + lo W4A4 rows)" },
-    .{ .name = "TF_MG_MLP4", .scope = .cuda, .kind = .word, .words = &.{ "prompt", "gate_up", "off" }, .forms = "prompt (W4A4 gate|up on prompt rows, the default), gate_up (W4A4 gate|up on prompt and decode rows, W4A16 down) or off (W4A16)" },
+    .{ .name = "TF_MG_MLP4", .scope = .cuda, .kind = .word, .words = &.{ "prompt", "gate_up", "off", "two" }, .forms = "prompt (W4A4 gate|up on prompt rows, the default), gate_up (W4A4 gate|up on prompt and decode rows, W4A16 down), off (W4A16) or two (two-term W4A4 gate|up on prompt rows)" },
+    .{ .name = "TF_MG_ATTN4", .scope = .cuda, .kind = .word, .words = &.{ "off", "two" }, .forms = "off (prompt attention projections on W4A16, the default) or two (qkvg and o on two-term W4A4 rows)" },
 };
