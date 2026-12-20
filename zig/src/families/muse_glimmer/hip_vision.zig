@@ -464,6 +464,56 @@ pub const Tower = struct {
     }
 };
 
+/// Copies a prefill chunk's image rows from the tower's `rows` [*, width] into its hidden rows `h` per `copies`.
+pub fn spliceRows(r: *const hip.Runtime, s: hip.Stream, rows: u64, h: u64, width: usize, copies: []const splice.Copy) !void {
+    const row_bytes: u64 = width * 2;
+    for (copies) |cp| {
+        if (cp.count == 0) continue;
+        try copyDevice(r, s, h + cp.dst_row * row_bytes, rows + cp.src_row * row_bytes, cp.count * row_bytes);
+    }
+}
+
+/// What the server reads of the tower: processor, image token, markers and limits (as cuda_vision.Offer).
+pub const Offer = struct {
+    pub const part_type = "image_url";
+    pub const Marks = struct { open: u32, image: u32, close: u32 };
+    pub const Limits = struct { image_tokens: u32, max_images: u32 };
+    /// tokenizer.json's <|image_start|> and <|image_end|>, around image_token_id's run.
+    pub const image_open: u32 = 200080;
+    pub const image_close: u32 = 200081;
+
+    tower: *Tower,
+    io: std.Io,
+    marks: Marks,
+    mark_ids: [3]u32,
+    limits: Limits,
+
+    pub fn init(tower: *Tower, io: std.Io, limits: Limits) Offer {
+        const image = tower.c.image_token_id;
+        return .{
+            .tower = tower,
+            .io = io,
+            .marks = .{ .open = image_open, .image = image, .close = image_close },
+            .mark_ids = .{ image_open, image, image_close },
+            .limits = .{ .image_tokens = @min(limits.image_tokens, tower.c.max_image_tokens), .max_images = limits.max_images },
+        };
+    }
+
+    /// The server's processor (on the HTTP thread): media.zig's resize and patches, at most `max_tokens` tokens.
+    pub fn prepare(o: *Offer, a: Allocator, bytes: []const u8, max_tokens: u32) !media.PreparedImage {
+        return media.prepareImage(o.io, a, &o.tower.c, bytes, @min(max_tokens, o.limits.image_tokens));
+    }
+
+    pub fn explain(err: anyerror) ?[]const u8 {
+        return switch (err) {
+            error.ImageTooSmall => "the image is too small for Muse Glimmer 1.5's 28-pixel merge blocks",
+            error.TooManyImageTokens => "the request's images exceed Muse Glimmer 1.5's image token budget: send fewer or smaller images",
+            error.ImageRowsMismatch, error.ImageRowsOverlap => "an image's placeholder tokens do not match its rows: send images as image_url parts",
+            else => null,
+        };
+    }
+};
+
 test "weightBytes: the 30B checkpoint's tower is 3,843,691,520 bytes in bf16 (as CUDA uploads) and 1.73 GB packed" {
     const c: VisionConfig = .{};
     try std.testing.expectEqual(@as(u64, 3_843_691_520), weightBytes(&c, .bf16));
@@ -488,6 +538,8 @@ test "Linear.bytes: MXFP8 one byte and a scale per 32, NVFP4 half a byte and a s
 }
 
 test {
+    _ = &Offer.prepare;
+    _ = &spliceRows;
     _ = @import("hip_vision_kernels.zig");
     _ = vplan;
     _ = splice;
