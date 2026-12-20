@@ -33,6 +33,7 @@ pub const Group = enum {
     dsv41_route,
     affine_pair,
     muse_glimmer,
+    muse_glimmer_vision,
 };
 pub const group_count = @typeInfo(Group).@"enum".field_names.len;
 

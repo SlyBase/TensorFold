@@ -110,12 +110,22 @@ pub const Blas = struct {
         return b.product(x, w, out, m, n, k, true, 1);
     }
 
+    /// `project` with FP32 out[M,N] and no output rounding: an FP32 residual or epilogue reads the sums.
+    pub fn projectF32(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize) Error!void {
+        return b.productTyped(x, w, out, m, n, k, false, 1, f32_r);
+    }
+
     fn product(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize, addend: bool, alpha: f32) Error!void {
+        return b.productTyped(x, w, out, m, n, k, addend, alpha, bf16_r);
+    }
+
+    fn productTyped(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize, addend: bool, alpha: f32, out_type: c_int) Error!void {
         const shape = try Shape.of(m, n, k);
-        if (x == 0 or w == 0 or out == 0 or x % 2 != 0 or w % 2 != 0 or out % 2 != 0) return error.Invalid;
+        const out_size: usize = if (out_type == f32_r) 4 else 2;
+        if (x == 0 or w == 0 or out == 0 or x % 2 != 0 or w % 2 != 0 or out % out_size != 0) return error.Invalid;
         const xb = try extent(x, m, k, 2);
         const wb = try extent(w, n, k, 2);
-        const yb = try extent(out, m, n, 2);
+        const yb = try extent(out, m, n, out_size);
         if (overlap(x, xb, out, yb) or overlap(w, wb, out, yb)) return error.Invalid;
         const beta: f32 = if (addend) 1 else 0;
         try check(b.api.rocblas_gemm_ex(
@@ -134,10 +144,10 @@ pub const Blas = struct {
             shape.k,
             &beta,
             @ptrFromInt(out),
-            168,
+            out_type,
             shape.n,
             @ptrFromInt(out),
-            168,
+            out_type,
             shape.n,
             151,
             0,
@@ -247,6 +257,8 @@ test "HIP BLAS: BLAS refuses impossible geometry and output aliases before libra
     try std.testing.expectError(error.Invalid, b.project(100, 200, 102, 2, 2, 2));
     try std.testing.expectError(error.Invalid, b.project(100, 200, 202, 2, 2, 2));
     try std.testing.expectError(error.Invalid, b.project(std.math.maxInt(u64) - 1, 100, 200, 1, 1, 2));
+    try std.testing.expectError(error.Invalid, b.projectF32(2, 4, 102, 1, 1, 1)); // FP32 out not on 4 bytes
+    try std.testing.expectError(error.Invalid, b.projectF32(100, 1000, 96, 2, 2, 2)); // FP32 out over x
     try std.testing.expectError(error.Invalid, b.useWorkspace(0, workspace_bytes));
     try std.testing.expectError(error.Invalid, b.useWorkspace(256, 0));
     const h: Heads = .{ .keys = 4, .queries = 2, .heads = 2, .head_dim = 8 };

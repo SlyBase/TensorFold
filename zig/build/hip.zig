@@ -323,6 +323,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     b.step("tf-lighton-hip-capture", "Capture native HIP LightOnOCR stages against a local reference fixture").dependOn(&b.addInstallArtifact(lighton_capture, .{}).step);
     const qwen_capture_host = @import("lighton_hip.zig").captureQwen(b, b.graph.host, host);
     b.step("check-qwen-hip-capture-host", "Compile the Qwen HIP fixture capture without device execution").dependOn(&qwen_capture_host.step);
+    @import("muse_glimmer_vision_hip.zig").steps(b, target, optimize, host.hip, gpu.hip, test_step);
     const qwen_capture_gpu = @import("lighton_hip.zig").captureQwen(b, target, gpu);
     b.step("tf-qwen-hip-capture", "Capture native Qwen HIP stages against local reference fixtures").dependOn(&b.addInstallArtifact(qwen_capture_gpu, .{}).step);
     for ([_][]const u8{ "lighton", "qwen" }) |family_name| {
@@ -524,6 +525,7 @@ const groups = [_]Source{
     .{ .path = "deepseek_v41/route.hip", .strict = true },
     .{ .path = "tiles/affine_pair.hip" },
     .{ .path = "muse_glimmer/text.hip", .strict = true },
+    .{ .path = "muse_glimmer/vision.hip", .strict = true },
 };
 /// What the group sources include, so an edit to one rebuilds them: every .hpp under the kernels root.
 const headers = @import("hip_headers.zig");
