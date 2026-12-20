@@ -1,0 +1,32 @@
+//! Muse Glimmer 1.5's HIP text family: its module over the HIP engine modules, and its host tests.
+const std = @import("std");
+const Module = std.Build.Module;
+
+/// The family module, its kernels the `muse_glimmer` group of `hip.kernels` and its config shared with CUDA.
+pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, hip: *Module, core: *Module, lanes: *Module, api: *Module, serve: *Module) *Module {
+    const source = "const hip = @import(\"hip\"); pub const arch = hip.kernels.arch; pub const bytes = hip.kernels.images[@intFromEnum(hip.kernels.Group.muse_glimmer)];\n";
+    const kernels = b.createModule(.{ .root_source_file = b.addWriteFiles().add("muse_glimmer_kernels.zig", source), .imports = &.{.{ .name = "hip", .module = hip }} });
+    const config = b.createModule(.{ .root_source_file = b.path("zig/src/families/muse_glimmer/cuda_q/config.zig"), .target = target, .optimize = optimize });
+    return b.createModule(.{
+        .root_source_file = b.path("zig/src/families/muse_glimmer/hip/hip.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "hip", .module = hip },
+            .{ .name = "core", .module = core },
+            .{ .name = "lanes", .module = lanes },
+            .{ .name = "engine_api", .module = api },
+            .{ .name = "hip_serve", .module = serve },
+            .{ .name = "muse_glimmer_kernels", .module = kernels },
+            .{ .name = "muse_glimmer_config", .module = config },
+        },
+    });
+}
+
+/// The family's CPU tests (inert kernels) under `test` and their own step.
+pub fn host(b: *std.Build, family: *Module, test_step: *std.Build.Step) void {
+    const run = b.addRunArtifact(b.addTest(.{ .root_module = family }));
+    test_step.dependOn(&run.step);
+    b.step("test-muse-glimmer-hip-host", "Muse Glimmer HIP cache layout, split plans, rope table and refusals on the CPU").dependOn(&run.step);
+}

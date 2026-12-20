@@ -230,6 +230,7 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     b.step("test-nemotron-hip-host", "Nemotron HIP prompt adapters and cancelled-prefix snapshots without GPU execution").dependOn(&nemotron_host.step);
     b.step("test-nemotron-hip-faults-host", "Nemotron HIP adoption rollback without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.nemotron, .filters = &.{"Nemotron HIP page faults:"} })).step);
     b.step("test-nemotron-hip-resume-host", "Nemotron HIP prompt-cache resumes and the MTP head's shared rows without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.nemotron, .filters = &.{"Nemotron HIP resume:"} })).step);
+    @import("muse_glimmer_hip.zig").host(b, host.muse_glimmer, test_step);
     const qwen3_host = b.addRunArtifact(b.addTest(.{ .root_module = host.qwen3 }));
     test_step.dependOn(&qwen3_host.step);
     b.step("test-qwen3-hip-host", "Qwen3 dense config, checkpoint prefix and lm_head rows on the CPU").dependOn(&qwen3_host.step);
@@ -359,6 +360,7 @@ pub const Engine = struct {
     qwen3: *std.Build.Module,
     parse: *std.Build.Module,
     lighton: *std.Build.Module,
+    muse_glimmer: *std.Build.Module,
     native: *std.Build.Module,
 };
 const runtimeModule = @import("hip_runtime.zig").module;
@@ -425,6 +427,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
     });
     const ocr_kernels = b.createModule(.{ .root_source_file = b.addWriteFiles().add("glm_ocr_kernels.zig", "const hip = @import(\"hip\"); pub const arch = hip.kernels.arch; pub const bytes = hip.kernels.images[@intFromEnum(hip.kernels.Group.glm_ocr)];\n"), .imports = &.{.{ .name = "hip", .module = hip }} });
     const glm_ocr = b.createModule(.{ .root_source_file = b.path("zig/src/families/glm_ocr/hip.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "hip", .module = hip }, .{ .name = "core", .module = core }, .{ .name = "lanes", .module = lanes }, .{ .name = "engine_api", .module = api }, .{ .name = "hip_serve", .module = serve }, .{ .name = "glm_ocr_kernels", .module = ocr_kernels } } });
+    const muse_glimmer = @import("muse_glimmer_hip.zig").module(b, target, optimize, hip, core, lanes, api, serve);
     const qwen3 = b.createModule(.{
         .root_source_file = b.path("zig/src/families/qwen3/qwen3.zig"),
         .target = target,
@@ -468,6 +471,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
             .{ .name = "dots_mocr", .module = dots },
             .{ .name = "nemotron_parse", .module = parse },
             .{ .name = "lighton_ocr", .module = lighton },
+            .{ .name = "muse_glimmer", .module = muse_glimmer },
         },
     });
     return .{
@@ -481,6 +485,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
         .qwen3 = qwen3,
         .parse = parse,
         .lighton = lighton,
+        .muse_glimmer = muse_glimmer,
         .native = native,
     };
 }
@@ -518,6 +523,7 @@ const groups = [_]Source{
     .{ .path = "inkling2/norms.hip", .strict = true },
     .{ .path = "deepseek_v41/route.hip", .strict = true },
     .{ .path = "tiles/affine_pair.hip" },
+    .{ .path = "muse_glimmer/text.hip", .strict = true },
 };
 /// What the group sources include, so an edit to one rebuilds them: every .hpp under the kernels root.
 const headers = @import("hip_headers.zig");

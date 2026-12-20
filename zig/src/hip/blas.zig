@@ -97,22 +97,26 @@ pub const Blas = struct {
 
     /// BF16 x[M,K] times BF16 w[N,K] transposed, BF16 out[M,N]; FP32 scalar/accumulator, beta zero.
     pub fn project(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize) Error!void {
-        return b.product(x, w, out, m, n, k, false);
+        return b.product(x, w, out, m, n, k, false, 1);
+    }
+
+    /// `project` with the FP32 dot scaled by `alpha` before its one BF16 rounding (a quantized weight's global scale).
+    pub fn projectScaled(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize, alpha: f32) Error!void {
+        return b.product(x, w, out, m, n, k, false, alpha);
     }
 
     /// Add existing BF16 out[M,N] to the FP32 dot before its one BF16 rounding; bias rows use this epilogue.
     pub fn projectAdd(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize) Error!void {
-        return b.product(x, w, out, m, n, k, true);
+        return b.product(x, w, out, m, n, k, true, 1);
     }
 
-    fn product(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize, addend: bool) Error!void {
+    fn product(b: *const Blas, x: u64, w: u64, out: u64, m: usize, n: usize, k: usize, addend: bool, alpha: f32) Error!void {
         const shape = try Shape.of(m, n, k);
         if (x == 0 or w == 0 or out == 0 or x % 2 != 0 or w % 2 != 0 or out % 2 != 0) return error.Invalid;
         const xb = try extent(x, m, k, 2);
         const wb = try extent(w, n, k, 2);
         const yb = try extent(out, m, n, 2);
         if (overlap(x, xb, out, yb) or overlap(w, wb, out, yb)) return error.Invalid;
-        const alpha: f32 = 1;
         const beta: f32 = if (addend) 1 else 0;
         try check(b.api.rocblas_gemm_ex(
             b.handle,
