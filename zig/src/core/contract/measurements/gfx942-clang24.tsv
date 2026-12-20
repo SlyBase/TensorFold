@@ -780,11 +780,15 @@ tf_mamba_gnorm	24	43	0	16	0	64	128
 tf_mamba_scan	88	60	0	20544	0	64	128
 tf_mamba_scan_snap	90	68	0	20544	0	64	128
 tf_mg_attn_decode_bf16	0	6	0	0	0	64	128
+tf_mg_attn_decode_fp8	0	6	0	0	0	64	128
 tf_mg_attn_merge	16	30	0	2080	0	64	512
 tf_mg_attn_prefill_bf16	0	6	0	0	0	64	256
+tf_mg_attn_prefill_fp8	0	6	0	0	0	64	256
 tf_mg_attn_verify_bf16	0	6	0	0	0	64	512
+tf_mg_attn_verify_fp8	0	6	0	0	0	64	512
 tf_mg_embed_norm	32	30	0	32	0	64	256
 tf_mg_kv_write_bf16	18	26	0	0	0	64	256
+tf_mg_kv_write_fp8	0	6	0	0	0	64	256
 tf_mg_post_add_rms	22	29	0	32	0	64	256
 tf_mg_qk	24	23	0	528	0	64	128
 tf_mg_rms	12	26	0	32	0	64	256

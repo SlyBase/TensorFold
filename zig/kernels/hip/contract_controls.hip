@@ -470,6 +470,36 @@ extern "C" __global__ __launch_bounds__(512) void tf_ctl_mg_merge_drop_last(mg_a
 extern "C" __global__ __launch_bounds__(256) void tf_ctl_mg_kv_write_plain_v(mg_attn::KvWriteArgs a) {
     mg_attn::kv_write<TfCtlMgPlainV>(a);
 }
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_fp8_keep_masked_v(
+    mg_attn::PrefillArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_attn::prefill<TfCtlMgKeepV, true>(a);
+#endif
+}
+extern "C" __global__ __launch_bounds__(128) void tf_ctl_mg_decode_fp8_drop_last_tile(mg_attn::DecodeArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_attn::decode<TfCtlMgDropTile, true>(a);
+#endif
+}
+extern "C" __global__ __launch_bounds__(512) void tf_ctl_mg_verify_fp8_keep_masked_v(mg_attn::DecodeArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_attn::verify<TfCtlMgKeepV, true>(a);
+#endif
+}
+// The served fp8 kv_write, then each row's KV head 0 K scale one ulp high (the thread that stored it).
+extern "C" __global__ __launch_bounds__(256) void tf_ctl_mg_kv_write_fp8_scale_ulp(mg_attn::KvWriteArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_attn::kv_write_fp8<mg_attn::Exact>(a);
+    const int e = blockIdx.x * 256 + threadIdx.x;
+    if (e >= a.rows * 32 || e % 32 != 0) return;
+    const mg_attn::RowMeta mt = a.meta[e / 32];
+    const unsigned* table = a.tables + static_cast<long long>(mt.seq) * a.table_ld;
+    int t = mt.pos >> 6;
+    if (a.wrap > 0) t %= a.wrap;
+    unsigned* s = reinterpret_cast<unsigned*>(a.kscale) + static_cast<long long>(table[t]) * 64 + (mt.pos & 63);
+    *s += 1;
+#endif
+}
 
 // Muse Glimmer's NVFP4 prompt products (muse_glimmer/nvfp4_prefill.hpp), each with one fault of the served tile.
 namespace mg_pre_ctl {

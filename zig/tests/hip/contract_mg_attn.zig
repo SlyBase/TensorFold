@@ -6,6 +6,7 @@ const controls = @import("hip_controls");
 const rig_ = @import("contract_rig.zig");
 const Profile = @import("contract_entry.zig").Profile;
 const ref = @import("contract_mg_attn_ref.zig");
+const fp8 = @import("contract_mg_attn_fp8.zig");
 
 const c = core.contract.spec;
 const g = core.contract.gates;
@@ -15,9 +16,9 @@ pub const Path = enum { prefill, decode, verify };
 /// The launch of a path a planted control takes the place of: the attention kernel or the merge.
 pub const Slot = enum { attend, merge };
 pub const Plant = struct { symbol: [:0]const u8, slot: Slot, gate: g.Gate };
-pub const Case = struct { name: []const u8, path: Path, window: u32, gated: bool, plant: ?Plant = null };
+pub const Case = struct { name: []const u8, path: Path, window: u32, gated: bool, cache: mg.Cache = .bf16, plant: ?Plant = null };
 
-/// Each path at full and 2,048-key windows, then the controls: each turns on one of attention.hpp's Exact faults.
+/// Each path at full and 2,048-key windows on both caches, then the controls: each turns on one Exact fault.
 pub const cases = [_]Case{
     .{ .name = "hip mg_attn prefill (full)", .path = .prefill, .window = 0, .gated = false },
     .{ .name = "hip mg_attn prefill (full, gate)", .path = .prefill, .window = 0, .gated = true },
@@ -27,6 +28,12 @@ pub const cases = [_]Case{
     .{ .name = "hip mg_attn decode then merge (window 2048)", .path = .decode, .window = 2048, .gated = false },
     .{ .name = "hip mg_attn verify then merge (full, gate)", .path = .verify, .window = 0, .gated = true },
     .{ .name = "hip mg_attn verify then merge (window 2048)", .path = .verify, .window = 2048, .gated = false },
+    .{ .name = "hip mg_attn prefill fp8 (full, gate)", .path = .prefill, .window = 0, .gated = true, .cache = .fp8 },
+    .{ .name = "hip mg_attn prefill fp8 (window 2048)", .path = .prefill, .window = 2048, .gated = false, .cache = .fp8 },
+    .{ .name = "hip mg_attn decode fp8 then merge (full, gate)", .path = .decode, .window = 0, .gated = true, .cache = .fp8 },
+    .{ .name = "hip mg_attn decode fp8 then merge (window 2048)", .path = .decode, .window = 2048, .gated = false, .cache = .fp8 },
+    .{ .name = "hip mg_attn verify fp8 then merge (full, gate)", .path = .verify, .window = 0, .gated = true, .cache = .fp8 },
+    .{ .name = "hip mg_attn verify fp8 then merge (window 2048)", .path = .verify, .window = 2048, .gated = false, .cache = .fp8 },
     .{ .name = "control: mg_attn prefill keeps masked keys' V", .path = .prefill, .window = 2048, .gated = true, .plant = .{ .symbol = "tf_ctl_mg_prefill_keep_masked_v", .slot = .attend, .gate = .nonfinite } },
     .{ .name = "control: mg_attn prefill drops each row's last tile", .path = .prefill, .window = 0, .gated = false, .plant = .{ .symbol = "tf_ctl_mg_prefill_drop_last_tile", .slot = .attend, .gate = .shapes } },
     .{ .name = "control: mg_attn decode keeps masked keys' V", .path = .decode, .window = 2048, .gated = false, .plant = .{ .symbol = "tf_ctl_mg_decode_keep_masked_v", .slot = .attend, .gate = .nonfinite } },
@@ -34,6 +41,9 @@ pub const cases = [_]Case{
     .{ .name = "control: mg_attn verify keeps masked keys' V", .path = .verify, .window = 0, .gated = true, .plant = .{ .symbol = "tf_ctl_mg_verify_keep_masked_v", .slot = .attend, .gate = .nonfinite } },
     .{ .name = "control: mg_attn verify drops each row's last tile", .path = .verify, .window = 2048, .gated = false, .plant = .{ .symbol = "tf_ctl_mg_verify_drop_last_tile", .slot = .attend, .gate = .shapes } },
     .{ .name = "control: mg_attn merge drops each row's last chunk", .path = .decode, .window = 0, .gated = true, .plant = .{ .symbol = "tf_ctl_mg_merge_drop_last", .slot = .merge, .gate = .shapes } },
+    .{ .name = "control: mg_attn prefill fp8 keeps masked keys' V", .path = .prefill, .window = 0, .gated = true, .cache = .fp8, .plant = .{ .symbol = "tf_ctl_mg_prefill_fp8_keep_masked_v", .slot = .attend, .gate = .nonfinite } },
+    .{ .name = "control: mg_attn decode fp8 drops each row's last tile", .path = .decode, .window = 2048, .gated = false, .cache = .fp8, .plant = .{ .symbol = "tf_ctl_mg_decode_fp8_drop_last_tile", .slot = .attend, .gate = .shapes } },
+    .{ .name = "control: mg_attn verify fp8 keeps masked keys' V", .path = .verify, .window = 0, .gated = true, .cache = .fp8, .plant = .{ .symbol = "tf_ctl_mg_verify_fp8_keep_masked_v", .slot = .attend, .gate = .nonfinite } },
 };
 
 /// Prompt chunks (rows from position k, n the query heads): from 0, after several pages, and across the window.
@@ -84,7 +94,7 @@ pub fn spec(case: Case) c.Spec {
         .depth = depth,
         .ops = 8,
         .out = .bf16,
-        .replaces = if (case.path == .verify) "tf_mg_attn_decode_bf16 then tf_mg_attn_merge" else null,
+        .replaces = if (case.path != .verify) null else if (case.cache == .fp8) "tf_mg_attn_decode_fp8 then tf_mg_attn_merge" else "tf_mg_attn_decode_bf16 then tf_mg_attn_merge",
         .served = served(case.path, case.window),
     };
 }
@@ -135,10 +145,13 @@ pub const Attn = struct {
         _ = self.arena.reset(.retain_capacity);
         const a = self.arena.allocator();
         const meta = if (p == .prefill) try ref.prefillRows(a, shape.rows, shape.k) else try ref.decodeRows(a, shape.rows, shape.n, shape.k);
-        self.f = try ref.build(a, meta, self.case.window, self.case.gated, fill, seed);
+        self.f = try ref.build(a, meta, self.case.window, self.case.cache, self.case.gated, fill, seed);
         const f = &self.f;
         self.allow = try a.alloc(f64, self.count());
-        self.pool = .{ .k = try self.input(f.kpool), .v = try self.input(f.vpool), .count = f.count, .wrap = f.wrap };
+        self.pool = if (f.cache == .bf16)
+            .{ .k = try self.input(f.kpool), .v = try self.input(f.vpool), .count = f.count, .wrap = f.wrap }
+        else
+            .{ .k = try self.input(f.kbytes), .v = try self.input(f.vbytes), .count = f.count, .wrap = f.wrap, .cache = .fp8, .kscale = try self.input(f.kscale), .vscale = try self.input(f.vscale) };
         const q = try self.input(f.q);
         const gate = if (f.gate.len > 0) try self.input(f.gate) else 0;
         const tables = try self.input(f.tables);
@@ -179,10 +192,14 @@ pub const Attn = struct {
     pub fn run(self: *Attn) !void {
         const k = self.l.mg_attention;
         const st = self.rig.s.handle;
+        const q8 = self.case.cache == .fp8;
         switch (self.case.path) {
-            .prefill => try mg.prefillWith(self.l, self.pick(.attend, k.prefill), self.pool, self.chunk, ref.scale, st),
-            .decode => try mg.decodeWith(self.l, self.pick(.attend, k.decode), self.pool, self.rows, ref.scale, st),
-            .verify => try mg.verifyWith(self.l, self.pick(.attend, k.verify), self.pool, self.rows, self.groups, self.group_count, self.supers, ref.scale, st),
+            .prefill => try mg.prefillWith(self.l, self.pick(.attend, if (q8) k.prefill8 else k.prefill), self.pool, self.chunk, ref.scale, st),
+            .decode => try mg.decodeWith(self.l, self.pick(.attend, if (q8) k.decode8 else k.decode), self.pool, self.rows, ref.scale, st),
+            .verify => {
+                const f = self.pick(.attend, if (q8) k.verify8 else k.verify);
+                try mg.verifyWith(self.l, f, self.pool, self.rows, self.groups, self.group_count, self.supers, ref.scale, st);
+            },
         }
         if (self.case.path != .prefill) try mg.mergeWith(self.l, self.pick(.merge, k.merge), self.rows, self.to, st);
         try self.rig.s.synchronize();
@@ -194,7 +211,7 @@ pub const Attn = struct {
         const st = self.rig.s.handle;
         var to = self.to;
         to.out = self.base;
-        try mg.decodeWith(self.l, k.decode, self.pool, self.rows, ref.scale, st);
+        try mg.decodeWith(self.l, if (self.case.cache == .fp8) k.decode8 else k.decode, self.pool, self.rows, ref.scale, st);
         try mg.mergeWith(self.l, k.merge, self.rows, to, st);
         return self.rig.bytes(self.base, self.count() * 2);
     }
@@ -223,30 +240,39 @@ fn none(_: c.Shape) usize {
     return 0;
 }
 
-pub fn kvSpec(planted: bool) c.Spec {
+const kv_names = [2][2][]const u8{
+    .{ "hip mg_kv_write_bf16", "control: mg_kv_write stores V key-major" },
+    .{ "hip mg_kv_write_fp8", "control: mg_kv_write_fp8 stores each key's K scale one ulp high" },
+};
+
+pub fn kvSpec(cache: mg.Cache, planted: bool) c.Spec {
     return .{
-        .name = if (planted) "control: mg_kv_write stores V key-major" else "hip mg_kv_write_bf16",
+        .name = kv_names[@backingInt(cache)][@intFromBool(planted)],
         .accum = .none,
         .depth = none,
         .out = .bf16,
-        .nan = .{ .stated = "copies each value's bits, NaN and infinities included, and nothing else" },
+        .nan = .{ .stated = if (cache == .bf16)
+            "copies each value's bits, NaN and infinities included, and nothing else"
+        else
+            "fmaxf skips NaN in absmax and clamps a NaN value to -448; an infinity's scale is inf and its key's bytes -448 or 0" },
         // a decode row, rows of single-row sequences, draft windows, and a ring past its first lap
         .served = &.{ .{ .rows = 1, .n = 1, .k = 3000 }, .{ .rows = 16, .n = 16, .k = 100 }, .{ .rows = 128, .n = 16, .k = 700 }, .{ .rows = 16, .n = 16, .k = 5000 } },
     };
 }
 
-/// Rows of keys and values [rows][256] bf16 into poisoned pools: K at its slot, V d-major; nothing else changes.
+/// Rows of K and V [rows][256] bf16 into poisoned pools at their slots (V d-major), with fp8 scales; nothing else.
 pub const KvWrite = struct {
     rig: rig_.Rig,
     l: *const hip.Launcher,
+    cache: mg.Cache,
     planted: ?hip.Function = null,
     arena: std.heap.ArenaAllocator,
-    want: []u16 = &.{},
+    want: []u8 = &.{},
     pool: mg.Pool = undefined,
     w: mg.Write = undefined,
 
-    pub fn init(a: std.mem.Allocator, rt: *const hip.Runtime, s: hip.Stream, l: *const hip.Launcher) KvWrite {
-        return .{ .rig = .{ .a = a, .r = rt, .s = s }, .l = l, .arena = .init(a) };
+    pub fn init(a: std.mem.Allocator, rt: *const hip.Runtime, s: hip.Stream, l: *const hip.Launcher, cache: mg.Cache) KvWrite {
+        return .{ .rig = .{ .a = a, .r = rt, .s = s }, .l = l, .cache = cache, .arena = .init(a) };
     }
 
     pub fn deinit(self: *KvWrite) void {
@@ -256,7 +282,7 @@ pub const KvWrite = struct {
 
     pub fn kernel(self: *KvWrite) g.Kernel {
         const planted = self.planted != null;
-        return .{ .spec = kvSpec(planted), .ctx = self, .vt = &kv_vt, .control = if (planted) .shapes else null };
+        return .{ .spec = kvSpec(self.cache, planted), .ctx = self, .vt = &kv_vt, .control = if (planted) .shapes else null };
     }
 
     const kv_vt = g.hooks(KvWrite);
@@ -267,7 +293,7 @@ pub const KvWrite = struct {
         _ = self.arena.reset(.retain_capacity);
         const a = self.arena.allocator();
         const meta = try ref.decodeRows(a, shape.rows, shape.n, shape.k);
-        const f = try ref.build(a, meta, if (shape.k >= 4096) 2048 else 0, false, .random, seed);
+        const f = try ref.build(a, meta, if (shape.k >= 4096) 2048 else 0, .bf16, false, .random, seed);
         var prng = std.Random.DefaultPrng.init(seed ^ 0x6b76);
         const rng = prng.random();
         const n = meta.len * mg.kv_width;
@@ -282,17 +308,6 @@ pub const KvWrite = struct {
             v[(i * 53 + 1) % n] = bad;
         };
         const elems = @as(usize, f.count) * mg.kv_heads * mg.page_elems;
-        self.want = try a.alloc(u16, 2 * elems);
-        @memset(self.want, 0xffff);
-        for (meta, 0..) |m, r| {
-            const p: usize = @intCast(m.pos);
-            const pg = f.pageOf(@intCast(m.seq), p);
-            for (0..mg.kv_heads) |h| for (0..mg.d) |e| {
-                const base = (h * f.count + pg) * mg.page_elems;
-                self.want[base + (p % mg.page) * mg.d + e] = k[r * mg.kv_width + h * mg.d + e];
-                self.want[elems + base + e * mg.page + p % mg.page] = v[r * mg.kv_width + h * mg.d + e];
-            };
-        }
         self.w = .{
             .k = try self.rig.input(std.mem.sliceAsBytes(k)),
             .v = try self.rig.input(std.mem.sliceAsBytes(v)),
@@ -301,40 +316,91 @@ pub const KvWrite = struct {
             .table_ld = f.table_ld,
             .rows = @intCast(meta.len),
         };
-        self.pool = .{ .k = try self.rig.output(elems * 2), .v = try self.rig.output(elems * 2), .count = f.count, .wrap = f.wrap };
+        if (self.cache == .bf16) {
+            const want = try a.alloc(u16, 2 * elems);
+            @memset(want, 0xffff);
+            for (meta, 0..) |m, r| {
+                const p: usize = @intCast(m.pos);
+                const pg = f.pageOf(@intCast(m.seq), p);
+                for (0..mg.kv_heads) |h| for (0..mg.d) |e| {
+                    const base = (h * f.count + pg) * mg.page_elems;
+                    want[base + (p % mg.page) * mg.d + e] = k[r * mg.kv_width + h * mg.d + e];
+                    want[elems + base + e * mg.page + p % mg.page] = v[r * mg.kv_width + h * mg.d + e];
+                };
+            }
+            self.want = std.mem.sliceAsBytes(want);
+            self.pool = .{ .k = try self.rig.output(elems * 2), .v = try self.rig.output(elems * 2), .count = f.count, .wrap = f.wrap };
+            return true;
+        }
+        const scales = elems / mg.d;
+        self.want = try a.alloc(u8, 2 * elems + 8 * scales);
+        @memset(self.want, 0xff);
+        const sc: []align(1) f32 = std.mem.bytesAsSlice(f32, self.want[2 * elems ..]);
+        var x: [mg.d]f32 = undefined;
+        var q: [mg.d]u8 = undefined;
+        for (meta, 0..) |m, r| {
+            const p: usize = @intCast(m.pos);
+            const pg = f.pageOf(@intCast(m.seq), p);
+            for (0..mg.kv_heads) |h| for ([2][]const u16{ k, v }, 0..) |src, which| {
+                for (&x, src[r * mg.kv_width + h * mg.d ..][0..mg.d]) |*y, b| y.* = @floatCast(c.fromBf16(b));
+                const base = (h * f.count + pg) * mg.page_elems;
+                sc[which * scales + base / mg.d + p % mg.page] = fp8.quantize(&x, &q);
+                for (q, 0..) |b, e| self.want[which * elems + base + if (which == 0) (p % mg.page) * mg.d + e else e * mg.page + p % mg.page] = b;
+            };
+        }
+        self.pool = .{
+            .k = try self.rig.output(elems),
+            .v = try self.rig.output(elems),
+            .count = f.count,
+            .wrap = f.wrap,
+            .cache = .fp8,
+            .kscale = try self.rig.output(4 * scales),
+            .vscale = try self.rig.output(4 * scales),
+        };
         return true;
     }
 
     pub fn run(self: *KvWrite) !void {
-        try mg.kvWriteWith(self.l, self.planted orelse self.l.mg_attention.kv_write, self.pool, self.w, self.rig.s.handle);
+        const k = self.l.mg_attention;
+        const served_fn = if (self.cache == .fp8) k.kv_write8 else k.kv_write;
+        try mg.kvWriteWith(self.l, self.planted orelse served_fn, self.pool, self.w, self.rig.s.handle);
         try self.rig.s.synchronize();
     }
 
+    /// The pools' bytes as bf16 pairs: `check` decides, and the gates read no element.
     pub fn count(self: *KvWrite) usize {
-        return self.want.len;
+        return self.want.len / 2;
     }
 
     pub fn reference(self: *KvWrite, want: []f64, mag: []f64) !void {
-        for (want, self.want) |*x, b| x.* = c.fromBf16(b);
+        for (want, 0..) |*x, i| x.* = c.fromBf16(std.mem.readInt(u16, self.want[2 * i ..][0..2], .little));
         @memset(mag, 0);
     }
 
-    /// Both pools byte for byte: every written slot, and every other element still the poison.
+    /// Every output byte for byte: each written slot and scale, and every other byte still the poison.
     pub fn check(self: *KvWrite, _: g.Gate) !?[]const u8 {
         const got = try self.rig.outputBytes();
-        if (std.mem.eql(u8, got, std.mem.sliceAsBytes(self.want))) return null;
-        return "a pool element differs from the row's bits at its slot, or a slot no row owns changed";
+        if (std.mem.eql(u8, got, self.want)) return null;
+        return "a pool or scale byte differs from the row's at its slot, or a slot no row owns changed";
     }
 };
 
-/// Every case and both kv_write registrations, bound to the controls they plant.
+/// The kv_write registrations: each cache served, then planted.
+const kv_plants = [_]struct { cache: mg.Cache, symbol: ?[:0]const u8 }{
+    .{ .cache = .bf16, .symbol = null },
+    .{ .cache = .bf16, .symbol = "tf_ctl_mg_kv_write_plain_v" },
+    .{ .cache = .fp8, .symbol = null },
+    .{ .cache = .fp8, .symbol = "tf_ctl_mg_kv_write_fp8_scale_ulp" },
+};
+
+/// Every case and kv_write registration, bound to the controls they plant.
 pub const Suite = struct {
     attn: [cases.len]Attn,
-    kv: [2]KvWrite,
+    kv: [kv_plants.len]KvWrite,
 
     pub fn init(self: *Suite, a: std.mem.Allocator, rt: *const hip.Runtime, s: hip.Stream, l: *const hip.Launcher) void {
         for (&self.attn, cases) |*x, case| x.* = .init(a, rt, s, l, case);
-        for (&self.kv) |*x| x.* = .init(a, rt, s, l);
+        for (&self.kv, kv_plants) |*x, p| x.* = .init(a, rt, s, l, p.cache);
     }
 
     pub fn deinit(self: *Suite) void {
@@ -342,14 +408,16 @@ pub const Suite = struct {
         for (&self.kv) |*x| x.deinit();
     }
 
-    /// Every registration on gfx12; elsewhere only kv_write, whose body is the same on every chip.
+    /// Every registration on gfx12; elsewhere only kv_write_bf16, whose body is the same on every chip.
     pub fn append(self: *Suite, a: std.mem.Allocator, ctl: hip.Module, list: *std.ArrayList(g.Kernel), gfx12: bool) !void {
         if (gfx12) for (&self.attn) |*x| {
             if (x.case.plant) |p| x.planted = try ctl.function(p.symbol);
             try list.append(a, x.kernel());
         };
-        self.kv[1].planted = try ctl.function("tf_ctl_mg_kv_write_plain_v");
-        for (&self.kv) |*x| try list.append(a, x.kernel());
+        for (&self.kv, kv_plants) |*x, p| if (gfx12 or p.cache == .bf16) {
+            if (p.symbol) |sym| x.planted = try ctl.function(sym);
+            try list.append(a, x.kernel());
+        };
     }
 };
 
@@ -370,7 +438,7 @@ pub fn run(a: std.mem.Allocator, _: std.Io, _: Profile) anyerror!g.Tally {
     defer suite.deinit();
     var kernels: std.ArrayList(g.Kernel) = .empty;
     defer kernels.deinit(a);
-    if (!l.mg_attention.served) std.debug.print("N/A  hip mg_attn prefill, decode, verify and merge: not served off gfx12\n", .{});
+    if (!l.mg_attention.served) std.debug.print("N/A  hip mg_attn prefill, decode, verify, merge and the fp8 cache: not served off gfx12\n", .{});
     try suite.append(a, ctl, &kernels, l.mg_attention.served);
     var t: g.Tally = .{};
     try g.runAll(a, kernels.items, 0x6b63, &t);

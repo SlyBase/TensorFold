@@ -119,13 +119,17 @@ comptime {
     std.debug.assert(@offsetOf(KvWriteArgs, "ld") == 64 and @offsetOf(KvWriteArgs, "rows") == 80);
 }
 
-/// The five entry points; `served` is false off gfx12, whose bodies are empty, and every launch then refuses.
+/// The BF16 and FP8 entry points; `served` is false off gfx12, whose bodies are empty, and every launch refuses.
 pub const Kernels = struct {
     prefill: Function,
     decode: Function,
     verify: Function,
     merge: Function,
     kv_write: Function,
+    prefill8: Function,
+    decode8: Function,
+    verify8: Function,
+    kv_write8: Function,
     served: bool,
 
     pub fn load(m: Module) Error!Kernels {
@@ -135,13 +139,44 @@ pub const Kernels = struct {
             .verify = try m.function("tf_mg_attn_verify_bf16"),
             .merge = try m.function("tf_mg_attn_merge"),
             .kv_write = try m.function("tf_mg_kv_write_bf16"),
+            .prefill8 = try m.function("tf_mg_attn_prefill_fp8"),
+            .decode8 = try m.function("tf_mg_attn_decode_fp8"),
+            .verify8 = try m.function("tf_mg_attn_verify_fp8"),
+            .kv_write8 = try m.function("tf_mg_kv_write_fp8"),
             .served = if (caps.Caps.of(kernels.arch)) |c| c.matrix == .wmma12 else false,
         };
     }
 };
 
+/// A cache's element: BF16, or e4m3 bytes whose value is byte x its key's f32 scale (opt-in, not bit-exact to BF16).
+pub const Cache = enum { bf16, fp8 };
+
 /// Pools [2 KV heads][count][page] for K and V; p's page is table[p / 64], in a ring table[(p / 64) % wrap].
-pub const Pool = struct { k: u64, v: u64, count: u32, wrap: u32 = 0 };
+pub const Pool = struct {
+    k: u64,
+    v: u64,
+    count: u32,
+    wrap: u32 = 0,
+    cache: Cache = .bf16,
+    /// FP8 only: f32 [2 KV heads][count][64] at (kvh * count + page) * 64 + slot, 32-byte aligned.
+    kscale: u64 = 0,
+    vscale: u64 = 0,
+};
+
+/// One pool's bytes (K or V): 16 KiB a page and KV head for BF16, 8 KiB for FP8.
+pub fn poolBytes(count: usize, cache: Cache) usize {
+    return kv_heads * count * page_elems * @as(usize, if (cache == .fp8) 1 else 2);
+}
+
+/// One FP8 scale array's bytes (kscale or vscale): an f32 a key.
+pub fn scaleBytes(count: usize) usize {
+    return kv_heads * count * page * 4;
+}
+
+fn scalesOk(pool: Pool) bool {
+    if (pool.cache == .bf16) return pool.kscale == 0 and pool.vscale == 0;
+    return aligned(pool.kscale, 32) and aligned(pool.vscale, 32);
+}
 
 /// The keys a row at `pos` sees: from rowLo(pos, window) to pos (window 0: every key from 0).
 pub fn rowLo(pos: u32, window: u32) u32 {
@@ -227,7 +262,7 @@ fn rowsOk(p: u64, ld: u32, width: u32) bool {
 }
 
 fn poolOk(pool: Pool, window: u32, rows: u32) bool {
-    if (!aligned(pool.k, 16) or !aligned(pool.v, 16) or pool.count == 0) return false;
+    if (!aligned(pool.k, 16) or !aligned(pool.v, 16) or pool.count == 0 or !scalesOk(pool)) return false;
     if (@as(u64, pool.count) * kv_heads * page_elems > std.math.maxInt(i64) / 2) return false;
     return pool.wrap == 0 or (window > 0 and pool.wrap >= ringPages(window, rows) and pool.wrap <= std.math.maxInt(c_int));
 }
@@ -256,7 +291,8 @@ fn chunkOk(pool: Pool, c: Chunk) bool {
 /// Prefill of one sequence's chunk with its keys already in the pool: grid (ceil(rows / 8), 2), 256 threads.
 pub fn prefill(l: *const Launcher, pool: Pool, c: Chunk, scale: f32, s: S) Error!void {
     if (!l.mg_attention.served or !chunkOk(pool, c)) return invalid("mg_attention prefill");
-    try prefillWith(l, l.mg_attention.prefill, pool, c, scale, s);
+    const k = l.mg_attention;
+    try prefillWith(l, if (pool.cache == .fp8) k.prefill8 else k.prefill, pool, c, scale, s);
 }
 
 /// `prefill` on another kernel of the same ABI (the contract's planted controls).
@@ -267,6 +303,8 @@ pub fn prefillWith(l: *const Launcher, f: Function, pool: Pool, c: Chunk, scale:
         .q = c.q,
         .kpool = pool.k,
         .vpool = pool.v,
+        .kscale = pool.kscale,
+        .vscale = pool.vscale,
         .table = c.table,
         .gate = c.gate,
         .out = c.out,
@@ -309,6 +347,8 @@ fn decodeArgs(pool: Pool, r: Rows, groups: u64, scale: f32) DecodeArgs {
         .q = r.q,
         .kpool = pool.k,
         .vpool = pool.v,
+        .kscale = pool.kscale,
+        .vscale = pool.vscale,
         .tables = r.tables,
         .meta = r.meta,
         .groups = groups,
@@ -327,7 +367,8 @@ fn decodeArgs(pool: Pool, r: Rows, groups: u64, scale: f32) DecodeArgs {
 /// Each row's chunks straight from the pages: grid (ceil(max_chunks / 4), 2, rows), 128 threads; then `merge`.
 pub fn decode(l: *const Launcher, pool: Pool, r: Rows, scale: f32, s: S) Error!void {
     if (!l.mg_attention.served) return invalid("mg_attention decode");
-    try decodeWith(l, l.mg_attention.decode, pool, r, scale, s);
+    const k = l.mg_attention;
+    try decodeWith(l, if (pool.cache == .fp8) k.decode8 else k.decode, pool, r, scale, s);
 }
 
 /// `decode` on another kernel of the same ABI.
@@ -341,7 +382,8 @@ pub fn decodeWith(l: *const Launcher, f: Function, pool: Pool, r: Rows, scale: f
 /// Groups of draft rows (buildGroups) on one read of their keys: grid (supers, 2, groups), 512 threads; then `merge`.
 pub fn verify(l: *const Launcher, pool: Pool, r: Rows, groups: u64, group_count: u32, supers: u32, scale: f32, s: S) Error!void {
     if (!l.mg_attention.served) return invalid("mg_attention verify");
-    try verifyWith(l, l.mg_attention.verify, pool, r, groups, group_count, supers, scale, s);
+    const k = l.mg_attention;
+    try verifyWith(l, if (pool.cache == .fp8) k.verify8 else k.verify, pool, r, groups, group_count, supers, scale, s);
 }
 
 /// `verify` on another kernel of the same ABI; `supers` is verifySupers of the rows.
@@ -382,19 +424,20 @@ pub fn mergeWith(l: *const Launcher, f: Function, r: Rows, m: Merge, s: S) Error
     try l.go(f, dim(heads, r.rows, 1), dim(512, 1, 1), 0, s, &a);
 }
 
-/// New rows' keys and values [rows][ld] bf16 into their pages: grid ceil(rows * 32 / 256), 256 threads.
+/// New rows' keys and values [rows][ld] bf16 into their pages (FP8: e4m3 at absmax / 448 a key and KV head, RNE).
 pub const Write = struct { k: u64, v: u64, ld: u32 = kv_width, meta: u64, tables: u64, table_ld: u32, rows: u32 };
 
 pub fn kvWrite(l: *const Launcher, pool: Pool, w: Write, s: S) Error!void {
     if (!l.mg_attention.served) return invalid("mg_attention kv_write");
-    try kvWriteWith(l, l.mg_attention.kv_write, pool, w, s);
+    const k = l.mg_attention;
+    try kvWriteWith(l, if (pool.cache == .fp8) k.kv_write8 else k.kv_write, pool, w, s);
 }
 
 /// `kvWrite` on another kernel of the same ABI.
 pub fn kvWriteWith(l: *const Launcher, f: Function, pool: Pool, w: Write, s: S) Error!void {
     if (w.rows == 0 or w.rows > std.math.maxInt(c_int) / 32 or w.table_ld == 0 or w.table_ld > std.math.maxInt(c_int)) return invalid("mg_attention kv_write");
     if (!rowsOk(w.k, w.ld, kv_width) or !rowsOk(w.v, w.ld, kv_width) or !aligned(w.meta, 8) or !aligned(w.tables, 4)) return invalid("mg_attention kv_write");
-    if (!aligned(pool.k, 16) or !aligned(pool.v, 16) or pool.count == 0 or pool.wrap > std.math.maxInt(c_int)) return invalid("mg_attention kv_write");
+    if (!aligned(pool.k, 16) or !aligned(pool.v, 16) or pool.count == 0 or pool.wrap > std.math.maxInt(c_int) or !scalesOk(pool)) return invalid("mg_attention kv_write");
     var a: Args = .{};
     try a.add(KvWriteArgs{
         .k = w.k,
@@ -403,6 +446,8 @@ pub fn kvWriteWith(l: *const Launcher, f: Function, pool: Pool, w: Write, s: S) 
         .tables = w.tables,
         .kpool = pool.k,
         .vpool = pool.v,
+        .kscale = pool.kscale,
+        .vscale = pool.vscale,
         .ld = @intCast(w.ld),
         .table_ld = @intCast(w.table_ld),
         .wrap = @intCast(pool.wrap),
@@ -442,4 +487,13 @@ test "mg attention workspace and ring sizes" {
     try std.testing.expectEqual(@as(usize, 16 * 32 * 12 * 2 * 4), partMlBytes(16, 12));
     try std.testing.expectEqual(@as(u32, 33), ringPages(2048, 1));
     try std.testing.expectEqual(@as(u32, 34), ringPages(2048, 16));
+    try std.testing.expectEqual(@as(usize, 2 * 10 * 16384), poolBytes(10, .bf16));
+    try std.testing.expectEqual(@as(usize, 2 * 10 * 8192), poolBytes(10, .fp8));
+    try std.testing.expectEqual(@as(usize, 2 * 10 * 256), scaleBytes(10));
+    const fp8: Pool = .{ .k = 256, .v = 512, .count = 1, .cache = .fp8 };
+    try std.testing.expect(!scalesOk(fp8) and scalesOk(.{ .k = 256, .v = 512, .count = 1 }));
+    var both = fp8;
+    both.kscale = 1024;
+    both.vscale = 2048;
+    try std.testing.expect(scalesOk(both) and !scalesOk(.{ .k = 256, .v = 512, .count = 1, .kscale = 1024 }));
 }

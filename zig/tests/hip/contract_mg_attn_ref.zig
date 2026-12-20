@@ -2,6 +2,7 @@
 const std = @import("std");
 const core = @import("core");
 const mg = @import("hip").mg_attention;
+const fp8 = @import("contract_mg_attn_fp8.zig");
 
 const c = core.contract.spec;
 const g = core.contract.gates;
@@ -29,6 +30,7 @@ fn stressV(i: usize, len: usize) f64 {
 /// Rows of one or more sequences over their pages, as host values and as the device lays them out.
 pub const Fixture = struct {
     window: u32,
+    cache: mg.Cache,
     wrap: u32,
     table_ld: u32,
     count: u32,
@@ -46,6 +48,23 @@ pub const Fixture = struct {
     tables: []u32,
     kpool: []u16,
     vpool: []u16,
+    /// FP8: per sequence [held][2][128] e4m3 bytes and [held][2] scales; the pools as the device lays them out.
+    k8: [][]u8 = &.{},
+    v8: [][]u8 = &.{},
+    ks: [][]f32 = &.{},
+    vs: [][]f32 = &.{},
+    kbytes: []u8 = &.{},
+    vbytes: []u8 = &.{},
+    kscale: []f32 = &.{},
+    vscale: []f32 = &.{},
+
+    /// Element e of key p's K (or V) for KV head h as the kernels read it: BF16, or byte x scale.
+    pub fn elem(f: *const Fixture, comptime which: enum { k, v }, s: usize, p: usize, h: usize, e: usize) f64 {
+        const i = f.at(s, p, h) + e;
+        if (f.cache == .bf16) return val(if (which == .k) f.k[s][i] else f.v[s][i]);
+        const sc = if (which == .k) f.ks[s] else f.vs[s];
+        return fp8.decode(if (which == .k) f.k8[s][i] else f.v8[s][i]) * sc[(p - f.first[s]) * mg.kv_heads + h];
+    }
 
     fn at(f: *const Fixture, s: usize, p: usize, h: usize) usize {
         return ((p - f.first[s]) * mg.kv_heads + h) * d;
@@ -98,12 +117,12 @@ fn odd(i: usize) f64 {
 }
 
 /// The pages, tables and values of `meta`'s sequences: masked keys hold non-finite values when fill is nonfinite.
-pub fn build(a: std.mem.Allocator, meta: []mg.RowMeta, window: u32, gated: bool, fill: g.Fill, seed: u64) !Fixture {
+pub fn build(a: std.mem.Allocator, meta: []mg.RowMeta, window: u32, cache: mg.Cache, gated: bool, fill: g.Fill, seed: u64) !Fixture {
     var prng = std.Random.DefaultPrng.init(seed);
     const rng = prng.random();
     var nseq: usize = 0;
     for (meta) |m| nseq = @max(nseq, @as(usize, @intCast(m.seq)) + 1);
-    var f: Fixture = .{ .window = window, .wrap = 0, .table_ld = 0, .count = 0, .fill = fill, .meta = meta, .first = try a.alloc(u32, nseq), .held = try a.alloc(u32, nseq), .end = try a.alloc(u32, nseq), .k = try a.alloc([]u16, nseq), .v = try a.alloc([]u16, nseq), .q = &.{}, .gate = &.{}, .tables = &.{}, .kpool = &.{}, .vpool = &.{} };
+    var f: Fixture = .{ .window = window, .cache = cache, .wrap = 0, .table_ld = 0, .count = 0, .fill = fill, .meta = meta, .first = try a.alloc(u32, nseq), .held = try a.alloc(u32, nseq), .end = try a.alloc(u32, nseq), .k = try a.alloc([]u16, nseq), .v = try a.alloc([]u16, nseq), .q = &.{}, .gate = &.{}, .tables = &.{}, .kpool = &.{}, .vpool = &.{} };
     var span: u32 = 1;
     @memset(f.end, 0);
     for (meta) |m| {
@@ -165,20 +184,84 @@ pub fn build(a: std.mem.Allocator, meta: []mg.RowMeta, window: u32, gated: bool,
         for (f.gate) |*x| x.* = if (fill == .stress) 0 else bits(rng.floatNorm(f64));
     }
     const pool = @as(usize, f.count) * mg.kv_heads * mg.page_elems;
-    f.kpool = try a.alloc(u16, pool);
-    f.vpool = try a.alloc(u16, pool);
-    @memset(f.kpool, 0);
-    @memset(f.vpool, 0);
+    if (cache == .fp8) try quantizeAll(a, &f, fill);
+    if (cache == .bf16) {
+        f.kpool = try a.alloc(u16, pool);
+        f.vpool = try a.alloc(u16, pool);
+        @memset(f.kpool, 0);
+        @memset(f.vpool, 0);
+    } else {
+        f.kbytes = try a.alloc(u8, pool);
+        f.vbytes = try a.alloc(u8, pool);
+        f.kscale = try a.alloc(f32, pool / d);
+        f.vscale = try a.alloc(f32, pool / d);
+        @memset(f.kbytes, 0);
+        @memset(f.vbytes, 0);
+        @memset(f.kscale, 0);
+        @memset(f.vscale, 0);
+    }
     for (0..nseq) |s| for (0..f.held[s]) |i| {
         const p = f.first[s] + i;
         const pg = f.pageOf(s, p);
-        for (0..mg.kv_heads) |h| for (0..d) |e| {
+        for (0..mg.kv_heads) |h| {
             const base = (h * f.count + pg) * mg.page_elems;
-            f.kpool[base + (p % page) * d + e] = f.k[s][f.at(s, p, h) + e];
-            f.vpool[base + e * page + p % page] = f.v[s][f.at(s, p, h) + e];
-        };
+            for (0..d) |e| {
+                const kd = base + (p % page) * d + e;
+                const vd = base + e * page + p % page;
+                if (cache == .bf16) {
+                    f.kpool[kd] = f.k[s][f.at(s, p, h) + e];
+                    f.vpool[vd] = f.v[s][f.at(s, p, h) + e];
+                } else {
+                    f.kbytes[kd] = f.k8[s][f.at(s, p, h) + e];
+                    f.vbytes[vd] = f.v8[s][f.at(s, p, h) + e];
+                }
+            }
+            if (cache == .fp8) {
+                f.kscale[base / d + p % page] = f.ks[s][i * mg.kv_heads + h];
+                f.vscale[base / d + p % page] = f.vs[s][i * mg.kv_heads + h];
+            }
+        }
     };
     return f;
+}
+
+/// Each key's K and V as kv_write_fp8 stores them; a stress key is +-1 at scale |v|, and masked keys read NaN bytes.
+fn quantizeAll(a: std.mem.Allocator, f: *Fixture, fill: g.Fill) !void {
+    const n = f.seqs();
+    f.k8 = try a.alloc([]u8, n);
+    f.v8 = try a.alloc([]u8, n);
+    f.ks = try a.alloc([]f32, n);
+    f.vs = try a.alloc([]f32, n);
+    var row: [d]f32 = undefined;
+    for (0..n) |s| {
+        f.k8[s] = try a.alloc(u8, f.held[s] * kv_row);
+        f.v8[s] = try a.alloc(u8, f.held[s] * kv_row);
+        f.ks[s] = try a.alloc(f32, f.held[s] * mg.kv_heads);
+        f.vs[s] = try a.alloc(f32, f.held[s] * mg.kv_heads);
+        for (0..f.held[s] * mg.kv_heads) |j| {
+            for ([2][]u16{ f.k[s], f.v[s] }, [2][]u8{ f.k8[s], f.v8[s] }, [2][]f32{ f.ks[s], f.vs[s] }) |src, dst, sc| {
+                const x = src[j * d ..][0..d];
+                const out = dst[j * d ..][0..d];
+                if (fill == .stress) {
+                    var m: f32 = 0;
+                    for (x) |b| m = @max(m, @abs(@as(f32, @floatCast(c.fromBf16(b)))));
+                    sc[j] = if (m > 0) m else 1;
+                    for (x, out) |b, *o| o.* = fp8.encode(@as(f32, @floatCast(c.fromBf16(b))) / sc[j]);
+                    continue;
+                }
+                var bad = false;
+                for (x, &row) |b, *r| {
+                    r.* = c.fromBf16(b);
+                    bad = bad or !std.math.isFinite(r.*);
+                }
+                sc[j] = if (bad) 1 else fp8.quantize(&row, out);
+                if (bad) for (out, 0..) |*o, e| {
+                    o.* = if (e % 2 == 0) 0x7f else 0xff;
+                };
+            }
+        }
+    }
+    if (fill == .nonfinite) f.v8[0][f.at(0, f.end[0] - 1, 0) + 5] = 0x7f;
 }
 
 /// gamma(n) at fp32's unit roundoff.
@@ -223,12 +306,13 @@ const Job = struct {
             var most: [16]f64 = @splat(0);
             var top: [16]f64 = @splat(0);
             for (0..span) |i| {
-                const k = f.k[s][f.at(s, lo + i, h)..][0..d];
+                var k: [d]f64 = undefined;
+                for (&k, 0..) |*x, e| x.* = f.elem(.k, s, lo + i, h, e);
                 for (0..16) |hh| {
                     var dot: f64 = 0;
                     var abs: f64 = 0;
                     for (0..d) |e| {
-                        const t = qd[hh][e] * val(k[e]);
+                        const t = qd[hh][e] * k[e];
                         dot += t;
                         abs += @abs(t);
                     }
@@ -243,13 +327,14 @@ const Job = struct {
             var o: [16][d]f64 = @splat(@splat(0));
             var ab: [16][d]f64 = @splat(@splat(0));
             for (0..span) |i| {
-                const v = f.v[s][f.at(s, lo + i, h)..][0..d];
+                var v: [d]f64 = undefined;
+                for (&v, 0..) |*x, e| x.* = f.elem(.v, s, lo + i, h, e);
                 for (0..16) |hh| {
                     const w = @exp(j.scores[i * 16 + hh] - m[hh]);
                     l[hh] += w;
                     for (0..d) |e| {
-                        o[hh][e] += w * val(v[e]);
-                        ab[hh][e] += w * @abs(val(v[e]));
+                        o[hh][e] += w * v[e];
+                        ab[hh][e] += w * @abs(v[e]);
                     }
                 }
             }
@@ -300,7 +385,7 @@ fn stressSum(f: *const Fixture, r: usize, acc: c.Accum, order: g.Order, a: std.m
     const lo: usize = mg.rowLo(@intCast(pos), f.window);
     const terms = try a.alloc(f64, pos - lo + 1);
     defer a.free(terms);
-    for (terms, lo..) |*t, p| t.* = val(f.v[s][f.at(s, p, 0)]);
+    for (terms, lo..) |*t, p| t.* = f.elem(.v, s, p, 0, 0);
     return core.contract.rows.sumIn(acc, order, terms);
 }
 
