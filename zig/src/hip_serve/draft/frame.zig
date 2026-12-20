@@ -221,12 +221,15 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
         try o.rms(h2, w.post_norm, x, B, hd, c.eps);
         const mdyn = try o.project(x, w.mlp_conv, B, false);
         try dops.dynConv(o, x, mdyn, w.mlp_base, null, xin, B, hd, c.group, 0, block);
-        const gate, const up = if (try o.projectGroup(xin, &.{ w.gate, w.up }, B, &outs))
-            .{ outs[0], outs[1] }
-        else
-            .{ try o.project(xin, w.gate, B, false), try o.project(xin, w.up, B, false) };
-        const act = try take(o, net.act, B * c.intermediate);
-        try o.siluMul(gate, up, act, B * c.intermediate);
+        const act = if (try o.projectSwiglu(xin, w.gate, w.up, B)) |fused| fused else blk: {
+            const gate, const up = if (try o.projectGroup(xin, &.{ w.gate, w.up }, B, &outs))
+                .{ outs[0], outs[1] }
+            else
+                .{ try o.project(xin, w.gate, B, false), try o.project(xin, w.up, B, false) };
+            const a = try take(o, net.act, B * c.intermediate);
+            try o.siluMul(gate, up, a, B * c.intermediate);
+            break :blk a;
+        };
         const down = try o.project(act, w.down, B, false);
         try dops.dynConv(o, down, mdyn, w.mlp_base, h2, h, B, hd, c.group, 1, block);
     }

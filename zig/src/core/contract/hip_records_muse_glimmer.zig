@@ -47,6 +47,6 @@ pub const records = [_]Record{
         .{ .vgprs = 0, .served = false },
         .{ .vgprs = 0, .served = false },
         .{ .vgprs = 0, .served = false },
-        .{ .vgprs = 151, .sgprs = 42, .lds = 16432, .private = 0, .bound = 256, .wave = 32 },
+        .{ .vgprs = 150, .sgprs = 42, .lds = 16432, .private = 0, .bound = 256, .wave = 32 },
     } },
 };

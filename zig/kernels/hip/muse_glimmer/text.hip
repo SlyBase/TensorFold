@@ -179,8 +179,7 @@ struct SandwichTail {
     }
 };
 
-// 4-wave deadlock-free tail: only the last arriving workgroup runs post_add_rms (no spin-wait, safe at 104 WGs on
-// 64 CUs), simulating the 8-wave sum order in two halves without holding rows in VGPRs during the NVFP4 matmul.
+// 4-wave deadlock-free tail: last arriving WG runs post_add_rms (no spin-wait), matching 8-wave sum order.
 struct SandwichTail4 {
     static constexpr bool on = true;
     using Args = TailArgs;

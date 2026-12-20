@@ -79,6 +79,8 @@ const nv4_rows = [_]Row{
     affineTrap("tf_nv4_d128_pair", 128),
     .{ .symbol = "tf_nv4_pack", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
     .{ .symbol = "tf_embed_nvfp4", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
+    .{ .symbol = "tf_topk_part", .usage = .{ .vgprs = 68, .sgprs = 106, .lds = 2604, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+    .{ .symbol = "tf_topk_join", .usage = .{ .vgprs = 76, .sgprs = 106, .lds = 2604, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
 };
 
 // Group 29 (muse_glimmer/text.hip) launches after the pinned TSV, measured the same way: qk_kv, the tails' traps.

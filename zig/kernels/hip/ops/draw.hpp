@@ -311,4 +311,6 @@ tf_topk_merge_tail(const uint16_t* tail_logits, int tail_n, int tail_offset, con
     }
 }
 
+#include "topk_parts.hpp"
+
 }  // namespace

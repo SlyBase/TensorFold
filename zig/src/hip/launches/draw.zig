@@ -69,6 +69,51 @@ pub fn tf_topk_rows(l: *const Launcher, logits: C, rows: c_int, n: c_int, ks: CI
     try l.go(l.op.topk, dim(rows, 1, 1), dim(1024, 1, 1), 0, s, &a);
 }
 
+/// Limits of tf_topk_part / tf_topk_join: each slice covers at most 4096 values and selects at most 64 winners.
+pub const max_part_k = 64;
+pub const max_part_per = 4096;
+
+/// tf_topk_rows in two launches over `parts` slices of `per` values, then an exact join of the `parts * k` winners.
+pub fn tf_topk_parts(
+    l: *const Launcher,
+    logits: C,
+    rows: c_int,
+    n: c_int,
+    per: c_int,
+    parts: c_int,
+    ks: CI,
+    stride: c_int,
+    part_ids: I,
+    part_vals: P,
+    ids: I,
+    values: P,
+    s: S,
+) Error!void {
+    if (rows < 0 or n < 0 or per < 1 or per > max_part_per or parts < 1 or stride <= 0 or stride > max_part_k) {
+        return util.invalid("topk parts");
+    }
+    if (@as(i64, per) * parts < n or @as(i64, parts) * stride > max_part_per) return util.invalid("topk parts");
+    if (rows == 0) return;
+    var a: Args = .{};
+    try a.add(ad(logits));
+    try a.add(n);
+    try a.add(per);
+    try a.add(ad(ks));
+    try a.add(stride);
+    try a.add(ad(part_ids));
+    try a.add(ad(part_vals));
+    try l.go(l.op.topk_part, dim(parts, rows, 1), dim(256, 1, 1), 0, s, &a);
+    var b: Args = .{};
+    try b.add(ad(part_ids));
+    try b.add(ad(part_vals));
+    try b.add(parts);
+    try b.add(ad(ks));
+    try b.add(stride);
+    try b.add(ad(ids));
+    try b.add(ad(values));
+    try l.go(l.op.topk_join, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &b);
+}
+
 /// Maximum per-row k supported by tf_topk_merge_tail.
 pub const max_merge_k = 64;
 

@@ -42,9 +42,31 @@ pub fn tokenProb(o: Ops, logits: Tensor, rows: usize, n: usize, ids: u64, out: u
     try o.l.tf_token_prob(p(logits.ptr), @backingInt(logits.kind), int(rows), int(n), if (ids == 0) null else @ptrFromInt(ids), f(out), o.stream);
 }
 
+/// Values a part of a wide row's top-k takes.
+const topk_part_values = 4096;
+
 /// Each row's `ks[r]` largest by (value desc, id asc): ids (i32) and the values' 16-bit patterns, `stride` apart.
 pub fn topkRows(o: Ops, logits: Tensor, rows: usize, n: usize, ks: u64, stride: usize, ids: u64, values: u64) Error!void {
     if (logits.kind == .f32) return error.BadShape;
+    const parts = (n + topk_part_values - 1) / topk_part_values;
+    if (o.fused() and n >= 2 * topk_part_values and stride > 0 and stride <= 64 and parts * stride <= topk_part_values) {
+        const part_ids = try o.arena.of(i32, rows * parts * stride);
+        const part_vals = try o.arena.of(u16, rows * parts * stride);
+        return o.l.tf_topk_parts(
+            p(logits.ptr),
+            int(rows),
+            int(n),
+            int(topk_part_values),
+            int(parts),
+            i(ks),
+            int(stride),
+            i(part_ids),
+            p(part_vals),
+            i(ids),
+            p(values),
+            o.stream,
+        );
+    }
     try o.l.tf_topk_rows(p(logits.ptr), int(rows), int(n), i(ks), int(stride), i(ids), p(values), o.stream);
 }
 

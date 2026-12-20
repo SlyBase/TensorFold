@@ -156,7 +156,25 @@ pub const wmma_records = [_]Record{
             .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
             .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
             .{ .vgprs = 13, .sgprs = 21, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
-            .{ .vgprs = 13, .sgprs = 23, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
+            .{ .vgprs = 13, .sgprs = 24, .lds = 0, .private = 0, .bound = 1024, .wave = 32 },
+        },
+    },
+    .{
+        .launch = .{ .name = "draw topk part tf_topk_part", .symbol = "tf_topk_part", .image = "ops", .threads = 256 },
+        .usage = .{
+            .{ .vgprs = 70, .sgprs = 65, .lds = 2604, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 70, .sgprs = 65, .lds = 2604, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 70, .sgprs = 65, .lds = 2604, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 70, .sgprs = 64, .lds = 2604, .private = 0, .bound = 256, .wave = 32 },
+        },
+    },
+    .{
+        .launch = .{ .name = "draw topk join tf_topk_join", .symbol = "tf_topk_join", .image = "ops", .threads = 256 },
+        .usage = .{
+            .{ .vgprs = 78, .sgprs = 63, .lds = 2604, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 71, .sgprs = 63, .lds = 2604, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 71, .sgprs = 63, .lds = 2604, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 71, .sgprs = 63, .lds = 2604, .private = 0, .bound = 256, .wave = 32 },
         },
     },
 };
