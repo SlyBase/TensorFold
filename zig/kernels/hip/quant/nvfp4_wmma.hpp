@@ -360,127 +360,6 @@ __device__ __forceinline__ void nv4_wmma_lds(const Nv4Wmma& a, const typename Ta
 // Wide rows: eight waves take MW * 16 rows (slice blockIdx.x % slices) of NT tiles a wave. Activations pass through
 // two LDS buffers of one record piece (64 K) with one barrier each, loaded one piece ahead, and a wave reloads each
 // record piece for the next block once it is used. Steps and their order match nv4_wmma_lds.
-template <int MW, int NT, class Step = Nv4Exact>
-__device__ __forceinline__ void nv4_wmma_wide(const Nv4Wmma& a) {
-#if TF_DEVICE_WMMA_GFX12
-    constexpr int W = kNv4LdsWaves;
-    constexpr int kUnits = MW * 16 * 8;                // 16-byte pieces of the rows' activations for one record piece
-    constexpr int kPer = kUnits / (W * 32);
-    __shared__ nv4_u32x4 xs[2][kUnits];
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
-    const int c16 = lane & 15, h = lane >> 4;
-    const int slices = (a.m + MW * 16 - 1) / (MW * 16);
-    const int slice = blockIdx.x % slices;
-    const int row0 = slice * MW * 16;
-    const int t = blockIdx.x / slices * W + wave;
-    const bool active = t < a.tiles;
-    const Nv4Tile tile = nv4_tile<NT>(a, active ? t : 0);
-    const int blocks = a.k / kNv4Block;
-    const nv4_u32x4* x = static_cast<const nv4_u32x4*>(a.x);
-    const int ldx = a.ldx / 8;
-
-    int src[kPer], dst[kPer];
-    bool live[kPer];
-#pragma unroll
-    for (int i = 0; i < kPer; ++i) {
-        const int u = tid + i * W * 32;
-        const int row = u >> 3, hh = (u >> 2) & 1, j = u & 3;
-        live[i] = row0 + row < a.m;
-        src[i] = (live[i] ? row0 + row : 0) * ldx + hh * 16 + j;
-        dst[i] = ((row >> 4) * 4 + j) * 32 + hh * 16 + ((row & 15) ^ (hh * 4 + j));
-    }
-    nv4_u32x4 stage[kPer];
-    auto load_x = [&](int st) {
-#pragma unroll
-        for (int i = 0; i < kPer; ++i) stage[i] = live[i] ? x[src[i] + (st >> 2) * 32 + (st & 3) * 4] : nv4_u32x4{0, 0, 0, 0};
-    };
-    auto store_x = [&](int buf) {
-#pragma unroll
-        for (int i = 0; i < kPer; ++i) xs[buf][dst[i]] = stage[i];
-    };
-
-    const nv4_u32x4* wp[NT];
-    const unsigned* sp[NT];
-#pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
-        wp[nt] = reinterpret_cast<const nv4_u32x4*>(tile.rec[nt]) + lane;
-        sp[nt] = reinterpret_cast<const unsigned*>(tile.rec[nt] + 2048) + lane * 2;
-    }
-    nv4_u32x4 wc[NT][4];
-    unsigned sc[NT][2];
-    // Piece q of block b, and the scale word it finishes.
-    auto fetch = [&](int b, int q) {
-#pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
-            wc[nt][q] = __builtin_nontemporal_load(wp[nt] + b * (kNv4Record / 16) + q * 32);
-            if (q & 1) sc[nt][q >> 1] = __builtin_nontemporal_load(sp[nt] + b * (kNv4Record / 4) + (q >> 1));
-        }
-    };
-    nv4_f32x8 acc[NT][MW];
-#pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
-#pragma unroll
-        for (int mt = 0; mt < MW; ++mt) acc[nt][mt] = nv4_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-    }
-
-    // Piece q's four steps j, each reading its MW activation fragments before its WMMAs.
-    auto run = [&](int q) {
-        Nv4Table tb[NT];
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            if ((j & 1) == 0) {
-#pragma unroll
-                for (int nt = 0; nt < NT; ++nt) {
-                    const unsigned sw = sc[nt][q >> 1];
-                    const int by = (q & 1) * 2 + (j >> 1);
-                    tb[nt] = by == 0 ? nv4_table<0>(sw) : by == 1 ? nv4_table<1>(sw) : by == 2 ? nv4_table<2>(sw) : nv4_table<3>(sw);
-                }
-            }
-            nv4_u32x4 xa[MW];
-#pragma unroll
-            for (int mt = 0; mt < MW; ++mt) xa[mt] = xs[q & 1][(mt * 4 + j) * 32 + h * 16 + (c16 ^ (h * 4 + j))];
-            nv4_bf16x8 bf[NT];
-#pragma unroll
-            for (int nt = 0; nt < NT; ++nt) bf[nt] = nv4_dequant(tb[nt], wc[nt][q][j]);
-#pragma unroll
-            for (int mt = 0; mt < MW; ++mt) {
-#pragma unroll
-                for (int nt = 0; nt < NT; ++nt) acc[nt][mt] = Step::mma(__builtin_bit_cast(nv4_bf16x8, xa[mt]), bf[nt], acc[nt][mt]);
-            }
-        }
-    };
-
-    // Stage st (block st / 4, piece st % 4): its activations load during stage st - 1 and reach LDS buffer st & 1 at its end.
-    const int stages = blocks * 4;
-    load_x(0);
-    if (active) {
-#pragma unroll
-        for (int q = 0; q < 4; ++q) fetch(0, q);
-    }
-    store_x(0);
-    __syncthreads();
-    for (int b = 0; b < blocks; ++b) {
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const int st = b * 4 + q;
-            if (st + 1 < stages) load_x(st + 1);
-            if (active) {
-                run(q);
-                if (b + 1 < blocks) fetch(b + 1, q);
-            }
-            if (st + 1 < stages) store_x((q + 1) & 1);
-            __syncthreads();
-        }
-    }
-    if (!active) return;
-    nv4_store<MW, NT>(a, tile, acc, c16, h, row0);
-#else
-    __builtin_trap();
-#endif
-}
-
 // The load-time repack: one thread a (tile, block, lane) moves its 64 code bytes and 8 scale bytes into the record.
 __device__ __forceinline__ void nv4_pack(const uint8_t* codes, const uint8_t* scales, uint8_t* pack, int n, int k) {
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -502,6 +381,8 @@ __device__ __forceinline__ void nv4_pack(const uint8_t* codes, const uint8_t* sc
 }  // namespace rocm
 }  // namespace tf
 
+#include "quant/nvfp4_wmma_dtvb.hpp"
+
 #ifndef TF_NV4_NO_ENTRIES
 // One tile a wave; SwiGLU's 17 to 32 rows keep gate and up on one wave (pair), elsewhere they meet in LDS. Up to 16
 // rows a workgroup has four waves, spreading the tiles finer over the CUs.
@@ -514,22 +395,19 @@ extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4
 extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r32_pair(tf::rocm::Nv4Wmma a) {
     tf::rocm::nv4_wmma_lds<2, 2>(a);
 }
-extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r64(tf::rocm::Nv4Wmma a) {
-    tf::rocm::nv4_wmma_lds<4, 1>(a);
-}
 
-// Wide rows (more than 64): eight waves on 64 or 128 rows of one tile a wave, or 128 rows of tile pairs (SwiGLU's gate
-// and up, or two adjacent tiles); more rows run as slices of the grid.
-extern "C" __global__ void __launch_bounds__(256) tf_nv4_w64(tf::rocm::Nv4Wmma a) {
-    tf::rocm::nv4_wmma_wide<4, 1>(a);
+extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4DtvbWaves * 32) tf_nv4_d64(tf::rocm::Nv4Wmma a) {
+    tf::rocm::nv4_wmma_dtvb<2, false>(a);
 }
-extern "C" __global__ void __launch_bounds__(256) tf_nv4_w128(tf::rocm::Nv4Wmma a) {
-    tf::rocm::nv4_wmma_wide<8, 1>(a);
+extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4DtvbWaves * 32) tf_nv4_d64_pair(tf::rocm::Nv4Wmma a) {
+    tf::rocm::nv4_wmma_dtvb<2, true>(a);
 }
-extern "C" __global__ void __launch_bounds__(256) tf_nv4_w128_pair(tf::rocm::Nv4Wmma a) {
-    tf::rocm::nv4_wmma_wide<8, 2>(a);
+extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4DtvbWaves * 32) tf_nv4_d128(tf::rocm::Nv4Wmma a) {
+    tf::rocm::nv4_wmma_dtvb<4, false>(a);
 }
-
+extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4DtvbWaves * 32) tf_nv4_d128_pair(tf::rocm::Nv4Wmma a) {
+    tf::rocm::nv4_wmma_dtvb<4, true>(a);
+}
 extern "C" __global__ void __launch_bounds__(256) tf_nv4_pack(const uint8_t* codes, const uint8_t* scales, uint8_t* pack, int n, int k) {
     tf::rocm::nv4_pack(codes, scales, pack, n, k);
 }

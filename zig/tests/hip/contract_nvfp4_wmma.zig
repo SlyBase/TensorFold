@@ -280,7 +280,9 @@ pub const Nv4 = struct {
         a.m = @intCast(m);
         var la: hip.launch.Args = .{};
         try la.add(a);
-        try hip.launch.launch(f, .{ .grid = .{ .x = @intCast((total + 7) / 8 * if (wide) (m + 127) / 128 else 1) }, .block = .{ .x = 256 } }, t.rig.s, &la);
+        const per: usize = if (wide) 4 else 8;
+        const threads: u32 = if (wide) 128 else 256;
+        try hip.launch.launch(f, .{ .grid = .{ .x = @intCast((total + per - 1) / per * if (wide) (m + 127) / 128 else 1) }, .block = .{ .x = threads } }, t.rig.s, &la);
     }
 
     pub fn run(t: *Nv4) !void {

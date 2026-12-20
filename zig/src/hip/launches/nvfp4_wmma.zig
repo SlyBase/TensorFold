@@ -56,20 +56,14 @@ pub fn fits(n: usize, k: usize) bool {
     return n > 0 and k > 0 and n % 32 == 0 and k % block == 0 and k <= std.math.maxInt(c_int);
 }
 
-/// The kernel a launch takes: r16/r32/r64 to 64 rows (SwiGLU pairs at 17-32), then wide slices picked by tile count.
-pub const Kind = enum { r16, r32, r32_pair, r64, w64, w128, w128_pair };
+/// The kernel a launch takes: r16/r32 to 32 rows (SwiGLU pairs at 17-32), then DTVB1 64/128-row slices past 32.
+pub const Kind = enum { r16, r32, r32_pair, d64, d64_pair, d128, d128_pair };
 
-pub fn choose(m: usize, epi: Epi, tiles16: usize) Kind {
+pub fn choose(m: usize, epi: Epi, _: usize) Kind {
     if (m <= 16) return .r16;
     if (m <= 32) return if (epi == .swiglu) .r32_pair else .r32;
-    if (m <= 64) return .r64;
-    if (epi == .swiglu or tiles16 >= 2048 or (tiles16 <= 480 and m > 128)) return .w128_pair;
-    return if (tiles16 > 480) .w64 else .w128;
-}
-
-/// Columns one tile unit covers: two tiles for the pair kernel off SwiGLU.
-fn unitCols(kind: Kind, epi: Epi) usize {
-    return if (kind == .w128_pair and epi != .swiglu) 32 else 16;
+    if (m <= 64) return if (epi == .swiglu) .d64_pair else .d64;
+    return if (epi == .swiglu) .d128_pair else .d128;
 }
 
 pub const Kernels = struct {
@@ -85,10 +79,10 @@ pub const Kernels = struct {
                 .r16 = try tiles.function("tf_nv4_r16"),
                 .r32 = try tiles.function("tf_nv4_r32"),
                 .r32_pair = try tiles.function("tf_nv4_r32_pair"),
-                .r64 = try tiles.function("tf_nv4_r64"),
-                .w64 = try tiles.function("tf_nv4_w64"),
-                .w128 = try tiles.function("tf_nv4_w128"),
-                .w128_pair = try tiles.function("tf_nv4_w128_pair"),
+                .d64 = try tiles.function("tf_nv4_d64"),
+                .d64_pair = try tiles.function("tf_nv4_d64_pair"),
+                .d128 = try tiles.function("tf_nv4_d128"),
+                .d128_pair = try tiles.function("tf_nv4_d128_pair"),
             }),
             .pack_fn = try tiles.function("tf_nv4_pack"),
             .wmma12 = wmma12,
@@ -113,18 +107,18 @@ pub const Kernels = struct {
     pub fn go(k: *const Kernels, r: *const runtime.Runtime, x: u64, ldx: usize, m: usize, kdim: usize, parts: []const Part, epi: Epi, s: abi.Stream) Error!void {
         if (!k.wmma12) return error.Invalid;
         const base = try args(x, ldx, m, kdim, parts, epi);
-        const kind = choose(m, epi, @intCast(retile(base, parts, epi, 16).tiles));
-        const a = retile(base, parts, epi, unitCols(kind, epi));
+        const a = retile(base, parts, epi, 16);
         const tiles: u32 = @intCast(a.tiles);
+        const kind = choose(m, epi, tiles);
         var la: hl.Args = .{};
         try la.add(a);
-        // one tile unit a wave; narrow SwiGLU's gate and up take two waves unless paired; wide kernels add row slices
-        const w: u32 = if (kind == .r16) r16_waves else waves;
+        // r16 and DTVB1 kernels run 4 waves (128 threads); r32 and r32_pair run 8 waves (256 threads)
+        const w: u32 = if (kind == .r32 or kind == .r32_pair) waves else r16_waves;
         const grid: u32 = switch (kind) {
-            .r16, .r32, .r64 => ceilDiv(tiles, if (epi == .swiglu) w / 2 else w),
+            .r16, .r32 => ceilDiv(tiles, if (epi == .swiglu) w / 2 else w),
             .r32_pair => ceilDiv(tiles, waves),
-            .w64 => ceilDiv(tiles, waves) * ceilDiv(@intCast(m), 64),
-            .w128, .w128_pair => ceilDiv(tiles, waves) * ceilDiv(@intCast(m), 128),
+            .d64, .d64_pair => ceilDiv(tiles, r16_waves) * ceilDiv(@intCast(m), 64),
+            .d128, .d128_pair => ceilDiv(tiles, r16_waves) * ceilDiv(@intCast(m), 128),
         };
         try go_(r, k.fns.get(kind), .{ .x = grid }, .{ .x = w * 32 }, s, &la);
     }
@@ -184,12 +178,12 @@ test "records keep the checkpoint's byte count" {
 test "the pick follows the measured table" {
     try std.testing.expectEqual(Kind.r16, choose(16, .swiglu, 1248));
     try std.testing.expectEqual(Kind.r32_pair, choose(17, .swiglu, 1248));
-    try std.testing.expectEqual(Kind.r64, choose(64, .f32, 416));
-    try std.testing.expectEqual(Kind.w128_pair, choose(65, .swiglu, 1248));
-    try std.testing.expectEqual(Kind.w64, choose(128, .bf16, 544));
-    try std.testing.expectEqual(Kind.w128, choose(128, .f32, 416));
-    try std.testing.expectEqual(Kind.w128_pair, choose(129, .f32, 416));
-    try std.testing.expectEqual(Kind.w128_pair, choose(128, .f32, 12628));
+    try std.testing.expectEqual(Kind.d64, choose(64, .f32, 416));
+    try std.testing.expectEqual(Kind.d64_pair, choose(64, .swiglu, 1248));
+    try std.testing.expectEqual(Kind.d128_pair, choose(65, .swiglu, 1248));
+    try std.testing.expectEqual(Kind.d128, choose(128, .bf16, 544));
+    try std.testing.expectEqual(Kind.d128, choose(129, .f32, 416));
+    try std.testing.expectEqual(Kind.d128, choose(128, .f32, 12628));
 }
 
 test "refusals" {

@@ -37,15 +37,11 @@ struct Part {
 
 // The launch policy of zig/src/hip/launches/nvfp4_wmma.zig (choose, unitCols, go).
 static void go(const void* x, int m, int k, const Part* parts, int np, int epi, hipStream_t s) {
-    int tiles16 = 0;
-    for (int i = 0; i < np; ++i) tiles16 += epi == 2 && i == 1 ? 0 : parts[i].n / 16;
-    enum { R16, R32, R32_PAIR, R64, W64, W128, W128_PAIR } kind;
+    enum { R16, R32, R32_PAIR, D64, D64_PAIR, D128, D128_PAIR } kind;
     if (m <= 16) kind = R16;
     else if (m <= 32) kind = epi == 2 ? R32_PAIR : R32;
-    else if (m <= 64) kind = R64;
-    else if (epi == 2 || tiles16 >= 2048 || (tiles16 <= 480 && m > 128)) kind = W128_PAIR;
-    else kind = tiles16 > 480 ? W64 : W128;
-    const int cols = kind == W128_PAIR && epi != 2 ? 32 : 16;
+    else if (m <= 64) kind = epi == 2 ? D64_PAIR : D64;
+    else kind = epi == 2 ? D128_PAIR : D128;
     Nv4Wmma a{};
     a.x = x;
     a.ldx = k;
@@ -61,21 +57,23 @@ static void go(const void* x, int m, int k, const Part* parts, int np, int epi, 
         M.global = parts[i].global;
         M.n = parts[i].n;
         M.ldo = parts[i].ldo;
-        if (!(epi == 2 && i == 1)) tiles += parts[i].n / cols;
+        if (!(epi == 2 && i == 1)) tiles += parts[i].n / 16;
         M.tiles = tiles;
     }
     a.tiles = tiles;
-    const int waves = kind == R16 ? 4 : 8, per = epi == 2 && kind != R32_PAIR ? waves / 2 : waves;
+    const int waves = (kind == R32 || kind == R32_PAIR) ? 8 : 4;
+    const int per = epi == 2 && kind != R32_PAIR ? waves / 2 : waves;
     const int narrow = (tiles + per - 1) / per;
-    const int wide = (tiles + 7) / 8 * ((m + (kind == W64 ? 63 : 127)) / (kind == W64 ? 64 : 128));
+    const int d64_g = (tiles + 3) / 4 * ((m + 63) / 64);
+    const int d128_g = (tiles + 3) / 4 * ((m + 127) / 128);
     switch (kind) {
         case R16: tf_nv4_r16<<<narrow, 128, 0, s>>>(a); break;
         case R32: tf_nv4_r32<<<narrow, 256, 0, s>>>(a); break;
         case R32_PAIR: tf_nv4_r32_pair<<<narrow, 256, 0, s>>>(a); break;
-        case R64: tf_nv4_r64<<<narrow, 256, 0, s>>>(a); break;
-        case W64: tf_nv4_w64<<<wide, 256, 0, s>>>(a); break;
-        case W128: tf_nv4_w128<<<wide, 256, 0, s>>>(a); break;
-        case W128_PAIR: tf_nv4_w128_pair<<<wide, 256, 0, s>>>(a); break;
+        case D64: tf_nv4_d64<<<d64_g, 128, 0, s>>>(a); break;
+        case D64_PAIR: tf_nv4_d64_pair<<<d64_g, 128, 0, s>>>(a); break;
+        case D128: tf_nv4_d128<<<d128_g, 128, 0, s>>>(a); break;
+        case D128_PAIR: tf_nv4_d128_pair<<<d128_g, 128, 0, s>>>(a); break;
     }
 }
 

@@ -168,8 +168,8 @@ extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_ctl
 }
 
 // Gate 4: the 128-row wide NVFP4 W4A16 kernel with the same BF16 step.
-extern "C" __global__ void __launch_bounds__(256) tf_ctl_nv4_wide_bf16_sum(tf::rocm::Nv4Wmma a) {
-    tf::rocm::nv4_wmma_wide<8, 1, TfCtlNv4Bf16Step>(a);
+extern "C" __global__ void __launch_bounds__(128) tf_ctl_nv4_wide_bf16_sum(tf::rocm::Nv4Wmma a) {
+    tf::rocm::nv4_wmma_dtvb<4, false, TfCtlNv4Bf16Step>(a);
 }
 
 __device__ __forceinline__ uint16_t tf_ctl_bf16(float f) {

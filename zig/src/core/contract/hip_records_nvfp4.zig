@@ -106,39 +106,39 @@ pub const wmma_records = [_]Record{
         },
     },
     .{
-        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, 64 rows", .symbol = "tf_nv4_r64", .image = "affine_tiles", .threads = 256 },
+        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, DTVB1 64-row slices", .symbol = "tf_nv4_d64", .image = "affine_tiles", .threads = 128 },
         .usage = .{
             .{ .vgprs = 0, .served = false },
             .{ .vgprs = 0, .served = false },
             .{ .vgprs = 0, .served = false },
-            .{ .vgprs = 207, .sgprs = 32, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 106, .sgprs = 29, .lds = 16384, .private = 0, .bound = 128, .wave = 32 },
         },
     },
     .{
-        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, wide 64-row slices", .symbol = "tf_nv4_w64", .image = "affine_tiles", .threads = 256 },
+        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, DTVB1 64-row slices paired", .symbol = "tf_nv4_d64_pair", .image = "affine_tiles", .threads = 128 },
         .usage = .{
             .{ .vgprs = 0, .served = false },
             .{ .vgprs = 0, .served = false },
             .{ .vgprs = 0, .served = false },
-            .{ .vgprs = 131, .sgprs = 26, .lds = 16384, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 176, .sgprs = 33, .lds = 32768, .private = 0, .bound = 128, .wave = 32 },
         },
     },
     .{
-        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, wide 128-row slices", .symbol = "tf_nv4_w128", .image = "affine_tiles", .threads = 256 },
+        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, DTVB1 128-row slices", .symbol = "tf_nv4_d128", .image = "affine_tiles", .threads = 128 },
         .usage = .{
             .{ .vgprs = 0, .served = false },
             .{ .vgprs = 0, .served = false },
             .{ .vgprs = 0, .served = false },
-            .{ .vgprs = 189, .sgprs = 28, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 170, .sgprs = 29, .lds = 16384, .private = 0, .bound = 128, .wave = 32 },
         },
     },
     .{
-        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, wide 128-row slices paired", .symbol = "tf_nv4_w128_pair", .image = "affine_tiles", .threads = 256 },
+        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, DTVB1 128-row slices paired", .symbol = "tf_nv4_d128_pair", .image = "affine_tiles", .threads = 128 },
         .usage = .{
             .{ .vgprs = 0, .served = false },
             .{ .vgprs = 0, .served = false },
             .{ .vgprs = 0, .served = false },
-            .{ .vgprs = 227, .sgprs = 32, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 252, .sgprs = 31, .lds = 32768, .private = 0, .bound = 128, .wave = 32 },
         },
     },
     .{
