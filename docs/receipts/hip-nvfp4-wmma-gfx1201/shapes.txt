@@ -1,0 +1,85 @@
+23cce474a1bf3cefb40b5cf4765adac2  nv4bench
+qkvg      N=  8704 K= 6656 mem=1 epi=0 nt=1 waves=4  L=17  exact(f64 bound ratio max)=0.003 PASS  invariance mismatched rows=0 PASS
+  pattern V= 0    54.70 us   595.8 GB/s   93.8% of 635
+  pattern V=-1    58.21 us   559.8 GB/s   88.2% of 635
+  pattern V=-2    54.41 us   599.0 GB/s   94.3% of 635
+  M=  1     59.30 us   549.6 GB/s   86.5% of 635
+  M=  2     59.78 us   545.2 GB/s   85.9% of 635
+  M=  4     59.73 us   545.6 GB/s   85.9% of 635
+  M=  8     60.41 us   539.4 GB/s   85.0% of 635
+  M= 16     61.05 us   533.8 GB/s   84.1% of 635
+  M= 32     72.22 us   451.2 GB/s   71.1% of 635
+  M= 64    113.49 us   287.1 GB/s   45.2% of 635
+  M=128    251.66 us   129.5 GB/s   20.4% of 635
+o         N=  6656 K= 4096 mem=1 epi=0 nt=1 waves=4  L=36  exact(f64 bound ratio max)=0.006 PASS  invariance mismatched rows=0 PASS
+  pattern V= 0    28.01 us   547.5 GB/s   86.2% of 635
+  pattern V=-1    37.45 us   409.5 GB/s   64.5% of 635
+  pattern V=-2    27.21 us   563.6 GB/s   88.8% of 635
+  M=  1     32.24 us   475.7 GB/s   74.9% of 635
+  M=  2     32.61 us   470.3 GB/s   74.1% of 635
+  M=  4     32.79 us   467.7 GB/s   73.6% of 635
+  M=  8     33.49 us   457.8 GB/s   72.1% of 635
+  M= 16     34.16 us   448.9 GB/s   70.7% of 635
+  M= 32     35.69 us   429.7 GB/s   67.7% of 635
+  M= 64     54.77 us   280.0 GB/s   44.1% of 635
+  M=128    118.09 us   129.9 GB/s   20.5% of 635
+gateup    N= 39936 K= 6656 mem=2 epi=2 nt=2 waves=4  L=8  exact(f64 bound ratio max)=0.705 PASS  invariance mismatched rows=0 PASS
+  pattern V= 0   237.62 us   629.2 GB/s   99.1% of 635
+  pattern V=-1   245.74 us   608.5 GB/s   95.8% of 635
+  pattern V=-2   241.43 us   619.3 GB/s   97.5% of 635
+  M=  1    251.95 us   593.5 GB/s   93.5% of 635
+  M=  2    253.24 us   590.4 GB/s   93.0% of 635
+  M=  4    252.98 us   591.0 GB/s   93.1% of 635
+  M=  8    256.00 us   584.1 GB/s   92.0% of 635
+  M= 16    260.94 us   573.0 GB/s   90.2% of 635
+  M= 32    262.45 us   569.7 GB/s   89.7% of 635
+  M= 64    406.02 us   368.3 GB/s   58.0% of 635
+  M=128    983.28 us   152.1 GB/s   23.9% of 635
+down      N=  6656 K=19968 mem=1 epi=0 nt=1 waves=4  L=8  exact(f64 bound ratio max)=0.002 PASS  invariance mismatched rows=0 PASS
+  pattern V= 0   121.35 us   616.1 GB/s   97.0% of 635
+  pattern V=-1   121.91 us   613.2 GB/s   96.6% of 635
+  pattern V=-2   129.85 us   575.7 GB/s   90.7% of 635
+  M=  1    127.03 us   588.5 GB/s   92.7% of 635
+  M=  2    126.65 us   590.3 GB/s   93.0% of 635
+  M=  4    126.69 us   590.1 GB/s   92.9% of 635
+  M=  8    127.02 us   588.6 GB/s   92.7% of 635
+  M= 16    130.52 us   572.8 GB/s   90.2% of 635
+  M= 32    148.77 us   502.5 GB/s   79.1% of 635
+  M= 64    239.95 us   311.6 GB/s   49.1% of 635
+  M=128    547.93 us   136.4 GB/s   21.5% of 635
+lm_head   N=202048 K= 6656 mem=1 epi=0 nt=1 waves=4  L=8  exact(f64 bound ratio max)=0.004 PASS  invariance mismatched rows=0 PASS
+  pattern V= 0  1414.83 us   534.7 GB/s   84.2% of 635
+  pattern V=-1  1189.26 us   636.1 GB/s  100.2% of 635
+  pattern V=-2  1394.23 us   542.6 GB/s   85.4% of 635
+  M=  1   1443.59 us   524.0 GB/s   82.5% of 635
+  M=  2   1454.75 us   520.0 GB/s   81.9% of 635
+  M=  4   1479.59 us   511.3 GB/s   80.5% of 635
+  M=  8   1551.48 us   487.6 GB/s   76.8% of 635
+  M= 16   1606.03 us   471.0 GB/s   74.2% of 635
+  M= 32   1616.83 us   467.9 GB/s   73.7% of 635
+  M= 64   2141.93 us   353.2 GB/s   55.6% of 635
+  M=128   4958.65 us   152.6 GB/s   24.0% of 635
+dkv       N=  2048 K= 6656 mem=2 epi=0 nt=1 waves=4  L=71  exact(f64 bound ratio max)=0.003 PASS  invariance mismatched rows=0 PASS
+  pattern V= 0    33.14 us   231.4 GB/s   36.4% of 635
+  pattern V=-1    28.46 us   269.4 GB/s   42.4% of 635
+  pattern V=-2    15.67 us   489.4 GB/s   77.1% of 635
+  M=  1     22.07 us   347.5 GB/s   54.7% of 635
+  M=  2     22.11 us   346.8 GB/s   54.6% of 635
+  M=  4     22.27 us   344.4 GB/s   54.2% of 635
+  M=  8     22.58 us   339.6 GB/s   53.5% of 635
+  M= 16     22.68 us   338.1 GB/s   53.2% of 635
+  M= 32     31.30 us   244.9 GB/s   38.6% of 635
+  M= 64     45.24 us   169.5 GB/s   26.7% of 635
+  M=128     71.30 us   107.5 GB/s   16.9% of 635
+down      N=  6656 K=19968 mem=1 epi=0 nt=2 waves=4  L=8  exact(f64 bound ratio max)=0.002 PASS  invariance mismatched rows=0 PASS
+  pattern V= 0   121.16 us   617.1 GB/s   97.2% of 635
+  pattern V=-1   121.22 us   616.7 GB/s   97.1% of 635
+  pattern V=-2   129.76 us   576.1 GB/s   90.7% of 635
+  M=  1    124.36 us   601.2 GB/s   94.7% of 635
+  M=  2    124.87 us   598.7 GB/s   94.3% of 635
+  M=  4    125.62 us   595.1 GB/s   93.7% of 635
+  M=  8    126.25 us   592.2 GB/s   93.3% of 635
+  M= 16    126.90 us   589.1 GB/s   92.8% of 635
+  M= 32    149.24 us   500.9 GB/s   78.9% of 635
+  M= 64    240.77 us   310.5 GB/s   48.9% of 635
+  M=128    549.84 us   136.0 GB/s   21.4% of 635

@@ -48,6 +48,7 @@ pub const Device = @import("device.zig").Device;
 pub const Upload = @import("upload.zig").Upload;
 pub const quant = @import("core").quant;
 pub const nvfp4 = @import("launches/nvfp4.zig");
+pub const nvfp4_wmma = @import("launches/nvfp4_wmma.zig");
 pub const fp8 = @import("launches/fp8.zig");
 pub const tfq6 = @import("launches/tfq6.zig");
 pub const registry = @import("core").registry;

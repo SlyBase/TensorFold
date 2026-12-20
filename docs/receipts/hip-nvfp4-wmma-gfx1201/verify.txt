@@ -1,0 +1,10 @@
+8e37e7729fd239f0b637f64d0601c465  nv4verify
+whole verify: 52 layers x 272.2 MB + lm_head 756.5 MB = 14.911 GB; roof at 635 GB/s 23.48 ms
+  m=  1  verify  25.539 ms ( 91.9% of roof)  52 layers  24.325 ms  lm_head  1.214 ms  one layer (warm-ish)  472.7 us
+  m=  2  verify  25.747 ms ( 91.2% of roof)  52 layers  24.529 ms  lm_head  1.218 ms  one layer (warm-ish)  471.6 us
+  m=  4  verify  25.851 ms ( 90.8% of roof)  52 layers  24.620 ms  lm_head  1.231 ms  one layer (warm-ish)  476.6 us
+  m=  8  verify  26.082 ms ( 90.0% of roof)  52 layers  24.809 ms  lm_head  1.273 ms  one layer (warm-ish)  478.8 us
+  m= 16  verify  26.593 ms ( 88.3% of roof)  52 layers  25.257 ms  lm_head  1.336 ms  one layer (warm-ish)  485.3 us
+  m= 32  verify  28.713 ms ( 81.8% of roof)  52 layers  27.347 ms  lm_head  1.367 ms  one layer (warm-ish)  517.8 us
+  m= 64  verify  40.728 ms ( 57.7% of roof)  52 layers  38.991 ms  lm_head  1.737 ms  one layer (warm-ish)  736.4 us
+  m=128  verify  82.821 ms ( 28.4% of roof)  52 layers  79.213 ms  lm_head  3.609 ms  one layer (warm-ish) 1628.9 us
