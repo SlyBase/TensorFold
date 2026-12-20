@@ -1,7 +1,4 @@
-//! The HIP drafter's first round against a reference's: its taps absorbed, one block held, candidates and walk compared.
-//! TF_DRAFT_PARITY_TARGET (the target checkpoint: embedding and head), TF_DRAFT_PARITY_DRAFTER (the drafter) and
-//! TF_DRAFT_PARITY_CASES (a directory of `<name>.taps`, the reference's BF16 tap rows, and `<name>.json`: prompt_len,
-//! anchor, draft, cand, unary of its first round) name the inputs; without them the check skips.
+//! The HIP drafter's first round vs a reference's (TF_DRAFT_PARITY_TARGET/_DRAFTER/_CASES; skips without them).
 const std = @import("std");
 const hip = @import("hip");
 const core = @import("core");
@@ -49,6 +46,7 @@ test "the drafter's first round matches the reference's candidates and walk" {
     const a = arena_state.allocator();
     const target_dir = (try env(a, "TF_DRAFT_PARITY_TARGET")) orelse return error.SkipZigTest;
     const drafter_dir = (try env(a, "TF_DRAFT_PARITY_DRAFTER")) orelse return error.SkipZigTest;
+    // <name>.taps: the reference's BF16 tap rows; <name>.json: prompt_len, anchor, draft, cand, unary of round 0
     const cases_dir = (try env(a, "TF_DRAFT_PARITY_CASES")) orelse return error.SkipZigTest;
 
     var r = try hip.Runtime.open();
@@ -143,7 +141,7 @@ test "the drafter's first round matches the reference's candidates and walk" {
         var walk: usize = 0;
         while (walk < per and held[walk] == case.draft[walk]) walk += 1;
         std.debug.print("parity {s}: n={d} anchor={d} top1={d}/{d} overlap={d}/{d} unary_maxabs={d:.4} walk_prefix={d}/{d} held={any}\n", .{ name, n, case.anchor, top1, per, overlap, per * c.topk, worst, walk, per, held });
-        // the walk is what verify sees; bf16 drift flips near-tied unary top-1s deep in the block, which the selector settles
+        // the walk is what verify sees: bf16 drift flips near-tied unary top-1s deep in the block, the selector settles
         if (walk < per or overlap * 16 < per * c.topk * 14) failed = true;
     }
     if (failed) return error.ParityMismatch;

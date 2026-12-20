@@ -1,5 +1,4 @@
-//! The DFlash2 drafter's weights on the HIP device: a BF16 checkpoint's projections quantized to MLX affine-4 g64 on
-//! the host, a ModelOpt checkpoint's as stored (NVFP4 where it quantized them, BF16 where it left them out).
+//! The DFlash2 drafter's weights on HIP: BF16 projections as MLX affine-4 g64, a ModelOpt checkpoint's as stored.
 const std = @import("std");
 const hip = @import("hip");
 const core = @import("core");
@@ -174,11 +173,37 @@ pub fn stored(ck: *const core.Checkpoint) Stored {
     return if (ck.has("fc.weight_scale")) .modelopt else .bf16;
 }
 
+/// The load-time repack of NVFP4 projections into gfx12 WMMA records (hip.nvfp4_wmma), one copy on the device.
+pub const Packer = struct {
+    kernels: *const hip.nvfp4_wmma.Kernels,
+    stream: hip.Stream,
+
+    /// A packer when `lib` carries the WMMA bodies (gfx12), else null.
+    pub fn of(lib: *const hip.Launcher, stream: hip.Stream) ?Packer {
+        return if (lib.nvfp4_wmma.wmma12) .{ .kernels = &lib.nvfp4_wmma, .stream = stream } else null;
+    }
+
+    /// Codes (n, k / 2) and E4M3 scales (n, k / 16) on the host into a records buffer appended to `up`'s.
+    pub fn records(p: Packer, up: *const hip.Upload, codes: []const u8, scales: []const u8, n: usize, k: usize) !u64 {
+        var cb = try hip.DeviceBuffer.fromHost(up.r, codes);
+        defer cb.free();
+        var sb = try hip.DeviceBuffer.fromHost(up.r, scales);
+        defer sb.free();
+        var rb = try hip.DeviceBuffer.alloc(up.r, hip.nvfp4_wmma.packBytes(n, k));
+        errdefer rb.free();
+        try p.kernels.pack(up.r, cb.base(), sb.base(), rb.base(), n, k, p.stream.handle);
+        try p.stream.synchronize();
+        try up.buffers.append(up.gpa, rb);
+        return rb.base();
+    }
+};
+
 const Loader = struct {
     gpa: std.mem.Allocator,
     up: hip.Upload,
     ck: *core.Checkpoint,
     stored: Stored,
+    packer: ?Packer = null,
 
     /// An (n, k) projection: quantized to MLX affine-4 from BF16, or a ModelOpt checkpoint's own NVFP4 or BF16.
     fn linear(l: Loader, name: []const u8, n: usize, k: usize) !Projection {
@@ -199,6 +224,15 @@ const Loader = struct {
             const t = try l.ck.expect(name, .bf16, &.{ n, k });
             return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .dense = .{ .weight = t } }), false);
         }
+        if (l.packer) |p| if (hip.nvfp4_wmma.fits(n, k)) {
+            const codes = try l.ck.expect(name, .u8, &.{ n, k / 2 });
+            const scales = try l.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{key}), .f8_e4m3, &.{ n, k / quant.nvfp4.group });
+            const g = try l.ck.get(try std.fmt.bufPrint(&buf, "{s}.weight_scale_2", .{key}));
+            if (g.dtype != .f32 or g.bytes.len != 4) return error.UnexpectedTensor;
+            const global: f32 = @bitCast(std.mem.readInt(u32, g.bytes[0..4], .little));
+            const at = try p.records(&l.up, codes.bytes, scales.bytes, n, k);
+            return .{ .n = @intCast(n), .k = @intCast(k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = global, .records = at } };
+        };
         var arena: std.heap.ArenaAllocator = .init(l.gpa);
         defer arena.deinit();
         const h = try quant.nvfp4.read(arena.allocator(), l.ck, key);
@@ -226,12 +260,12 @@ const Loader = struct {
 };
 
 /// The drafter checkpoint in `dir` (model.safetensors) on the device `d`, shaped as `s`.
-pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape) !Weights {
+pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape, packer: ?Packer) !Weights {
     var ck = try Checkpoint.openModel(gpa, io, dir);
     defer ck.close();
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .stored = stored(&ck) };
+    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .stored = stored(&ck), .packer = packer };
     w.fc = try l.linear("fc.weight", s.hidden, s.taps * s.hidden);
     w.hidden_norm = try l.vector("hidden_norm.weight", &.{s.hidden});
     w.final_norm = try l.vector("norm.weight", &.{s.hidden});

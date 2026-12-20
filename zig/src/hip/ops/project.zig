@@ -478,6 +478,7 @@ fn nvfp4Project(o: Ops, x: Tensor, proj: Projection, h: quant.nvfp4.Matrix, m: u
     if (proj.n == 0 or proj.k == 0 or proj.k % 32 != 0) {
         return error.BadShape;
     }
+    if (h.records != 0) return nvfp4Records(o, x, proj, h, m, f32_out);
     const wide: Tensor = .{ .ptr = try o.arena.take(m * proj.n * 4), .kind = .f32 };
     // the counting stream sizes the arena: no product runs on its addresses, and its kind is the one stored
     if (o.stream == counting) return .{ .ptr = try o.arena.take(m * proj.n * (if (f32_out) 4 else x.kind.size())), .kind = if (f32_out) .f32 else x.kind };
@@ -499,6 +500,17 @@ fn nvfp4Project(o: Ops, x: Tensor, proj: Projection, h: quant.nvfp4.Matrix, m: u
     const narrow: Tensor = .{ .ptr = try o.arena.take(m * proj.n * x.kind.size()), .kind = x.kind };
     try o.cast(wide, narrow, m * proj.n);
     return narrow;
+}
+
+/// A records projection through hip.nvfp4_wmma: x (m, k) BF16 rows, out f32 or BF16 straight from the epilogue.
+fn nvfp4Records(o: Ops, x: Tensor, proj: Projection, h: quant.nvfp4.Matrix, m: usize, f32_out: bool) Error!Tensor {
+    const kind: t.Kind = if (f32_out) .f32 else .bf16;
+    const out: Tensor = .{ .ptr = try o.arena.take(m * proj.n * kind.size()), .kind = kind };
+    const wm = @import("../launches/nvfp4_wmma.zig");
+    const part: wm.Part = .{ .pack = h.records, .out = out.ptr, .global = h.global, .n = proj.n, .ldo = proj.n };
+    o.l.nvfp4_wmma.go(o.l.r, x.ptr, proj.k, m, proj.k, &.{part}, if (f32_out) .f32 else .bf16, o.stream) catch |err|
+        return if (err == error.Invalid) error.BadShape else error.HipFailed;
+    return out;
 }
 
 /// Routed NVFP4 experts over hip.moe (items, members); out (pairs, N) fp32.

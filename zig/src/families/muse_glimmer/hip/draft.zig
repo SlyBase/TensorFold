@@ -1,5 +1,4 @@
-//! DFlash-2 on Muse Glimmer's HIP engine: a tap ring a cache slot the forward fills, the drafter's view of it, and the
-//! target handles the drafter (hip_serve/draft) shares: the embedding and head as the shared NVFP4 product reads them.
+//! DFlash-2 on Muse Glimmer's HIP engine: per-slot tap rings, their features, and the embedding and head it shares.
 const std = @import("std");
 const hip = @import("hip");
 const core = @import("core");
@@ -31,14 +30,13 @@ pub fn spec() dcfg.Target {
     return .{ .hidden = c.hidden, .layers = c.layers, .vocab = c.vocab };
 }
 
-/// Device bytes the drafter in `dir` takes before any stream: its checkpoint as stored (the NVFP4 group tables
-/// widened to bf16, one sixteenth of the codes), the embedding's and head's widened tables, and its scratch.
+/// Device bytes the drafter in `dir` takes before any stream: its checkpoint, the widened embedding table, scratch.
 pub fn spareBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !usize {
     const path = try std.fs.path.join(gpa, &.{ dir, "model.safetensors" });
     defer gpa.free(path);
     const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
     const file: usize = @intCast(stat.size);
-    const tables = 2 * c.vocab * (c.hidden / quant.nvfp4.group) * 2;
+    const tables = c.vocab * (c.hidden / quant.nvfp4.group) * 2;
     return file + file / 8 + tables + (512 << 20);
 }
 
@@ -51,8 +49,7 @@ pub const Taps = struct {
     embed: hip.quant.Projection,
     head: hip.quant.Projection,
 
-    /// Rings for `e`'s cache slots at `layers`, and the embedding and head (codes shared with the engine) for the
-    /// drafter: their group tables widened to bf16 from the target checkpoint in `dir`.
+    /// Rings for `e`'s slots at `layers`; the engine's embedding codes (table widened from `dir`) and head records.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, e: *eng.Engine, dir: []const u8, layers: []const u32) !*Taps {
         if (layers.len == 0 or layers.len > dcfg.max_layers) return error.BadTaps;
         const t = try gpa.create(Taps);
@@ -67,10 +64,12 @@ pub const Taps = struct {
         const pre = if (e.w.config.text_prefix) "model.language_model." else "model.";
         var buf: [96]u8 = undefined;
         const embed_key = try std.fmt.bufPrint(&buf, "{s}embed_tokens", .{pre});
-        var ck = try core.Checkpoint.openModelPrefixes(gpa, io, dir, &.{ "lm_head", embed_key });
+        var ck = try core.Checkpoint.openModelPrefixes(gpa, io, dir, &.{embed_key});
         defer ck.close();
         t.embed = try widened(&up, &ck, embed_key, e.w.embed.codes);
-        t.head = try widened(&up, &ck, "lm_head", e.w.head.codes);
+        // the head is the engine's own WMMA records, read in place
+        const h = e.w.head;
+        t.head = .{ .n = @intCast(h.n), .k = @intCast(h.k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = h.global, .records = h.pack } };
         t.rings = try gpa.alloc(hip.DeviceBuffer, e.streams());
         var made: usize = 0;
         errdefer {
@@ -172,9 +171,15 @@ const Rig = struct {
     }
 };
 
+/// Milliseconds of verify rounds run before the first timing.
+const warm_ms = 1500;
+
 /// Lone verify windows to `widest` rows and shared rounds over the engine's slots, timed into `out`.
 pub fn measure(e: *eng.Engine, widest: usize, out: *serve.costs.Costs) !void {
     var r: Rig = .{ .e = e };
+    // the card idles at low clocks after the load: widest-row rounds first, so the first window timed reads steady
+    const t0 = std.Io.Clock.awake.now(e.io).toNanoseconds();
+    while (std.Io.Clock.awake.now(e.io).toNanoseconds() - t0 < warm_ms * std.time.ns_per_ms) _ = try r.time(&.{widest});
     try serve.costs.forwards(&r, widest, @min(e.streams(), serve.costs.most_streams), eng.round_rows, out);
 }
 

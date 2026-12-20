@@ -1,5 +1,4 @@
-//! Gate 5's records of the embedding gathers: elementwise.hpp's tf_embed_dense (fp32 or bf16 tables) and
-//! tf_embed_nvfp4 (ModelOpt NVFP4 rows).
+//! Gate 5's records of elementwise.hpp's embedding gathers: tf_embed_dense (fp32/bf16 tables) and tf_embed_nvfp4.
 const limits = @import("limits.zig");
 const Record = @import("hip_records.zig").Record;
 

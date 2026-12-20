@@ -144,7 +144,7 @@ pub const Draft = struct {
             .shortlist_on = shortlist.headSlices(t.head) != null and c.topk <= 64,
             .graphs = frame.Graphs.init(gpa),
         };
-        d.w = try weights.load(gpa, io, t.driver, dir, weights.Shape.of(c));
+        d.w = try weights.load(gpa, io, t.driver, dir, weights.Shape.of(c), weights.Packer.of(t.lib, t.stream));
         errdefer d.w.deinit();
         const drafts = streams * (c.block - 1);
         d.logits = try gpa.alloc(f32, drafts * c.topk);
@@ -181,6 +181,7 @@ pub const Draft = struct {
             q.* = @min(q.*, ms(io, t0));
         };
         d.step_ms = if (d.tree_nodes > 0) fixedStepMs(quickest[1], d.tree_nodes) else stepMs(quickest[0], quickest[1], c.block);
+        std.log.info("dflash2 hip: hold of 1 draft {d:.2} ms, {d} drafts {d:.2} ms; step {d:.3} ms", .{ quickest[0], c.block - 1, quickest[1], d.step_ms });
         owned.ctx.clear();
         try d.pool.append(gpa, owned);
         d.times = .{};

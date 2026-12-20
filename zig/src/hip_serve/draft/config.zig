@@ -135,7 +135,7 @@ pub const Config = struct {
             if (std.mem.indexOfScalar(u32, c.taps[0..i], c.taps[i]) != null) return error.BadDraftConfig;
         }
         c.n_taps = taps.array.items.len;
-        // what the kernels fix: the head width, two-tap convolutions, a block of 8 to 16, the selector's top-k within a row
+        // what the kernels fix: head width, two-tap convolutions, a block of 8 to 16, the selector's top-k in a row
         const kernel = try int(d.object, "conv_kernel_size");
         if (c.head_dim != 128 or kernel != 2 or c.block < 8 or c.block > max_block or c.topk > max_top or c.mask >= c.vocab)
             return error.UnsupportedDraftConfig;
