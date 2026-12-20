@@ -81,19 +81,21 @@ fn depth(s: c.Shape) usize {
     return s.k;
 }
 
-// Served shapes cut for the float64 reference: q|k|v|gate as 512/128/128/512, o/down K, 256-row and band tails.
+// Served shapes cut for the float64 reference: q|k|v|gate as 512/128/128/512, o/down K, 1-row to 256-row tails.
 const plain_served = [_]c.Shape{
     .{ .rows = 40, .n = 256, .k = 256 },   .{ .rows = 300, .n = 1280, .k = 256 }, .{ .rows = 1300, .n = 512, .k = 256 },
     .{ .rows = 77, .n = 384, .k = 512 },   .{ .rows = 64, .n = 256, .k = 6656 },  .{ .rows = 33, .n = 128, .k = 19968 },
-    .{ .rows = 8192, .n = 128, .k = 256 },
+    .{ .rows = 8192, .n = 128, .k = 256 }, .{ .rows = 1, .n = 256, .k = 6656 },   .{ .rows = 7, .n = 128, .k = 19968 },
 };
 const pair_served = [_]c.Shape{
     .{ .rows = 40, .n = 256, .k = 256 },  .{ .rows = 300, .n = 512, .k = 256 },  .{ .rows = 1300, .n = 256, .k = 256 },
     .{ .rows = 64, .n = 256, .k = 6656 }, .{ .rows = 33, .n = 128, .k = 19968 }, .{ .rows = 8192, .n = 128, .k = 256 },
+    .{ .rows = 1, .n = 256, .k = 6656 },
 };
 const bytes_served = [_]c.Shape{
     .{ .rows = 40, .n = 256, .k = 256 },  .{ .rows = 300, .n = 512, .k = 256 },  .{ .rows = 1300, .n = 256, .k = 256 },
     .{ .rows = 64, .n = 256, .k = 6656 }, .{ .rows = 33, .n = 256, .k = 19968 }, .{ .rows = 8192, .n = 256, .k = 256 },
+    .{ .rows = 1, .n = 256, .k = 6656 },
 };
 
 fn served(reg: Reg, profile: Profile) []const c.Shape {
