@@ -27,7 +27,7 @@ pub const kv_width = kv_heads * d;
 pub const group_rows = 16;
 const long_pos = 65536;
 
-/// attention.hpp's PrefillArgs: one sequence's rows at positions p0 .. p0 + rows - 1 over its page table.
+/// attention_abi.hpp's PrefillArgs: one sequence's rows at positions p0 .. p0 + rows - 1 over its page table.
 pub const PrefillArgs = extern struct {
     q: u64,
     kpool: u64,
@@ -55,7 +55,7 @@ pub const RowMeta = extern struct { pos: c_int, seq: c_int };
 /// A verify group: `rows` consecutive rows of one sequence from `first`, at most group_rows.
 pub const Group = extern struct { first: c_int, rows: c_int };
 
-/// attention.hpp's DecodeArgs, for decode and verify: partials of each row's chunks into part_o and part_ml.
+/// attention_abi.hpp's DecodeArgs, for decode and verify: partials of each row's chunks into part_o and part_ml.
 pub const DecodeArgs = extern struct {
     q: u64,
     kpool: u64,
@@ -77,7 +77,7 @@ pub const DecodeArgs = extern struct {
     pad: c_int = 0,
 };
 
-/// attention.hpp's MergeArgs: each row's chunks in order, then out = o / l (x sigmoid(gate)).
+/// attention_abi.hpp's MergeArgs: each row's chunks in order, then out = o / l (x sigmoid(gate)).
 pub const MergeArgs = extern struct {
     part_o: u64,
     part_ml: u64,
@@ -90,7 +90,7 @@ pub const MergeArgs = extern struct {
     max_chunks: c_int,
 };
 
-/// attention.hpp's KvWriteArgs: row r's K and V at meta[r].pos into its sequence's page, V d-major.
+/// attention_abi.hpp's KvWriteArgs: row r's K and V at meta[r].pos into its sequence's page, V d-major.
 pub const KvWriteArgs = extern struct {
     k: u64,
     v: u64,
