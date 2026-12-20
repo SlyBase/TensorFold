@@ -7,6 +7,7 @@ const Ops = @import("muse_glimmer_ops").Ops;
 const norm = @import("contract_muse_glimmer_norm.zig");
 const qk = @import("contract_muse_glimmer_qk.zig");
 const point = @import("contract_muse_glimmer_point.zig");
+const tail = @import("contract_muse_glimmer_tail.zig");
 
 const g = core.contract.gates;
 
@@ -18,8 +19,10 @@ const Set = struct {
     short: qk.Qk = undefined,
     short_kv: qk.Qk = undefined,
     softcap: point.Softcap = undefined,
+    tails: [2]tail.Tail = undefined,
+    tail_ctl: tail.Tail = undefined,
 
-    fn init(t: *Set, a: std.mem.Allocator, r: *const hip.Runtime, s: hip.Stream, ops: *const Ops, profile: Profile) void {
+    fn init(t: *Set, a: std.mem.Allocator, r: *const hip.Runtime, s: hip.Stream, ops: *const Ops, l: *const hip.Launcher, profile: Profile) void {
         for (&t.norms, std.enums.values(norm.Which)) |*x, w| x.* = .init(a, r, s, ops, w, profile);
         for (&t.qks, [_]bool{ true, false }) |*x, rope| x.* = .init(a, r, s, ops, rope, profile);
         for (&t.qk_kvs, [_]bool{ true, false }) |*x, rope| {
@@ -32,6 +35,9 @@ const Set = struct {
         t.short_kv.short = true;
         t.short_kv.kv = true;
         t.softcap = .init(a, r, s, ops, profile);
+        for (&t.tails, std.enums.values(tail.Which)) |*x, w| x.* = .init(a, r, s, ops, l, w, profile);
+        t.tail_ctl = .init(a, r, s, ops, l, .o, profile);
+        t.tail_ctl.control = true;
     }
 
     fn deinit(t: *Set) void {
@@ -41,6 +47,8 @@ const Set = struct {
         t.short.deinit();
         t.short_kv.deinit();
         t.softcap.deinit();
+        for (&t.tails) |*x| x.deinit();
+        t.tail_ctl.deinit();
     }
 
     fn list(t: *Set, a: std.mem.Allocator, out: *std.ArrayList(g.Kernel)) !void {
@@ -48,6 +56,10 @@ const Set = struct {
         for (&t.qks) |*x| try out.append(a, x.kernel());
         for (&t.qk_kvs) |*x| try out.append(a, x.kernel());
         try out.append(a, t.softcap.kernel());
+        if (t.tails[0].l.nvfp4_wmma.wmma12) {
+            for (&t.tails) |*x| try out.append(a, x.kernel());
+            try out.append(a, t.tail_ctl.kernel());
+        } else std.debug.print("N/A  hip Muse Glimmer nv4 tail: not served off gfx12\n", .{});
         try out.append(a, t.short.kernel());
         try out.append(a, t.short_kv.kernel());
     }
@@ -63,9 +75,11 @@ pub fn run(a: std.mem.Allocator, _: std.Io, profile: Profile) anyerror!g.Tally {
     defer s.deinit();
     var ops = try Ops.load(&r, 0);
     defer ops.unload();
+    var l = try hip.Launcher.load(&r, .{}, hip.kernels.images);
+    defer l.unload();
     const set = try a.create(Set);
     defer a.destroy(set);
-    set.init(a, &r, s, &ops, profile);
+    set.init(a, &r, s, &ops, &l, profile);
     defer set.deinit();
     var kernels: std.ArrayList(g.Kernel) = .empty;
     defer kernels.deinit(a);

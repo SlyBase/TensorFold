@@ -80,9 +80,11 @@ const nv4_rows = [_]Row{
     .{ .symbol = "tf_nv4_pack", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
 };
 
-// Group 29 (muse_glimmer/text.hip) launches after the pinned TSV, measured the same way.
+// Group 29 (muse_glimmer/text.hip) launches after the pinned TSV, measured the same way: qk_kv, the tails' traps.
 const mg_text_rows = [_]Row{
     .{ .symbol = "tf_mg_qk_kv", .usage = .{ .vgprs = 24, .sgprs = 43, .lds = 528, .private = 0, .wave = 64, .bound = 128 }, .agprs = 0 },
+    affineTrap("tf_mg_nv4_tail_r16", 256),
+    affineTrap("tf_mg_nv4_tail_r32", 256),
 };
 
 pub fn find(symbol: []const u8) ?*const Row {
@@ -159,6 +161,8 @@ pub const unserved = [_][]const u8{
     "tf_mg_kv_write_fp8",
     nv4_rows[5].symbol,
     nv4_rows[6].symbol,
+    mg_text_rows[1].symbol,
+    mg_text_rows[2].symbol,
 };
 
 pub const Architecture = struct { name: []const u8, wave: u32, vector_total: u32, lds: u32, threads: u32 };

@@ -181,8 +181,15 @@ __device__ __forceinline__ void nv4_store(const Nv4Wmma& a, const Nv4Tile& tile,
 constexpr int kNv4LdsWaves = 8;
 constexpr int kNv4R16Waves = 4;  // tf_nv4_r16's
 
-template <int MT, int NT, int MS = 1, int W = kNv4LdsWaves, class Step = Nv4Exact, int DEPTH = 2>
-__device__ __forceinline__ void nv4_wmma_lds(const Nv4Wmma& a) {
+// Work a workgroup runs after its stores (`on`), with all its threads; the served entries have none.
+struct Nv4NoTail {
+    static constexpr bool on = false;
+    struct Args {};
+    __device__ static void run(const Nv4Wmma&, const Args&) {}
+};
+
+template <int MT, int NT, int MS = 1, int W = kNv4LdsWaves, class Step = Nv4Exact, int DEPTH = 2, class Tail = Nv4NoTail>
+__device__ __forceinline__ void nv4_wmma_lds(const Nv4Wmma& a, const typename Tail::Args& ta = {}) {
 #if TF_DEVICE_WMMA_GFX12
     constexpr int kUnits = MT * 16 * 32;                 // 16-byte pieces of a block's activations
     constexpr int kPer = kUnits / (W * 32);   // pieces a thread stages
@@ -336,6 +343,11 @@ __device__ __forceinline__ void nv4_wmma_lds(const Nv4Wmma& a) {
                 out[static_cast<long long>(r) * a.mem[0].ldo + base] = nv4_bf16_bits(gt / (1.0f + __expf(-gt)) * up);
             }
         }
+        return;
+    }
+    if constexpr (Tail::on) {
+        if (active) nv4_store<MW, NT>(a, tile, acc, c16, h, mh * MW * 16);
+        Tail::run(a, ta);
         return;
     }
     if (!active) return;

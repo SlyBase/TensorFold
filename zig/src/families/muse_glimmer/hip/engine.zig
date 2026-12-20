@@ -62,6 +62,8 @@ const Scratch = struct {
     pos: u64,
     meta: u64,
     groups: u64,
+    /// The fused post-add tail's two tickets, zero between launches.
+    ticket: u64,
 
     fn bytes(chunk: usize, window: usize) usize {
         return plan(chunk, window, null) catch unreachable;
@@ -100,6 +102,7 @@ const Scratch = struct {
             Take.f(&at, r * 4),
             Take.f(&at, r * @sizeOf(attn.RowMeta)),
             Take.f(&at, round_rows * @sizeOf(attn.Group)),
+            Take.f(&at, 8),
         };
         if (out) |s| {
             const b = s.buffer.base();
@@ -120,6 +123,7 @@ const Scratch = struct {
             s.pos = b + offs[14];
             s.meta = b + offs[15];
             s.groups = b + offs[16];
+            s.ticket = b + offs[17];
         }
         return at;
     }
@@ -198,6 +202,7 @@ pub const Engine = struct {
         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
         errdefer e.scratch.buffer.free();
         _ = try Scratch.plan(chunk, o.window, &e.scratch);
+        try check(&e.driver, e.driver.api.hipMemset(@ptrFromInt(e.scratch.ticket), 0, 8));
         e.meta = try hip.HostBuffer.alloc(&e.driver, metaBytes(chunk));
         errdefer e.meta.free();
         const per = kv.Plan.of(o.window, chunk, 1).streamBytes() + o.stream_spare;
@@ -242,6 +247,18 @@ pub const Engine = struct {
         const a = try gemmArgs(x, parts, k, rows, epi);
         if (epi == .swiglu) return e.pre.swiglu(&e.driver, a, e.stream.handle);
         try e.pre.gemm(&e.driver, a, e.stream.handle);
+    }
+
+    /// o = x . p, then the sublayer tail h += rms(o) * pw, x = rms(h) * nw: one launch for decode and verify rows.
+    fn projectAdd(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, gemm: bool) !void {
+        const d = e.scratch;
+        const cfg = &e.w.config;
+        if (!gemm and rows <= round_rows and e.launcher.nvfp4_wmma.wmma12) {
+            const t: ops.TailArgs = .{ .h = d.h, .pw = pw, .nw = nw, .x = d.x, .ticket = d.ticket, .peps = cfg.post_norm_eps, .neps = cfg.rms_norm_eps };
+            return e.ops.projectTail(e.stream, x, k, rows, p.part(d.o), t);
+        }
+        try e.project(x, &.{p.part(d.o)}, k, rows, .bf16, gemm);
+        try e.ops.postAddRms(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, rows, c.hidden);
     }
 
     /// The rows' ids, positions, table rows and verify groups to the device; the round's plan per layer kind.
@@ -365,12 +382,10 @@ pub const Engine = struct {
                 try e.qkKv(li, inv, rows);
             } else try e.ops.qk(s, d.q, d.k, d.pos, inv, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, d.k, rows);
             try e.attend(li, segments, rows, prompt);
-            try e.project(d.att, &.{l.o.part(d.o)}, c.q_width, rows, .bf16, prompt);
-            try e.ops.postAddRms(s, d.o, d.h, l.post_attn_norm, cfg.post_norm_eps, l.pre_ffn_norm, cfg.rms_norm_eps, d.x, rows, hidden);
+            try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt);
             try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, prompt);
-            try e.project(d.act, &.{l.mlp_down.part(d.o)}, c.intermediate, rows, .bf16, prompt);
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
-            try e.ops.postAddRms(s, d.o, d.h, l.post_ffn_norm, cfg.post_norm_eps, next, cfg.rms_norm_eps, d.x, rows, hidden);
+            try e.projectAdd(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, prompt);
             if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) try t.take(t.ctx, @intCast(li), d.h, segments, s);
         }
         if (heads == 0) return null;

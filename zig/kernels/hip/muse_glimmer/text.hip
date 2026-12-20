@@ -7,6 +7,8 @@
 #include <cstdint>
 
 #include "quant/e4m3_decode.hpp"
+#define TF_NV4_NO_ENTRIES
+#include "quant/nvfp4_wmma.hpp"
 
 using B = hip_bfloat16;
 
@@ -133,6 +135,60 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms(const 
     }
     const float inv2 = rsqrtf(block_sum(sq2, red) / static_cast<float>(n) + neps);
     for (int i = threadIdx.x; i < n; i += kThreads) x[base + i] = B(float(h[base + i]) * inv2 * nw[i]);
+}
+
+// o or down with tf_mg_post_add_rms inside: after a ticket each, the last min(rows, grid) run the tail once all stored.
+struct TailArgs {  // decode and verify rows only (at most 32): the 128-row tile leaves no LDS for the tail
+    B* h;
+    const float* pw;
+    const float* nw;
+    B* x;
+    unsigned* ticket;  // [2], zero between launches
+    float peps, neps;
+};
+
+struct SandwichTail {
+    static constexpr bool on = true;
+    using Args = TailArgs;
+    __device__ static void run(const tf::rocm::Nv4Wmma& a, const Args& t) {
+        __shared__ float red[kThreads / 32];
+        __shared__ int slot;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence();
+            slot = static_cast<int>(atomicAdd(t.ticket, 1u));
+        }
+        __syncthreads();
+        const int grid = static_cast<int>(gridDim.x), tails = min(a.m, grid);
+        const int mine = slot - (grid - tails);
+        if (mine < 0) return;
+        if (threadIdx.x == 0)  // the grid (at most 64 workgroups) is resident, so the rest arrive
+            while (__hip_atomic_load(t.ticket, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < static_cast<unsigned>(grid))
+                __builtin_amdgcn_s_sleep(1);
+        __syncthreads();
+        __threadfence();
+        const B* o = static_cast<const B*>(a.mem[0].out);
+        for (int r = mine; r < a.m; r += tails)
+            post_add_held<kHidden / kThreads>(o, t.h, t.pw, t.peps, t.nw, t.neps, t.x, static_cast<long long>(r) * kHidden,
+                                              red);
+        __syncthreads();
+        if (threadIdx.x == 0 && atomicAdd(t.ticket + 1, 1u) == static_cast<unsigned>(tails - 1)) {
+            t.ticket[0] = 0;
+            t.ticket[1] = 0;
+        }
+    }
+};
+
+template <int MT>
+__device__ __forceinline__ void project_tail(const tf::rocm::Nv4Wmma& a, const TailArgs& t) {
+    tf::rocm::nv4_wmma_lds<MT, 1, 1, tf::rocm::kNv4LdsWaves, tf::rocm::Nv4Exact, 2, SandwichTail>(a, t);
+}
+
+extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_nv4_tail_r16(tf::rocm::Nv4Wmma a, TailArgs t) {
+    project_tail<1>(a, t);
+}
+extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_nv4_tail_r32(tf::rocm::Nv4Wmma a, TailArgs t) {
+    project_tail<2>(a, t);
 }
 
 // QK norms (q x qk_scale), RoPE where inv is set, the q and k rows out (k_out may be k); grid (rows, 34).
