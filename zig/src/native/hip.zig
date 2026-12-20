@@ -406,7 +406,7 @@ test "text-only Nemotron has no offer; Flash Next, GLM-OCR, Qwen3, Qwen3.5, dots
 }
 
 test "every registered family is listed for capabilities" {
-    try std.testing.expectEqual(@as(usize, registry.len + 1), families.len);
+    try std.testing.expectEqual(@as(usize, registry.len + 2), families.len); // lighton_ocr and muse_glimmer_text are aliases
     try std.testing.expectEqualStrings("qwen3_5", families[0].model_type);
     try std.testing.expectEqualStrings("qwen3_5_moe", families[1].model_type);
     try std.testing.expectEqualStrings("qwen4_exp", families[2].model_type);
@@ -417,7 +417,7 @@ test "every registered family is listed for capabilities" {
     try std.testing.expectEqualStrings("nemotron_parse", families[7].model_type);
     try std.testing.expect(!families[7].raw_text);
     try std.testing.expectEqualStrings("mistral3", families[8].model_type);
-    try std.testing.expectEqualStrings("lighton_ocr", families[9].model_type);
+    try std.testing.expect(std.mem.eql(u8, "lighton_ocr", families[9].model_type) and std.mem.eql(u8, "muse_glimmer_text", families[11].model_type));
     try std.testing.expect(fam.reads(lighton.native, "lighton_ocr") and !fam.reads(lighton.native, "mistral"));
     try std.testing.expect(!reasoning(lighton.native)); // LightOnOCR-3 1B replies carry no reasoning block
     try std.testing.expect(reasoning(qwen35.native)); // the 0.8B and 4B share Qwen3.5, which can reason
