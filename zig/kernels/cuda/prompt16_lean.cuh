@@ -7,8 +7,8 @@ struct LeanTile {
     static constexpr int SMEM = T::SMEM + 2 * STAGES * 8;  // the stages, then their full and empty barriers
 };
 
-// prompt_lean's outputs: the bf16 or fp32 product, or bf16(silu(gate) * up) of a gate/up pair (the act kernel's bits)
-enum LeanOut : int { LEAN_BF16 = 0, LEAN_F32 = 1, LEAN_SWIGLU = 2 };
+// prompt_lean's outputs: bf16 or fp32 product, or a gate/up pair's swiglu (tf_q35_mlp_act or tf_swiglu_rows bits)
+enum LeanOut : int { LEAN_BF16 = 0, LEAN_F32 = 1, LEAN_SWIGLU = 2, LEAN_SWIGLU_ROWS = 3 };
 
 // prompt_kernel's bits on a 128 x 256 tile: same fragments and mma chain over (g, kt); persistent, mbarrier ring.
 template <int MODE, int BM, int BN, int WM, int WN, int STAGES, int OUT>
@@ -18,7 +18,7 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) prompt_lean(
         const unsigned char* __restrict__ w2, const uint8_t* __restrict__ bs2, float scale2,
         const int* __restrict__ P) {
     using T = Tile<MODE, BM, BN, WM, WN, STAGES>;
-    constexpr bool F32 = OUT == LEAN_F32, PAIR = OUT == LEAN_SWIGLU;
+    constexpr bool F32 = OUT == LEAN_F32, PAIR = OUT == LEAN_SWIGLU || OUT == LEAN_SWIGLU_ROWS;
     constexpr bool V2 = MODE == FP4 && BM == 64 && WM == 1 && STAGES == 2;
     constexpr int TN = PAIR ? BN / 2 : BN;  // output columns a tile: a pair's 128 features (gate's and up's blocks)
     static_assert(!PAIR || (MODE == FP4 && BN == 256 && WN == 8), "the pair tile is FP4 with 256 columns and eight warps");
@@ -212,7 +212,9 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) prompt_lean(
                             const float g = acc[i][j][2 * h + e] * scale, u = acc[i][j + 2][2 * h + e] * scale2;
                             const float gf = __bfloat162float(__float2bfloat16_rn(g));
                             const float uf = __bfloat162float(__float2bfloat16_rn(u));
-                            if (col + e < N) dst[e] = __float2bfloat16_rn(gf / (1.0f + expf(-gf)) * uf);
+                            if constexpr (OUT == LEAN_SWIGLU_ROWS) {
+                                if (col + e < N) dst[e] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(gf, tf_common::sigmoid_rn(gf)), uf));
+                            } else if (col + e < N) dst[e] = __float2bfloat16_rn(gf / (1.0f + expf(-gf)) * uf);
                         }
                     }
                 }

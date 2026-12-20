@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include "common/qmm_frag.cuh"
+#include "common/act.cuh"
 #include "common/fp_pairs.cuh"
 
 namespace tf_prompt16 {
@@ -244,6 +245,8 @@ template __global__ void prompt_lean<FP4, 128, 256, 1, 8, 3, LEAN_BF16>(TF_LEAN_
 template __global__ void prompt_lean<FP4, 128, 256, 1, 8, 3, LEAN_F32>(TF_LEAN_ARGS);
 // The gate/up pair: two lean products then tf_q35_mlp_act's bytes in one launch (tf_prompt_lean_swiglu in nvfp4.zig).
 template __global__ void prompt_lean<FP4, 128, 256, 1, 8, 3, LEAN_SWIGLU>(TF_LEAN_ARGS);
+// The same pair with tf_swiglu_rows' bits: the unfused gate/up/act chain's bytes (swigluRows in nvfp4.zig).
+template __global__ void prompt_lean<FP4, 128, 256, 1, 8, 3, LEAN_SWIGLU_ROWS>(TF_LEAN_ARGS);
 // Qwen sm_121 opt-in: half the row accumulators, two stages, more persistent blocks.
 template __global__ void prompt_lean<FP4, 64, 128, 1, 4, 2, LEAN_BF16>(TF_LEAN_ARGS);
 template __global__ void prompt_lean<FP4, 64, 128, 1, 4, 2, LEAN_F32>(TF_LEAN_ARGS);

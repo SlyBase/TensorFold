@@ -74,6 +74,7 @@ pub const Prompt = struct {
     lean: Function, // prompt_lean FP4, bf16 out
     lean_f32: Function, // and fp32 out
     lean_swiglu: Function, // a gate/up pair on the lean tile, bf16(silu(gate) * up) out
+    lean_swiglu_rows: Function, // the pair with tf_swiglu_rows' bits
     capability: u32, // SM architecture, paired with the physical count for the qualified mobile path
     sms: usize, // the current device's multiprocessors: prompt_lean's blocks (one a multiprocessor, tiles in turn)
     smallm_enabled: bool = false, // Enabled only when the flag is on and this image/device exposes the qualified kernel.
@@ -105,10 +106,11 @@ pub const Prompt = struct {
     const lean_name = "_ZN11tf_prompt1611prompt_leanILi0ELi128ELi256ELi1ELi8ELi3ELi{d}" ++
         "EEEvPK13__nv_bfloat16PKhS5_fPviiiiiiS5_S5_fPKi";
     /// prompt_lean's LeanOut instances: bf16, fp32, and the gate/up pair's SwiGLU (prompt16_lean.cuh).
-    pub const lean_symbols = [3][:0]const u8{
+    pub const lean_symbols = [4][:0]const u8{
         std.fmt.comptimePrint(lean_name, .{0}),
         std.fmt.comptimePrint(lean_name, .{1}),
         std.fmt.comptimePrint(lean_name, .{2}),
+        std.fmt.comptimePrint(lean_name, .{3}),
     };
 
     /// prompt16.cu LeanTile<FP4, 128, 256, 1, 8, 3>::SMEM: three stages, then a full and an empty barrier each.
@@ -162,6 +164,8 @@ pub const Prompt = struct {
         try lean_f32.allowDynamicShared(leanSharedBytes());
         const lean_swiglu = try mod.function(lean_symbols[2]);
         try lean_swiglu.allowDynamicShared(leanSharedBytes());
+        const lean_swiglu_rows = try mod.function(lean_symbols[3]);
+        try lean_swiglu_rows.allowDynamicShared(leanSharedBytes());
         var dev: abi.Device = 0;
         try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
         var sms: c_int = 0;
@@ -175,7 +179,7 @@ pub const Prompt = struct {
             try function.allowDynamicShared(smallmSharedBytes());
             fp8_smallm = function;
         }
-        return .{ .mod = mod, .fp4 = fp4, .fp8 = fp8, .fp8_smallm = fp8_smallm, .fp4_f32 = fp4_f32, .bf16 = bf16, .bf16_f32 = bf16_f32, .lean = lean, .lean_f32 = lean_f32, .lean_swiglu = lean_swiglu, .capability = capability, .sms = physical_sms, .smallm_enabled = requested and fp8_smallm != null };
+        return .{ .mod = mod, .fp4 = fp4, .fp8 = fp8, .fp8_smallm = fp8_smallm, .fp4_f32 = fp4_f32, .bf16 = bf16, .bf16_f32 = bf16_f32, .lean = lean, .lean_f32 = lean_f32, .lean_swiglu = lean_swiglu, .lean_swiglu_rows = lean_swiglu_rows, .capability = capability, .sms = physical_sms, .smallm_enabled = requested and fp8_smallm != null };
     }
 
     /// TF_QMMF_PROMPT16_SMALLM from its text: off unless exactly 1, as no served model is qualified on the 16-row tile.
@@ -223,6 +227,12 @@ pub const Prompt = struct {
     pub fn swiglu(p: Prompt, s: Stream, x: u64, ldx: usize, m: usize, gate: qmmf.Weight, up: qmmf.Weight, y: u64, rows: u64) !void {
         if (!pairs(gate, up)) return error.FormatMismatch;
         return run(s, x, ldx, m, gate, y, p.lean_swiglu, p.leanShape(lean_bn / 2), .{ .w = up, .rows = rows });
+    }
+
+    /// swiglu() with tf_swiglu_rows' bits: two lean products, bf16 each, then g * sigmoid(g) * u rounded as there.
+    pub fn swigluRows(p: Prompt, s: Stream, x: u64, ldx: usize, m: usize, gate: qmmf.Weight, up: qmmf.Weight, y: u64) !void {
+        if (!pairs(gate, up)) return error.FormatMismatch;
+        return run(s, x, ldx, m, gate, y, p.lean_swiglu_rows, p.leanShape(lean_bn / 2), .{ .w = up, .rows = 0 });
     }
 
     /// Whether swiglu() takes this gate and up: both FP4 of one shape, whole 128-feature tiles.

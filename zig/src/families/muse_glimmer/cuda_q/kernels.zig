@@ -323,26 +323,30 @@ pub const W4a4 = struct {
         const ag = if (tok) gate.scale else gate.scale * gate.act;
         const au = if (tok) up.scale else up.scale * up.act;
         try product(s, q.gemm_swiglu, smem, 128, codes, sf, row_inv, gate, ag, up, au, y, rows);
-        const down = d orelse return;
+        try q.downRows(s, d orelse return, down4, y, codes, sf, inv, out, rows);
+    }
+
+    /// out = down(y) on one-term per-token or two-term W4A4 rows (`down4` not off); codes, sf: rows to 128.
+    pub fn downRows(q: *const W4a4, s: Stream, dw: cuda.qmmf.Weight, down4: Down4, y: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
         if (down4 == .two) {
             // two-term rows: hi + lo NVFP4 on one global scale, two mma a weight fragment; ~100x less row error
             var a: Args = .{};
             a.add(y);
-            a.add(int(down.k));
-            a.add(int(down.k));
+            a.add(int(dw.k));
+            a.add(int(dw.k));
             for ([_]u64{ codes, sf, inv }) |v| a.add(v);
             try go(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a);
             if ((rows + bm - 1) / bm <= narrow_rows_t) {
-                try product(s, q.gemm2_narrow, smem2_narrow, 192, codes, sf, inv, down, down.scale, null, 0, out, rows);
-            } else try product(s, q.gemm2, smem2, 256, codes, sf, inv, down, down.scale, null, 0, out, rows);
+                try product(s, q.gemm2_narrow, smem2_narrow, 192, codes, sf, inv, dw, dw.scale, null, 0, out, rows);
+            } else try product(s, q.gemm2, smem2, 256, codes, sf, inv, dw, dw.scale, null, 0, out, rows);
             return;
         }
         // down's rows on per-token scales: last-row KL 0.020 / 0.012 vs static's 0.028 / 0.013 (24 / 72 prompts)
-        try q.quantize(s, .token, y, rows, down.k, down.act, codes, sf, inv);
-        const ad = down.scale;
+        try q.quantize(s, .token, y, rows, dw.k, dw.act, codes, sf, inv);
+        const ad = dw.scale;
         if ((rows + bm - 1) / bm <= narrow_rows_t) {
-            try product(s, q.gemm_narrow, smem_narrow, 192, codes, sf, inv, down, ad, null, 0, out, rows);
-        } else try product(s, q.gemm, smem, 256, codes, sf, inv, down, ad, null, 0, out, rows);
+            try product(s, q.gemm_narrow, smem_narrow, 192, codes, sf, inv, dw, ad, null, 0, out, rows);
+        } else try product(s, q.gemm, smem, 256, codes, sf, inv, dw, ad, null, 0, out, rows);
     }
 };
 

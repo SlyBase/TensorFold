@@ -49,9 +49,18 @@ const Pass = struct {
     fn mlpW4a16(p: Pass, l: wts.Layer, mg: u64, mu: u64, rows: usize) !void {
         const x = p.m.s;
         const inter = p.m.w.inter;
-        try p.projectMany(&.{ l.mlp_gate, l.mlp_up }, x.x, &.{ mg, mu }, rows);
-        try p.k.act.swiglu(p.s, mg, inter, mu, inter, x.y, null, rows, inter);
-        try p.project(l.mlp_down, x.y, x.o, rows);
+        // prompt rows: gate, up and tf_swiglu_rows in one lean launch, the separate chain's bits
+        if (p.prompt and l.mlp_gate == .nvfp4 and l.mlp_up == .nvfp4 and cuda.nvfp4.Prompt.pairs(l.mlp_gate.nvfp4, l.mlp_up.nvfp4)) {
+            try p.k.prompt16.swigluRows(p.s, x.x, c.hidden, rows, l.mlp_gate.nvfp4, l.mlp_up.nvfp4, x.y);
+        } else {
+            try p.projectMany(&.{ l.mlp_gate, l.mlp_up }, x.x, &.{ mg, mu }, rows);
+            try p.k.act.swiglu(p.s, mg, inter, mu, inter, x.y, null, rows, inter);
+        }
+        // TF_MG_DOWN4 takes prompt down after W4A16 gate|up too (TF_MG_MLP4=off)
+        const ws = if (p.prompt and p.k.down4 != .off and p.k.w4a4 != null) mlpW4a4(l) else null;
+        if (ws) |w| {
+            try p.k.w4a4.?.downRows(p.s, w[2], p.k.down4, x.y, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
+        } else try p.project(l.mlp_down, x.y, x.o, rows);
     }
 
     fn slidingAttn(p: Pass, idx: usize) !void {
