@@ -40,6 +40,9 @@ pub fn spareBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !usize {
     return file + file / 8 + tables + (512 << 20);
 }
 
+/// Acceptance by depth before a stream has its own: the assistant's chains accept about 0.78 a step at every depth.
+pub const prior: [15]f64 = @splat(0.78);
+
 pub const Taps = struct {
     gpa: std.mem.Allocator,
     e: *eng.Engine,
@@ -128,6 +131,9 @@ pub const Taps = struct {
             .embed = t.embed,
             .head = t.head,
             .taps = &t.spec,
+            .prior = &prior,
+            // the assistant's noise block is always 16 rows: a shorter one changes even its first drafts
+            .full_block = true,
         };
     }
 

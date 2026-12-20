@@ -33,6 +33,8 @@ pub const Target = struct {
     prior: []const f64 = &default_prior,
     /// Maximum tree draft nodes the target verifies in one window (0: chains only).
     tree_nodes: usize = 0,
+    /// Every hold runs the config's whole block (the noise rows the drafter was trained on); depth only caps held drafts.
+    full_block: bool = false,
 
     pub fn ops(t: Target, arena: *hip.Arena) hip.ops.Ops {
         return .{ .l = t.lib, .bf16 = t.act == .bf16, .stream = t.stream.handle, .arena = arena, .blas = t.blas };
@@ -180,7 +182,7 @@ pub const Draft = struct {
             try d.warm(&owned.ctx, depth);
             q.* = @min(q.*, ms(io, t0));
         };
-        d.step_ms = if (d.tree_nodes > 0) fixedStepMs(quickest[1], d.tree_nodes) else stepMs(quickest[0], quickest[1], c.block);
+        d.step_ms = if (d.tree_nodes > 0) fixedStepMs(quickest[1], d.tree_nodes) else if (t.full_block) fixedStepMs(quickest[1], c.block - 1) else stepMs(quickest[0], quickest[1], c.block);
         std.log.info("dflash2 hip: hold of 1 draft {d:.2} ms, {d} drafts {d:.2} ms; step {d:.3} ms", .{ quickest[0], c.block - 1, quickest[1], d.step_ms });
         owned.ctx.clear();
         try d.pool.append(gpa, owned);
@@ -340,8 +342,8 @@ pub const Draft = struct {
         const c = d.c;
         const l = d.layout;
         const st = d.scalars.bytes;
-        // a frame's rows are its deepest hold's (or full block when growing trees: fixed-block pass)
-        const block = if (d.tree_nodes > 0) c.block else context.frameBlock(items, c.block);
+        // a frame's rows are its deepest hold's, or the whole block when growing trees or trained on whole blocks
+        const block = context.frameBlock(items, c.block, d.tree_nodes > 0 or d.t.full_block);
         const B = items.len * block;
         for (contexts) |ctx| {
             ctx.held_n = 0;
@@ -437,7 +439,7 @@ pub const Draft = struct {
         const d = cast(p);
         const costs = d.costs[0..d.n_costs];
         return .{
-            .fixed_block = d.tree_nodes > 0,
+            .fixed_block = d.tree_nodes > 0 or d.t.full_block,
             .depth = @intCast(d.c.block - 1),
             .step_ms = d.step_ms,
             .prior = d.t.prior,
