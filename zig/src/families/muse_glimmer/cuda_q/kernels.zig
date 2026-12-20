@@ -60,6 +60,7 @@ pub const Kernels = struct {
     merge: Function,
     embed_nvfp4: Function,
     w4a4: ?W4a4 = null,
+    down4: Down4 = .off, // TF_MG_DOWN4 at load: how prompt MLP down takes its rows
 
     pub fn load(ctx: *const cuda.Context) !Kernels {
         const d = ctx.d;
@@ -103,6 +104,7 @@ pub const Kernels = struct {
         k.qk.pdl = true;
         errdefer k.win.unload();
         k.w4a4 = if ((try ctx.capability()) / 10 == 12) try W4a4.load(d) else null;
+        k.down4 = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_MG_DOWN4", 0)));
         return k;
     }
 
@@ -178,6 +180,9 @@ pub const Kernels = struct {
     }
 };
 
+/// TF_MG_DOWN4: prompt down on W4A16 (default), one-term per-token W4A4 rows, or two-term (hi + lo) W4A4 rows.
+pub const Down4 = enum(u32) { off, one, two };
+
 /// muse_glimmer_w4a4.cu: the prompt MLP as trained, NVFP4 rows x NVFP4 weights on the block-scaled FP4 mma.
 pub const W4a4 = struct {
     mod: cuda.Module,
@@ -186,6 +191,9 @@ pub const W4a4 = struct {
     gemm: Function,
     gemm_narrow: Function,
     gemm_swiglu: Function,
+    quant_row2: Function,
+    gemm2: Function,
+    gemm2_narrow: Function,
 
     /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
     pub const Scales = enum { static, token };
@@ -202,6 +210,13 @@ pub const W4a4 = struct {
     /// Wide (gate|up, down) and Narrow (down at few row tiles).
     pub const smem: u32 = shared(3, 4);
     pub const smem_narrow: u32 = shared(4, 3);
+    /// Two-term rows, stages of 1 step: 2 x 128 rows (32 + 4 B), `tiles` weight tiles (2048 + 256 B), 2 mbarriers.
+    fn shared2(stages: u32, tiles: u32) u32 {
+        return stages * (2 * (bm * 32 + bm * 4) + tiles * (2048 + 256)) + stages * 16;
+    }
+    /// Wide2 and Narrow2: down on two-term rows.
+    pub const smem2: u32 = shared2(4, 4);
+    pub const smem2_narrow: u32 = shared2(5, 3);
 
     pub fn load(d: *const cuda.Driver) !W4a4 {
         var mod = try cuda.Module.load(d, cuda.kernels.muse_glimmer_w4a4);
@@ -213,10 +228,15 @@ pub const W4a4 = struct {
             .gemm = try mod.function("tf_mg4_gemm"),
             .gemm_narrow = try mod.function("tf_mg4_gemm_narrow"),
             .gemm_swiglu = try mod.function("tf_mg4_gemm_swiglu"),
+            .quant_row2 = try mod.function("tf_mg4_quant_row2"),
+            .gemm2 = try mod.function("tf_mg4_gemm2"),
+            .gemm2_narrow = try mod.function("tf_mg4_gemm2_narrow"),
         };
         try q.gemm.allowDynamicShared(smem);
         try q.gemm_narrow.allowDynamicShared(smem_narrow);
         try q.gemm_swiglu.allowDynamicShared(smem);
+        try q.gemm2.allowDynamicShared(smem2);
+        try q.gemm2_narrow.allowDynamicShared(smem2_narrow);
         return q;
     }
 
@@ -266,7 +286,7 @@ pub const W4a4 = struct {
     }
 
     /// y = swiglu(gate x, up x) on `scales`, then out = down(y) unless `d` is null; codes, sf: rows to 128.
-    pub fn mlp(q: *const W4a4, s: Stream, scales: Scales, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, d: ?cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
+    pub fn mlp(q: *const W4a4, s: Stream, scales: Scales, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, d: ?cuda.qmmf.Weight, down4: Down4, y: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
         const tok = scales == .token;
         const row_inv: u64 = if (tok) inv else 0;
         try q.quantize(s, scales, x, rows, gate.k, gate.act, codes, sf, inv);
@@ -274,6 +294,19 @@ pub const W4a4 = struct {
         const au = if (tok) up.scale else up.scale * up.act;
         try product(s, q.gemm_swiglu, smem, 128, codes, sf, row_inv, gate, ag, up, au, y, rows);
         const down = d orelse return;
+        if (down4 == .two) {
+            // two-term rows: hi + lo NVFP4 on one global scale, two mma a weight fragment; ~100x less row error
+            var a: Args = .{};
+            a.add(y);
+            a.add(int(down.k));
+            a.add(int(down.k));
+            for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+            try go(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a);
+            if ((rows + bm - 1) / bm <= narrow_rows_t) {
+                try product(s, q.gemm2_narrow, smem2_narrow, 192, codes, sf, inv, down, down.scale, null, 0, out, rows);
+            } else try product(s, q.gemm2, smem2, 256, codes, sf, inv, down, down.scale, null, 0, out, rows);
+            return;
+        }
         // down's rows on per-token scales: last-row KL 0.020 / 0.012 vs static's 0.028 / 0.013 (24 / 72 prompts)
         try q.quantize(s, .token, y, rows, down.k, down.act, codes, sf, inv);
         const ad = down.scale;
@@ -286,6 +319,8 @@ pub const W4a4 = struct {
 test "W4A4 prompt tile shared bytes match muse_glimmer_w4a4.cu" {
     try std.testing.expectEqual(@as(u32, 82992), W4a4.smem);
     try std.testing.expectEqual(@as(u32, 92224), W4a4.smem_narrow);
+    try std.testing.expectEqual(@as(u32, 73792), W4a4.smem2);
+    try std.testing.expectEqual(@as(u32, 80720), W4a4.smem2_narrow);
 }
 
 test "attention geometry matches tf_pattn_gqa_128 and AttnSegs layout" {

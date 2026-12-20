@@ -24,11 +24,9 @@ __device__ __forceinline__ void unpack8(uint4 v, float (&f)[8]) {
 // The larger, or a NaN when either is: a row or block holding a NaN keeps it.
 __device__ __forceinline__ float max_nan(float a, float b) { return (a > b || a != a) ? a : b; }
 
-// One 16-input block as e2m1 codes under global scale g: its e4m3 scale byte and two code words.
-__device__ __forceinline__ uint32_t block4(const uint4* src, float g, uint2& w) {
-    float f[16];
-    unpack8(src[0], *reinterpret_cast<float(*)[8]>(f));
-    unpack8(src[1], *reinterpret_cast<float(*)[8]>(f + 8));
+// One 16-input block of floats as e2m1 codes under global scale g; f becomes the residual f - decoded when RES.
+template <bool RES>
+__device__ __forceinline__ uint32_t block4f(float (&f)[16], float g, uint2& w) {
     float amax = 0.0f;
 #pragma unroll
     for (int j = 0; j < 16; ++j) amax = max_nan(amax, fabsf(f[j]));
@@ -37,7 +35,24 @@ __device__ __forceinline__ uint32_t block4(const uint4* src, float g, uint2& w) 
 #pragma unroll
     for (int j = 0; j < 16; ++j) c[j / 8] |= nvfp4q::e2m1(f[j] * sc.mul) << (4 * (j % 8));
     w = make_uint2(c[0], c[1]);
+    if constexpr (RES) {
+        const float deq = sc.mul != 0.0f ? __fdiv_rn(1.0f, sc.mul) : 0.0f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t q = (c[j / 8] >> (4 * (j % 8))) & 15u;
+            const float v = nvfp4q::e2m1_mag(q) * deq;
+            f[j] -= (q & 8u) ? -v : v;
+        }
+    }
     return sc.sf8;
+}
+
+// One 16-input bf16 block as e2m1 codes under global scale g: its e4m3 scale byte and two code words.
+__device__ __forceinline__ uint32_t block4(const uint4* src, float g, uint2& w) {
+    float f[16];
+    unpack8(src[0], *reinterpret_cast<float(*)[8]>(f));
+    unpack8(src[1], *reinterpret_cast<float(*)[8]>(f + 8));
+    return block4f<false>(f, g, w);
 }
 
 __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t s) {
@@ -103,14 +118,15 @@ __device__ __forceinline__ void bulk(uint32_t dst, const void* src, uint32_t byt
         : "memory");
 }
 
-// BM x BN outputs on WM x WN warps; STAGES stages of KS 64-input steps, each piece of a stage one bulk copy.
-template <int BM_, int BN_, int WM_, int WN_, int STAGES_, int KS_>
+// BM x BN outputs on WM x WN warps, STAGES stages of KS 64-input steps; PAIR 2 rows: hi + lo terms, 2 mma a fragment.
+template <int BM_, int BN_, int WM_, int WN_, int STAGES_, int KS_, int PAIR_ = 1>
 struct Geo {
-    static constexpr int BM = BM_, BN = BN_, WM = WM_, WN = WN_, STAGES = STAGES_, KS = KS_, THREADS = WM * WN * 32;
+    static constexpr int BM = BM_, BN = BN_, WM = WM_, WN = WN_, STAGES = STAGES_, KS = KS_, PAIR = PAIR_;
+    static constexpr int THREADS = WM * WN * 32;
     static constexpr int WARPS = WM * WN, MT = BM / WM / 16, NT = BN / WN / 8, NB = BN / 64;
     struct Stage {
-        uint4 a[KS][BM][2];
-        uint32_t sa[KS][BM];
+        uint4 a[KS * PAIR][BM][2];  // PAIR 2: a 64-input step's hi then lo rows
+        uint32_t sa[KS * PAIR][BM];
         uint2 b[NB][KS][256];
         uint32_t sb[NB][KS][64];
     };
@@ -131,7 +147,7 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
                                           const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
                                           const uint8_t* __restrict__ ws2, float alpha2, __nv_bfloat16* __restrict__ out,
                                           int M, int N, int K, int group) {
-    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, WN = G::WN, STAGES = G::STAGES, KS = G::KS;
+    constexpr int BM = G::BM, BN = G::BN, WM = G::WM, WN = G::WN, STAGES = G::STAGES, KS = G::KS, PAIR = G::PAIR;
     constexpr int MT = G::MT, NT = G::NT, NB = G::NB, BYTES = G::BYTES;
     static_assert(OUT != SWIGLU || NT % 2 == 0, "SwiGLU pairs half a warp's fragments with the other half");
     using Stage = typename G::Stage;
@@ -163,7 +179,7 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
     uint64_t pol = 0;
     if (warp == 0 && lane < PIECES) {
         if (lane < 2) {
-            stride = lane == 0 ? 4096 : 512;
+            stride = (lane == 0 ? 4096 : 512) * PAIR;
             src = (lane == 0 ? codes : xs) + static_cast<size_t>(rt) * KG * stride;
             dst = lane == 0 ? offsetof(Stage, a) : offsetof(Stage, sa);
             pol = tf_common::l2_evict_last_policy();
@@ -212,11 +228,14 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
 #pragma unroll
             for (int i = 0; i < MT; ++i) {
                 const int r0 = wm * (BM / WM) + i * 16, r = r0 + lrow;
-                uint32_t a[4];
-                qmm_frag::ldmatrix4(a, &p.a[u][r][mma4::chunk<mma4::A4>(r, lchunk)]);
-                const uint32_t sa = p.sa[u][r0 + g + (t & 1) * 8];
 #pragma unroll
-                for (int j = 0; j < NT; ++j) mma4::mma_fp4(acc[i][j], a, b[j].x, b[j].y, sa, sb[j]);
+                for (int h = 0; h < PAIR; ++h) {
+                    uint32_t a[4];
+                    qmm_frag::ldmatrix4(a, &p.a[u * PAIR + h][r][mma4::chunk<mma4::A4>(r, lchunk)]);
+                    const uint32_t sa = p.sa[u * PAIR + h][r0 + g + (t & 1) * 8];
+#pragma unroll
+                    for (int j = 0; j < NT; ++j) mma4::mma_fp4(acc[i][j], a, b[j].x, b[j].y, sa, sb[j]);
+                }
             }
         }
         __syncwarp();
@@ -260,7 +279,11 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
 // GB10 cold M 512-4096: gate|up 232-234 TF; down 234-236 TF at 192 columns, 246-248 at 256 past 1024 rows.
 using Wide = Geo<128, 256, 1, 8, 3, 2>;    // SMEM 82992: muse_glimmer kernels.zig W4a4.smem
 using Narrow = Geo<128, 192, 1, 8, 4, 2>;  // SMEM 92224: kernels.zig W4a4.smem_narrow
+// Two-term rows (hi + lo): twice the mma per weight byte, the FP8 tensor rate, about FP4-squared row error.
+using Wide2 = Geo<128, 256, 1, 8, 4, 1, 2>;    // SMEM 73792: kernels.zig W4a4.smem2
+using Narrow2 = Geo<128, 192, 1, 8, 5, 1, 2>;  // SMEM 80720: kernels.zig W4a4.smem2_narrow
 static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Wide::THREADS == 256 && Narrow::THREADS == 256);
+static_assert(Wide2::SMEM == 73792 && Narrow2::SMEM == 80720 && Wide2::THREADS == 256 && Narrow2::THREADS == 256);
 constexpr int THREADS = 256;
 }  // namespace tf_mg4
 
@@ -306,6 +329,42 @@ extern "C" __global__ void __launch_bounds__(256)
     }
 }
 
+// Two-term per-token rows for gemm2: hi codes, then the residual's on the same g, at 64-input steps 2s and 2s + 1.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_mg4_quant_row2(const __nv_bfloat16* __restrict__ x, int ldx, int K, uint8_t* __restrict__ codes,
+                     uint8_t* __restrict__ scales, float* __restrict__ inv) {
+    const int row = blockIdx.x, nb = K / 16;
+    const uint4* src = reinterpret_cast<const uint4*>(x + static_cast<size_t>(row) * ldx);
+    float amax = 0.0f;
+    for (int c = threadIdx.x; c < K / 8; c += 256) {
+        float f[8];
+        tf_mg4::unpack8(src[c], f);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) amax = tf_mg4::max_nan(amax, fabsf(f[j]));
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) amax = tf_mg4::max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    __shared__ float red[8];
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = amax;
+    __syncthreads();
+    amax = red[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) amax = tf_mg4::max_nan(amax, red[w]);
+    const float g = 2688.0f / fmaxf(amax, 1e-12f);
+    if (threadIdx.x == 0) inv[row] = 1.0f / g;
+    for (int blk = threadIdx.x; blk < nb; blk += 256) {
+        float f[16];
+        tf_mg4::unpack8(src[2 * blk], *reinterpret_cast<float(*)[8]>(f));
+        tf_mg4::unpack8(src[2 * blk + 1], *reinterpret_cast<float(*)[8]>(f + 8));
+        const int at = (blk >> 2) * 8 + (blk & 3);
+        uint2 w;
+        uint32_t sf = tf_mg4::block4f<true>(f, g, w);
+        tf_mg4::put(codes, scales, row, at, 2 * K, w, sf);
+        sf = tf_mg4::block4f<false>(f, g, w);
+        tf_mg4::put(codes, scales, row, at + 4, 2 * K, w, sf);
+    }
+}
+
 #define TF_MG4_ARGS                                                                                                   \
     const uint8_t *__restrict__ codes, const uint8_t *__restrict__ xs, const float *__restrict__ inv,                \
         const uint32_t *__restrict__ w, const uint8_t *__restrict__ ws, float alpha, const uint32_t *__restrict__ w2, \
@@ -320,4 +379,10 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm_nar
 }
 extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm_swiglu(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Wide, tf_mg4::SWIGLU>(TF_MG4_PASS);
+}
+extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm2(TF_MG4_ARGS) {
+    tf_mg4::gemm<tf_mg4::Wide2, tf_mg4::BF16>(TF_MG4_PASS);
+}
+extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm2_narrow(TF_MG4_ARGS) {
+    tf_mg4::gemm<tf_mg4::Narrow2, tf_mg4::BF16>(TF_MG4_PASS);
 }
