@@ -1,4 +1,4 @@
-// Muse Glimmer 1.5's image tower steps beside rocBLAS: position taps, 2-D rotary, fp32 residual, merge, decoders, attention.
+// Muse Glimmer 1.5's tower steps beside rocBLAS: position taps, rotary, fp32 residual, merge, decoders, attention.
 #include <hip/hip_runtime.h>
 #include <math.h>
 #include <stdint.h>
@@ -207,7 +207,7 @@ extern "C" __global__ void __launch_bounds__(NT) tf_mgv_mxfp8(const uint8_t* __r
     }
 }
 
-// Grid-stride over packed bytes: W4A16 NVFP4 e2m1 pairs (low nibble first) times e4m3 scale per 16 inputs times scale_2.
+// Grid-stride over packed bytes: NVFP4 e2m1 pairs (low nibble first) times an e4m3 scale per 16 times scale_2.
 extern "C" __global__ void __launch_bounds__(NT) tf_mgv_nvfp4(const uint8_t* __restrict__ packed, const uint8_t* __restrict__ scales,
                                                               float scale2, uint16_t* __restrict__ out, long long rows, int cols) {
     const long long n = rows * cols / 2;
@@ -235,8 +235,7 @@ __device__ __forceinline__ f32x8 mma(frag8 a, frag8 b, f32x8 c) { return __built
 }  // namespace
 #endif
 
-// Block (query tile, head, span): non-causal softmax(q k^T scale) v over span z's rows of qkv [rows, 3 heads 96];
-// spans [z] = (start, len). fp32 scores and running softmax, bf16 probabilities into the value product; out [rows, heads 96].
+// Block (query tile, head, span z = (start, len)): softmax(q k^T scale) v of qkv [rows, 3 heads 96], fp32 softmax.
 extern "C" __global__ void __launch_bounds__(NT) tf_mgv_attention96(const uint16_t* __restrict__ qkv, const uint32_t* __restrict__ spans,
                                                                     uint16_t* __restrict__ out, int heads, float scale) {
     const int start = static_cast<int>(spans[2 * blockIdx.z]), len = static_cast<int>(spans[2 * blockIdx.z + 1]);

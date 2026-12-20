@@ -1,4 +1,4 @@
-//! tf-muse-glimmer-vision-hip: the HIP image tower on one image's patches, rows written as f32, with load and encode ms.
+//! tf-muse-glimmer-vision-hip: the HIP image tower on one image's patches, rows as f32, load and encode ms.
 const std = @import("std");
 const hip = @import("hip");
 const mg = @import("muse_glimmer_hip_vision");
