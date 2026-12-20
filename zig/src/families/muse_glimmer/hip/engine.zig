@@ -14,6 +14,8 @@ const pre = hip.mg_prefill;
 
 /// Rows a decode or verify forward takes at most (all streams' windows together).
 pub const round_rows = 32;
+/// Default prompt chunk on gfx12 (fills 64 CUs on prefill attention); narrows if VRAM is tight.
+pub const default_chunk: usize = 4096;
 /// Device bytes kept free past the planned buffers.
 const reserve: usize = 768 << 20;
 
@@ -150,7 +152,7 @@ pub const Engine = struct {
     cache_slots: usize = 0,
 
     /// `cache_gib`: --prompt-cache-gib (null: up to 1 GiB the streams leave); `spare`, `stream_spare`: drafter bytes.
-    pub const Options = struct { window: usize, streams: usize, chunk: usize = 2048, fixed: bool = false, cache_gib: ?f64 = null, cache_slots: usize = 0, spare: usize = 0, stream_spare: usize = 0 };
+    pub const Options = struct { window: usize, streams: usize, chunk: usize = default_chunk, fixed: bool = false, narrow: bool = false, cache_gib: ?f64 = null, cache_slots: usize = 0, spare: usize = 0, stream_spare: usize = 0 };
 
     pub fn load(a: Allocator, io: std.Io, dev: hip.Device, dir: []const u8, o: Options) !*Engine {
         if (o.window == 0 or o.streams == 0 or o.chunk < round_rows) return error.Invalid;
@@ -185,21 +187,23 @@ pub const Engine = struct {
         errdefer e.arena.deinit();
         e.drawer = try serve.draw.Drawer.init(a, &e.driver, .bf16, c.vocab, round_rows);
         errdefer e.drawer.deinit();
-        e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(o.chunk, o.window));
-        errdefer e.scratch.buffer.free();
-        _ = try Scratch.plan(o.chunk, o.window, &e.scratch);
-        e.meta = try hip.HostBuffer.alloc(&e.driver, metaBytes(o.chunk));
-        errdefer e.meta.free();
-        const one = kv.Plan.of(o.window, o.chunk, 1);
         const free = (try e.ctx.memInfo()).free -| reserve -| o.spare;
         const asked = try cacheAsked(o.cache_gib);
         if (asked) |b| if (b >= free) return error.MuseGlimmerPromptCacheDoesNotFit;
-        const per = one.streamBytes() + o.stream_spare;
-        const fit = @min(o.streams, (free - (asked orelse 0)) / per);
+        const room = free - (asked orelse 0);
+        const chunk = pickChunk(room, o.window, o.streams, o.chunk, o.narrow, o.stream_spare);
+        e.chunk = chunk;
+        const fit = fitStreams(room, o.window, o.streams, chunk, o.stream_spare);
         if (fit == 0 or (o.fixed and fit != o.streams)) return error.MuseGlimmerCachesDoNotFit;
-        e.cache_bytes = asked orelse @min(default_cache, free - fit * per);
+        e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
+        errdefer e.scratch.buffer.free();
+        _ = try Scratch.plan(chunk, o.window, &e.scratch);
+        e.meta = try hip.HostBuffer.alloc(&e.driver, metaBytes(chunk));
+        errdefer e.meta.free();
+        const per = kv.Plan.of(o.window, chunk, 1).streamBytes() + o.stream_spare;
+        e.cache_bytes = asked orelse @min(default_cache, room -| Scratch.bytes(chunk, o.window) -| fit * per);
         e.cache_slots = o.cache_slots;
-        e.kv = try kv.Kv.init(a, &e.driver, kv.Plan.of(o.window, o.chunk, fit));
+        e.kv = try kv.Kv.init(a, &e.driver, kv.Plan.of(o.window, chunk, fit));
         e.round = .{};
         return e;
     }
@@ -458,4 +462,37 @@ test "prompt GEMM args pack projections as contiguous segments and SwiGLU as a p
     const gu = [_]P{ .{ .pack = 16, .out = 32, .global = 1, .n = 19968, .ldo = 19968 }, .{ .pack = 48, .out = 32, .global = 2, .n = 19968, .ldo = 19968 } };
     try pre.validate(try gemmArgs(256, &gu, 6656, 300, .swiglu), .{ .pair = true });
     try std.testing.expectError(error.Invalid, gemmArgs(256, &gu, 6656, 300, .f32));
+}
+
+/// Streams that fit in `free` past `chunk`'s scratch, each its ring pages plus `spare`, at most `streams`.
+fn fitStreams(free: usize, window: usize, streams: usize, chunk: usize, spare: usize) usize {
+    const room = free -| Scratch.bytes(chunk, window);
+    return @min(streams, room / (kv.Plan.of(window, chunk, 1).streamBytes() + spare));
+}
+
+/// Largest prompt chunk (halving down to 1024 when `narrow`) that does not sacrifice admitted streams.
+pub fn pickChunk(free: usize, window: usize, streams: usize, want: usize, narrow: bool, spare: usize) usize {
+    var chunk = want;
+    if (!narrow) return chunk;
+    while (chunk > 1024 and chunk % 2 == 0) {
+        const next = chunk / 2;
+        if (fitStreams(free, window, streams, next, spare) > fitStreams(free, window, streams, chunk, spare)) chunk = next else break;
+    }
+    return chunk;
+}
+
+test "muse_glimmer hip engine: pickChunk keeps 4096 when streams fit and narrows only to admit more" {
+    const window: usize = 131072;
+    const s4 = Scratch.bytes(4096, window);
+    const b4 = kv.Plan.of(window, 4096, 1).streamBytes();
+    const s2 = Scratch.bytes(2048, window);
+    const b2 = kv.Plan.of(window, 2048, 1).streamBytes();
+    // plenty of VRAM for 4 streams at 4096: stays 4096
+    try std.testing.expectEqual(@as(usize, 4096), pickChunk(s4 + 4 * b4, window, 4, 4096, true, 0));
+    // tight VRAM where 2048 admits 2 streams and 4096 admits only 1: narrows to 2048
+    const tight = s2 + 2 * b2;
+    try std.testing.expect(fitStreams(tight, window, 4, 4096, 0) < fitStreams(tight, window, 4, 2048, 0));
+    try std.testing.expectEqual(@as(usize, 2048), pickChunk(tight, window, 4, 4096, true, 0));
+    // explicit chunk (narrow = false) is never narrowed
+    try std.testing.expectEqual(@as(usize, 4096), pickChunk(tight, window, 4, 4096, false, 0));
 }

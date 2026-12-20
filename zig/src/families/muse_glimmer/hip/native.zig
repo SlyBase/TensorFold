@@ -75,13 +75,16 @@ fn release(ptr: *anyopaque) void {
 pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.Device, dir: []const u8, o: serve.Options, problem: *[]const u8) !Loaded {
     if (o.world != 1 or o.rank != 0 or dev.group != null) return refuse(a, problem, "{s}", .{tp_refusal});
     _ = eng.cacheAsked(o.cache_gib) catch return refuse(a, problem, "--prompt-cache-gib must be a finite number of GiB, 0 or more", .{});
-    // the policy's prefill_step (--policy prefill_step=N) is the prompt chunk; the ring holds a chunk past the window
-    const chunk = @max(@as(usize, dev.policy.prefill_step), eng.round_rows);
-    // the drafter's config first: its weights and a stream's rings are left out of the caches' room
+    // Default 4096-row prompt chunks (narrows only to admit more streams); --policy prefill_step=N overrides.
+    const want_chunk = if (dev.policy.prefill_step_set)
+        @max(@as(usize, dev.policy.prefill_step), eng.round_rows)
+    else
+        @max(@as(usize, dev.policy.prefill_step), eng.default_chunk);
+    // the drafter's config first: its weights and a stream's rings (widest chunk) stay out of the caches' room
     const dc: ?serve.draft_config.Config = if (o.drafter) |dd| serve.draft_config.Config.read(gpa, io, dd, mdraft.spec()) catch |err| return refuse(a, problem, "cannot load the drafter {s}: {s}", .{ dd, @errorName(err) }) else null;
     const spare: usize = if (o.drafter) |dd| mdraft.spareBytes(io, gpa, dd) catch |err| return refuse(a, problem, "cannot read the drafter {s}: {s}", .{ dd, @errorName(err) }) else 0;
-    const stream_spare: usize = if (dc) |x| mdraft.streamBytes(x.n_taps, chunk) + x.ringBytes() else 0;
-    const e = eng.Engine.load(gpa, io, dev, dir, .{ .window = o.window, .streams = o.streams, .chunk = chunk, .fixed = o.fixed, .cache_gib = o.cache_gib, .cache_slots = dev.policy.slots, .spare = spare, .stream_spare = stream_spare }) catch |err| return refuse(a, problem, "cannot load Muse Glimmer on HIP: {s}", .{@import("sys").optional_libraries.explain(err) orelse @errorName(err)});
+    const stream_spare: usize = if (dc) |x| mdraft.streamBytes(x.n_taps, want_chunk) + x.ringBytes() else 0;
+    const e = eng.Engine.load(gpa, io, dev, dir, .{ .window = o.window, .streams = o.streams, .chunk = want_chunk, .fixed = o.fixed, .narrow = !dev.policy.prefill_step_set, .cache_gib = o.cache_gib, .cache_slots = dev.policy.slots, .spare = spare, .stream_spare = stream_spare }) catch |err| return refuse(a, problem, "cannot load Muse Glimmer on HIP: {s}", .{@import("sys").optional_libraries.explain(err) orelse @errorName(err)});
     errdefer e.deinit();
     const taps: ?*mdraft.Taps = if (dc) |x| mdraft.Taps.init(gpa, io, e, dir, x.tapLayers()) catch |err| return refuse(a, problem, "cannot make the drafter's tap rings: {s}", .{@errorName(err)}) else null;
     errdefer if (taps) |t| t.deinit();
@@ -112,7 +115,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
         e.streams(),
         e.window,
         @as(f64, @floatFromInt(e.kv.plan.streamBytes())) / (1 << 30),
-        chunk,
+        e.chunk,
         @as(f64, @floatFromInt(e.cache_bytes)) / (1 << 30),
         if (own.tower != null) "; image tower (packed MXFP8/NVFP4)" else "",
         if (d != null) "; DFlash-2 drafter" else "",
