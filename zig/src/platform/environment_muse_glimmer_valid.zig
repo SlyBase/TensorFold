@@ -15,6 +15,8 @@ fn Cases(comptime Case: type) type {
             .{ .name = "TF_MG_MLP4", .raw = "two", .n = 3 },
             .{ .name = "TF_MG_ATTN4", .raw = "off", .n = 0 },
             .{ .name = "TF_MG_ATTN4", .raw = "two", .n = 1 },
+            .{ .name = "TF_MG_ATTN4", .raw = "qkvg", .n = 2 },
+            .{ .name = "TF_MG_ATTN4", .raw = "o", .n = 3 },
         };
     };
 }

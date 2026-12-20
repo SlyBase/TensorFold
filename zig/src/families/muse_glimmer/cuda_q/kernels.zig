@@ -193,8 +193,18 @@ pub const Kernels = struct {
 pub const Down4 = enum(u32) { off, one, two };
 /// TF_MG_MLP4: W4A4 prompt MLPs (default); W4A4 gate|up on all rows, W4A16 down; W4A16; or two-term prompt gate|up.
 pub const Mlp4 = enum(u32) { prompt, gate_up, off, two };
-/// TF_MG_ATTN4: prompt qkvg and o on W4A16 (default) or on two-term W4A4 rows.
-pub const Attn4 = enum(u32) { off, two };
+/// TF_MG_ATTN4: prompt qkvg and o on W4A16 (default), both on two-term W4A4 rows, or only qkvg or o.
+pub const Attn4 = enum(u32) {
+    off,
+    two,
+    qkvg,
+    o,
+
+    /// Whether the qkvg (else the o) projection takes two-term rows.
+    pub fn takes(a: Attn4, qkvg_proj: bool) bool {
+        return a == .two or a == (if (qkvg_proj) Attn4.qkvg else Attn4.o);
+    }
+};
 
 /// muse_glimmer_w4a4.cu: the prompt MLP as trained, NVFP4 rows x NVFP4 weights on the block-scaled FP4 mma.
 pub const W4a4 = struct {

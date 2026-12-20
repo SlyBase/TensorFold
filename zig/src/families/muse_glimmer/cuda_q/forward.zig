@@ -68,9 +68,9 @@ const Pass = struct {
         } else try p.project(l.mlp_down, x.y, x.o, rows);
     }
 
-    /// A prompt attention projection on two-term W4A4 rows (TF_MG_ATTN4=two), or as project() takes it.
-    fn attnProject(p: Pass, w: wts.Proj, x: u64, out: u64, rows: usize) !void {
-        if (p.prompt and p.k.attn4 == .two and w == .nvfp4 and kern.W4a4.eligible2(w.nvfp4)) {
+    /// A prompt attention projection (qkvg, else o) on two-term W4A4 rows as TF_MG_ATTN4 takes it, or project().
+    fn attnProject(p: Pass, w: wts.Proj, qkvg: bool, x: u64, out: u64, rows: usize) !void {
+        if (p.prompt and p.k.attn4.takes(qkvg) and w == .nvfp4 and kern.W4a4.eligible2(w.nvfp4)) {
             if (p.k.w4a4) |*q| return q.rows2(p.s, w.nvfp4, x, p.m.s.q4_codes, p.m.s.q4_scales, p.m.s.q4_inv, out, rows);
         }
         return p.project(w, x, out, rows);
@@ -326,7 +326,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         var ld: [4]usize = .{ qw, kvw, kvw, qw };
         var at: [4]u64 = .{ q_raw, k_raw, v_raw, g_raw };
         if (one) |f| {
-            try p.attnProject(f, x.x, x.wide, rows);
+            try p.attnProject(f, true, x.x, x.wide, rows);
             ld = @splat(qkvg_w);
             at = .{ x.wide, x.wide + qw * 2, x.wide + (qw + kvw) * 2, x.wide + (qw + 2 * kvw) * 2 };
         } else {
@@ -378,7 +378,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
 
         // Elementwise sigmoid attention gate + o_proj + post-attention RMSNorm
         try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
-        try p.attnProject(l.o, x.y, x.o, rows);
+        try p.attnProject(l.o, false, x.y, x.o, rows);
         try k.norms.rms(s, x.o, .bf16, l.post_attn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
         try k.norms.addRmsH(s, x.r, x.h, l.pre_ffn_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
 
