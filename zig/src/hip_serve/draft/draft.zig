@@ -480,6 +480,8 @@ pub const Draft = struct {
             .lane_costs = costs,
             .tree_nodes = @intCast(d.tree_nodes),
             .hold_costs = d.holds[0..d.n_holds],
+            // block rows attend |dpos| < window and convolve within the block: older prompt rows go unread
+            .prompt_reach = @intCast(d.c.window),
         };
     }
 
