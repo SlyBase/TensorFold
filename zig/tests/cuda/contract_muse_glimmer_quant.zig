@@ -52,12 +52,22 @@ fn maxNan(a: f32, b: f32) f32 {
     return if (a > b or a != a) a else b;
 }
 
-/// tf_mg4::block4 on 16 bf16 inputs: its e4m3 scale byte, and 8 code bytes (low nibble first) into `codes`.
-fn block4(src: []const u16, gs: f32, codes: *[8]u8) u8 {
+const mags = [8]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
+
+/// tf_mg4::block4f on 16 floats: its e4m3 scale byte and 8 code bytes; `res`: f becomes f minus the decoded codes.
+fn block4f(f: *[16]f32, gs: f32, res: bool, codes: *[8]u8) u8 {
     var amax: f32 = 0;
-    for (src) |h| amax = maxNan(amax, @abs(c.fromBf16(h)));
+    for (f) |v| amax = maxNan(amax, @abs(v));
     const sc = blockScale(amax, gs);
-    for (codes, 0..) |*b, i| b.* = e2m1(c.fromBf16(src[2 * i]) * sc.mul) | e2m1(c.fromBf16(src[2 * i + 1]) * sc.mul) << 4;
+    for (codes, 0..) |*b, i| b.* = e2m1(f[2 * i] * sc.mul) | e2m1(f[2 * i + 1] * sc.mul) << 4;
+    if (res) {
+        const deq: f32 = if (sc.mul != 0) 1 / sc.mul else 0;
+        for (f, 0..) |*v, j| {
+            const q = codes[j / 2] >> @intCast(4 * (j % 2)) & 15;
+            const m = mags[q & 7] * deq;
+            v.* -= if (q & 8 != 0) -m else m;
+        }
+    }
     return sc.sf8;
 }
 
@@ -81,28 +91,41 @@ pub fn padRows(rows: usize) usize {
 const rule = "codes, scales and inv bit-equal to nvfp4q's block_scale and e2m1 in fp32 on the host: a block holding a NaN " ++
     "gets scale 0x7f and code 7s, an infinity saturates; token rows take 2688 / fmaxf(amax, 1e-12), which drops a NaN";
 
+/// tf_mg4_quant (static g), tf_mg4_quant_row (per-token g) and tf_mg4_quant_row2 (per-token hi + lo terms for gemm2).
+pub const Mode = enum { static, token, two };
+
+pub fn symbol(mode: Mode) [:0]const u8 {
+    return switch (mode) {
+        .static => "tf_mg4_quant",
+        .token => "tf_mg4_quant_row",
+        .two => "tf_mg4_quant_row2",
+    };
+}
+
 /// Shape: rows, n the inputs a row (K), k unused; gate|up's input (6,656) and down's (19,968) at prompt rows.
-pub fn spec(token: bool, control: bool) c.Spec {
-    const served = &[_]c.Shape{ .{ .rows = 512, .n = 6656, .k = 1 }, .{ .rows = 512, .n = 19968, .k = 1 }, .{ .rows = 129, .n = 6656, .k = 1 }, .{ .rows = 300, .n = 19968, .k = 1 } };
-    const names = [2][2][]const u8{
+pub fn spec(mode: Mode, control: bool) c.Spec {
+    const both = &[_]c.Shape{ .{ .rows = 512, .n = 6656, .k = 1 }, .{ .rows = 512, .n = 19968, .k = 1 }, .{ .rows = 129, .n = 6656, .k = 1 }, .{ .rows = 300, .n = 19968, .k = 1 } };
+    const down = &[_]c.Shape{ .{ .rows = 512, .n = 19968, .k = 1 }, .{ .rows = 129, .n = 19968, .k = 1 }, .{ .rows = 300, .n = 19968, .k = 1 } };
+    const names = [3][2][]const u8{
         .{ "cuda muse_glimmer tf_mg4_quant (static scale NVFP4 rows)", "control: muse_glimmer tf_mg4_quant told one row fewer" },
         .{ "cuda muse_glimmer tf_mg4_quant_row (per-token NVFP4 rows)", "control: muse_glimmer tf_mg4_quant_row told one row fewer" },
+        .{ "cuda muse_glimmer tf_mg4_quant_row2 (per-token two-term NVFP4 rows)", "control: muse_glimmer tf_mg4_quant_row2 told one row fewer" },
     };
     return .{
-        .name = names[@intFromBool(token)][@intFromBool(control)],
+        .name = names[@backingInt(mode)][@intFromBool(control)],
         .accum = .none,
         .depth = noSums,
         .out = .raw,
         .nan = .{ .stated = rule },
         .tiles = .{ .{ .size = bm }, .{ .size = 128, .step = 64, .min = 64 }, .{} },
-        .served = served,
+        .served = if (mode == .two) down else both,
     };
 }
 
 pub const Quant = struct {
     rig: rig_.Rig,
     f: cuda.Function,
-    token: bool,
+    mode: Mode,
     control: bool = false,
     shape: c.Shape = undefined,
     x: []u16 = &.{},
@@ -113,7 +136,7 @@ pub const Quant = struct {
     const vt = g.hooks(Quant);
 
     pub fn kernel(self: *Quant) g.Kernel {
-        return .{ .spec = spec(self.token, self.control), .ctx = self, .vt = &vt, .control = if (self.control) .shapes else null };
+        return .{ .spec = spec(self.mode, self.control), .ctx = self, .vt = &vt, .control = if (self.control) .shapes else null };
     }
 
     pub fn deinit(self: *Quant) void {
@@ -121,11 +144,16 @@ pub const Quant = struct {
         self.rig.deinit();
     }
 
-    /// Output bytes: codes and scales over rows padded to 128, then (token) fp32 inv a row.
+    /// Output bytes: codes and scales over rows padded to 128 (2K inputs a row for two terms), then fp32 inv a row.
     fn sizes(self: *const Quant) [3]usize {
         const p = padRows(self.shape.rows);
-        const k = self.shape.n;
-        return .{ p * k / 2, p * k / 16, if (self.token) self.shape.rows * 4 else 0 };
+        const k = self.width();
+        return .{ p * k / 2, p * k / 16, if (self.mode != .static) self.shape.rows * 4 else 0 };
+    }
+
+    /// The tile layout's inputs a row: K, or 2K for hi and lo terms.
+    fn width(self: *const Quant) usize {
+        return if (self.mode == .two) 2 * self.shape.n else self.shape.n;
     }
 
     /// bf16 rows over 2^-12 to 2^10, an all-zero block; non-finite: a NaN row, a +Inf row, a row with both infinities.
@@ -156,7 +184,7 @@ pub const Quant = struct {
         const sz = self.sizes();
         self.dev[1] = try self.rig.output(sz[0]);
         self.dev[2] = try self.rig.output(sz[1]);
-        if (self.token) self.dev[3] = try self.rig.output(sz[2]);
+        if (self.mode != .static) self.dev[3] = try self.rig.output(sz[2]);
         return true;
     }
 
@@ -168,7 +196,7 @@ pub const Quant = struct {
             var a: cuda.Args = .{};
             a.add(self.dev[0]);
             a.add(@as(c_int, @intCast(k)));
-            if (self.token) {
+            if (self.mode != .static) {
                 a.add(@as(c_int, @intCast(k)));
                 for (self.dev[1..4]) |p| a.add(p);
                 try cuda.launch.launch(self.f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, self.rig.s, &a);
@@ -212,7 +240,7 @@ pub const Quant = struct {
         for (0..self.shape.rows) |r| {
             const row = self.x[r * k ..][0..k];
             var gs = self.gs;
-            if (self.token) {
+            if (self.mode != .static) {
                 var amax: f32 = 0;
                 for (row) |h| amax = maxNan(amax, @abs(c.fromBf16(h)));
                 gs = @as(f32, 2688) / (if (std.math.isNan(amax)) @as(f32, 1e-12) else @max(amax, @as(f32, 1e-12)));
@@ -221,12 +249,18 @@ pub const Quant = struct {
                 if (got != want and !(isNan(got) and isNan(want))) return try std.fmt.bufPrint(&self.msg, "row {d}: inv {x}, the host model gives {x}", .{ r, got, want });
             }
             for (0..k / 16) |b| {
-                var w: [8]u8 = undefined;
-                const sf = block4(row[b * 16 ..][0..16], gs, &w);
-                nans += @intFromBool(sf == 0x7f);
-                const got = codes[codeAt(r, b, k)..][0..8];
-                const s = scales[scaleAt(r, b, k)];
-                if (s != sf or !std.mem.eql(u8, got, &w)) return try std.fmt.bufPrint(&self.msg, "row {d} block {d}: scale {x} codes {x}, the host model gives {x} and {x}", .{ r, b, s, got, sf, &w });
+                var f: [16]f32 = undefined;
+                for (&f, row[b * 16 ..][0..16]) |*v, h| v.* = c.fromBf16(h);
+                // two terms in a 2K row: hi at block (b / 4) 8 + b % 4, the residual's lo one 64-input step later
+                const blks = [2]usize{ if (self.mode == .two) b / 4 * 8 + b % 4 else b, b / 4 * 8 + b % 4 + 4 };
+                for (blks[0..if (self.mode == .two) 2 else 1], 0..) |blk, t| {
+                    var w: [8]u8 = undefined;
+                    const sf = block4f(&f, gs, self.mode == .two and t == 0, &w);
+                    nans += @intFromBool(sf == 0x7f);
+                    const got = codes[codeAt(r, blk, self.width())..][0..8];
+                    const s = scales[scaleAt(r, blk, self.width())];
+                    if (s != sf or !std.mem.eql(u8, got, &w)) return try std.fmt.bufPrint(&self.msg, "row {d} block {d} term {d}: scale {x} codes {x}, the host model gives {x} and {x}", .{ r, b, t, s, got, sf, &w });
+                }
             }
         }
         if (at == .nonfinite and nans == 0) return try std.fmt.bufPrint(&self.msg, "no block came out NaN from the planted NaN: no proof", .{});
