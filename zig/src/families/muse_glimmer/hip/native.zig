@@ -6,6 +6,8 @@ const lanes = @import("lanes");
 const serve = @import("hip_serve");
 const eng = @import("engine.zig");
 const Hip = @import("lanes.zig").Hip;
+const max_images = @import("lanes.zig").max_images;
+const vision = @import("muse_glimmer_hip_vision");
 
 pub const model_type = "muse_glimmer";
 pub const also_model_types: []const []const u8 = &.{"muse_glimmer_text"};
@@ -30,6 +32,8 @@ const Owned = struct {
     e: *eng.Engine,
     h: *Hip,
     startup: []const u8,
+    tower: ?*vision.Tower = null,
+    offer: vision.Offer = undefined,
 };
 
 pub const Loaded = struct {
@@ -52,6 +56,7 @@ fn release(ptr: *anyopaque) void {
     const own: *Owned = @ptrCast(@alignCast(ptr));
     own.e.ctx.makeCurrent() catch {};
     own.h.deinit();
+    if (own.tower) |t| t.deinit();
     own.e.deinit();
     own.gpa.free(own.startup);
     own.gpa.destroy(own);
@@ -68,7 +73,17 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
     errdefer h.deinit();
     const own = try gpa.create(Owned);
     errdefer gpa.destroy(own);
-    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}, {d:.2} GiB cache each; prompt chunks of {d} rows", .{
+    own.* = .{ .gpa = gpa, .e = e, .h = h, .startup = "" };
+    if (o.vision) |vo| {
+        if (vo.max_images == 0 or vo.max_images > max_images or vo.image_tokens == 0)
+            return refuse(a, problem, "--vision: Muse Glimmer on HIP takes 1 to {d} images a request and a positive token budget", .{max_images});
+        const t = vision.Tower.open(gpa, io, &e.driver, e.stream, dir, .@"packed") catch |err| return refuse(a, problem, "--vision: cannot load Muse Glimmer's image tower on HIP: {s}", .{explainVision(err) orelse @errorName(err)});
+        own.tower = t;
+        own.offer = vision.Offer.init(t, io, .{ .image_tokens = vo.image_tokens, .max_images = vo.max_images });
+        h.tower = t;
+    }
+    errdefer if (own.tower) |t| t.deinit();
+    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}, {d:.2} GiB cache each; prompt chunks of {d} rows{s}", .{
         hip.kernels.arch,
         dev.index,
         @as(f64, @floatFromInt(e.w.bytes)) / (1 << 30),
@@ -76,9 +91,45 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
         e.window,
         @as(f64, @floatFromInt(e.layout.bytes)) / (1 << 30),
         chunk,
+        if (own.tower != null) "; image tower (packed MXFP8/NVFP4)" else "",
     });
-    own.* = .{ .gpa = gpa, .e = e, .h = h, .startup = startup };
-    return .{ .backend = h.backend(), .facts = h.facts(), .ctx = own, .deinit = release, .streams = e.caches.len, .startup = startup, .offer = .{} };
+    own.startup = startup;
+    const offered: ?api.Vision = if (own.tower != null) visionOf(&own.offer, o.vision.?) else null;
+    return .{ .backend = h.backend(), .facts = h.facts(), .ctx = own, .deinit = release, .streams = e.caches.len, .startup = startup, .offer = .{ .vision = offered } };
+}
+
+/// The server's view of the tower: the image token run wrapped in <|image_start|> and <|image_end|>, as on CUDA.
+fn visionOf(offer: *vision.Offer, vo: api.VisionOpen) api.Vision {
+    const prepare = struct {
+        fn f(ctx: *anyopaque, a: std.mem.Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
+            const x: *vision.Offer = @ptrCast(@alignCast(ctx));
+            const p = try x.prepare(a, bytes, max_tokens);
+            return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
+        }
+    }.f;
+    return .{
+        .ctx = offer,
+        .prepare = prepare,
+        .image_token = offer.marks.image,
+        .markers = &offer.mark_ids,
+        .wrap = .{ offer.marks.open, offer.marks.close },
+        .part_type = vision.Offer.part_type,
+        .image_tokens = offer.limits.image_tokens,
+        .max_images = offer.limits.max_images,
+        .image_share = vo.image_share,
+        .explain = explainVision,
+    };
+}
+
+pub fn explainVision(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.MuseGlimmerTextOnly => "this request contains images: serve Muse Glimmer 1.5 with --vision to load its image tower",
+        error.TooManyImages => "Muse Glimmer 1.5 on HIP takes at most 8 images a request",
+        error.VisionNotInCheckpoint => "this muse_glimmer checkpoint has no vision_config",
+        error.UnsupportedVisionWeight, error.UnsupportedVisionConfig => "this checkpoint's vision tower layout is not Muse Glimmer 1.5's (bf16, MXFP8 or W4A16 NVFP4 projections, head dim 96)",
+        error.InvalidVisionGrid, error.InvalidVisionPixels => "an image's patch grid does not fit Muse Glimmer 1.5's 2x2 merge",
+        else => vision.Offer.explain(err),
+    };
 }
 
 pub fn follow(a: std.mem.Allocator, _: std.mem.Allocator, _: std.Io, _: hip.Device, _: []const u8, _: serve.Options, problem: *[]const u8) !void {

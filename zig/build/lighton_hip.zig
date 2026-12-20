@@ -16,6 +16,14 @@ pub fn host(b: *std.Build, m: *std.Build.Module, step: *std.Build.Step) void {
     step.dependOn(&run.step);
 }
 
+/// check-qwen-hip-capture-host and tf-qwen-hip-capture.
+pub fn captureSteps(b: *std.Build, target: std.Build.ResolvedTarget, host_engine: Engine, gpu: Engine) void {
+    const qwen_capture_host = captureQwen(b, b.graph.host, host_engine);
+    b.step("check-qwen-hip-capture-host", "Compile the Qwen HIP fixture capture without device execution").dependOn(&qwen_capture_host.step);
+    const qwen_capture_gpu = captureQwen(b, target, gpu);
+    b.step("tf-qwen-hip-capture", "Capture native Qwen HIP stages against local reference fixtures").dependOn(&b.addInstallArtifact(qwen_capture_gpu, .{}).step);
+}
+
 pub fn captureQwen(b: *std.Build, target: std.Build.ResolvedTarget, e: Engine) *std.Build.Step.Compile {
     return b.addExecutable(.{ .name = "tf-qwen-hip-capture", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/lighton_hip/qwen_capture.zig"),

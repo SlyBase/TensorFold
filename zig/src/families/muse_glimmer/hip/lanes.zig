@@ -3,6 +3,8 @@ const std = @import("std");
 const lanes = @import("lanes");
 const serve = @import("hip_serve");
 const eng = @import("engine.zig");
+const vision = @import("muse_glimmer_hip_vision");
+const hip = @import("hip");
 
 const Engine = eng.Engine;
 const glue = serve.backend;
@@ -17,7 +19,13 @@ pub const Lane = struct {
     first_row: ?[]u16 = null,
     held: [0]u32 = .{},
     held_n: usize = 0,
+    /// The prompt's image rows from the tower [*, hidden] bf16 and each image's span; freed once prefilled.
+    vis: ?hip.DeviceBuffer = null,
+    spans: []vision.splice.Span = &.{},
 };
+
+/// The images a request may carry (the chunk copies' bound); the offer caps --vision's max_images to it.
+pub const max_images = 8;
 
 pub const Hip = struct {
     gpa: std.mem.Allocator,
@@ -27,6 +35,8 @@ pub const Hip = struct {
     /// Which cache slots a stream holds.
     taken: []bool,
     max_shared: usize = 0,
+    /// The image tower when served with --vision; a request with images is refused without it.
+    tower: ?*vision.Tower = null,
     const Shared = glue.Backend(Hip);
     pub const backend = Shared.backend;
 
@@ -57,6 +67,7 @@ pub const Hip = struct {
     }
 
     pub fn release(h: *Hip, lane: *Lane) void {
+        h.clearImages(lane);
         h.taken[lane.slot] = false;
         if (lane.first_row) |row| h.gpa.free(row);
         h.gpa.destroy(lane);
@@ -65,7 +76,7 @@ pub const Hip = struct {
     pub fn begin(h: *Hip, s: *lanes.Stream) !*Lane {
         const ids = s.prompt();
         if (ids.len == 0 or ids.len > h.e.window or s.max_new > h.e.window - ids.len) return error.PromptTooLong;
-        if (s.images.len > 0) return error.ImagesUnsupported;
+        if (s.images.len > 0 and h.tower == null) return error.MuseGlimmerTextOnly;
         const slot = std.mem.indexOfScalar(bool, h.taken, false) orelse return error.NoFreeLane;
         const lane = try h.gpa.create(Lane);
         errdefer h.gpa.destroy(lane);
@@ -75,7 +86,56 @@ pub const Hip = struct {
         errdefer _ = h.streams.ids.remove(s);
         try h.streams.map.put(h.gpa, s, lane);
         h.taken[slot] = true;
+        h.encodeImages(s, lane) catch |err| {
+            _ = h.streams.map.remove(s);
+            h.taken[slot] = false;
+            h.clearImages(lane);
+            return err;
+        };
         return lane;
+    }
+
+    /// The prompt's images through the tower into the lane's rows, on the engine's stream.
+    fn encodeImages(h: *Hip, s: *lanes.Stream, lane: *Lane) !void {
+        if (s.images.len == 0) return;
+        const t = h.tower orelse return error.MuseGlimmerTextOnly;
+        if (s.images.len > max_images) return error.TooManyImages;
+        const placed = try h.gpa.alloc(vision.splice.Placed, s.images.len);
+        defer h.gpa.free(placed);
+        for (s.images, placed) |im, *pl| pl.* = .{ .at = im.at, .tokens = im.tokens };
+        const spans = try h.gpa.alloc(vision.splice.Span, s.images.len);
+        lane.spans = spans;
+        _ = try vision.splice.plan(spans, placed, s.prompt(), t.c.image_token_id, std.math.maxInt(u32));
+        const last = spans[spans.len - 1];
+        const row_bytes: u64 = @as(u64, t.c.text_hidden_size) * 2;
+        lane.vis = try hip.DeviceBuffer.alloc(&h.e.driver, (@as(u64, last.src_row) + last.count) * row_bytes);
+        for (s.images, spans) |im, sp| {
+            if (t.tokensOf(im.gh, im.gw) != sp.count) return error.ImageRowsMismatch;
+            const got = try t.encode(im.pixels, im.gh, im.gw, lane.vis.?.base() + sp.src_row * row_bytes);
+            if (got != sp.count) return error.ImageRowsMismatch;
+        }
+    }
+
+    /// The lane's image rows go once the stream has drained the copies that read them.
+    fn clearImages(h: *Hip, lane: *Lane) void {
+        if (lane.vis) |*b| {
+            h.e.stream.synchronize() catch {};
+            b.free();
+        }
+        lane.vis = null;
+        h.gpa.free(lane.spans);
+        lane.spans = &.{};
+    }
+
+    /// The segment of prompt rows [from, to), with the copies of the image rows it holds.
+    fn segment(_: *Hip, lane: *Lane, prompt: []const u32, from: usize, to: usize, buf: []eng.Splice.Span) eng.Segment {
+        var seg: eng.Segment = .{ .slot = lane.slot, .tokens = prompt[from..to], .p0 = from };
+        const b = lane.vis orelse return seg;
+        var copies: [max_images]vision.splice.Copy = undefined;
+        const got = vision.splice.chunkCopies(&copies, lane.spans, @intCast(from), @intCast(to - from));
+        for (got, buf[0..got.len]) |cp, *span| span.* = .{ .at = cp.dst_row, .from = cp.src_row, .n = cp.count };
+        seg.splice = .{ .rows = b.base(), .spans = buf[0..got.len] };
+        return seg;
     }
 
     /// A chunk reaches at most the engine's chunk rows past `at`.
@@ -91,7 +151,8 @@ pub const Hip = struct {
     pub fn advance(h: *Hip, lane: *Lane, prompt: []const u32, from: usize, to: usize, cancel: *lanes.Stream) !void {
         if (cancel.isCancelled()) return error.Cancelled;
         if (from != lane.len or to <= from) return error.UnplannedPromptCut;
-        _ = try h.e.forward(&.{.{ .slot = lane.slot, .tokens = prompt[from..to], .p0 = from }}, true, 0);
+        var spans: [max_images]eng.Splice.Span = undefined;
+        _ = try h.e.forward(&.{h.segment(lane, prompt, from, to, &spans)}, true, 0);
         lane.len = to;
     }
 
@@ -104,11 +165,13 @@ pub const Hip = struct {
         if (cancel.isCancelled()) return error.Cancelled;
         if (from != lane.len or from >= prompt.len) return error.UnplannedPromptCut;
         var at = from;
+        var spans: [max_images]eng.Splice.Span = undefined;
         while (prompt.len - at > h.e.chunk) : (at += h.e.chunk) {
-            _ = try h.e.forward(&.{.{ .slot = lane.slot, .tokens = prompt[at .. at + h.e.chunk], .p0 = at }}, true, 0);
+            _ = try h.e.forward(&.{h.segment(lane, prompt, at, at + h.e.chunk, &spans)}, true, 0);
         }
-        const logits = (try h.e.forward(&.{.{ .slot = lane.slot, .tokens = prompt[at..], .p0 = at }}, true, 1)).?;
+        const logits = (try h.e.forward(&.{h.segment(lane, prompt, at, prompt.len, &spans)}, true, 1)).?;
         lane.len = prompt.len;
+        h.clearImages(lane);
         var token: [1]u32 = undefined;
         h.e.arena.reset();
         try h.e.drawer.draw(h.e.drawOps(), h.e.stream, .{ .ptr = logits, .kind = .bf16 }, &.{request}, &token, false);

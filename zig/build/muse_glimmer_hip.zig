@@ -20,6 +20,7 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
             .{ .name = "hip_serve", .module = serve },
             .{ .name = "muse_glimmer_kernels", .module = kernels },
             .{ .name = "muse_glimmer_config", .module = config },
+            .{ .name = "muse_glimmer_hip_vision", .module = @import("muse_glimmer_vision_hip.zig").module(b, target, optimize, hip) },
         },
     });
 }
