@@ -17,6 +17,7 @@ pub const entries = [_]Entry{
     .{ .group = .muse_glimmer_vision, .run = @import("contract_muse_glimmer_vision.zig").run },
     .{ .group = .qwen_vision, .run = @import("contract_qwen_vision.zig").run },
     .{ .group = .tfq6, .run = @import("contract_tfq6.zig").run },
+    .{ .group = .mg_attention, .run = @import("contract_mg_attn.zig").run },
 };
 
 comptime { // one entry a group, so `image <group>` never has to choose

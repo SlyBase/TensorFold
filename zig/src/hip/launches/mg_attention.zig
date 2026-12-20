@@ -1,0 +1,445 @@
+//! Muse Glimmer GQA-16 attention on gfx12 (muse_glimmer/attention.hip): 32 query heads over 2 KV heads at d 128.
+
+const std = @import("std");
+const caps = @import("../caps.zig");
+const kernels = @import("../kernels.zig");
+const Launcher = @import("../launches.zig").Launcher;
+const Module = @import("../module.zig").Module;
+const Function = @import("../module.zig").Function;
+const util = @import("util.zig");
+const S = util.S;
+const Args = util.Args;
+const Error = util.Error;
+const dim = util.dim;
+const invalid = util.invalid;
+
+pub const heads = 32;
+pub const kv_heads = 2;
+pub const d = 128;
+/// Keys a page: a K page is [64 keys][128 d] bf16, a V page d-major [128 d][64 keys] bf16.
+pub const page = 64;
+/// Bf16 elements of one page of one KV head, K or V.
+pub const page_elems = page * d;
+/// A q, gate or out row's least stride: head h at h * 128 bf16 (k and v rows: KV head h at h * 128).
+pub const q_width = heads * d;
+pub const kv_width = kv_heads * d;
+/// Rows a verify group holds at most: consecutive rows of one sequence.
+pub const group_rows = 16;
+const long_pos = 65536;
+
+/// attention.hpp's PrefillArgs: one sequence's rows at positions p0 .. p0 + rows - 1 over its page table.
+pub const PrefillArgs = extern struct {
+    q: u64,
+    kpool: u64,
+    vpool: u64,
+    kscale: u64 = 0,
+    vscale: u64 = 0,
+    table: u64,
+    gate: u64 = 0,
+    out: u64,
+    q_ld: c_int,
+    g_ld: c_int,
+    o_ld: c_int,
+    wrap: c_int,
+    count: c_uint,
+    rows: c_int,
+    p0: c_int,
+    window: c_int,
+    scale_log2: f32,
+    pad: c_int = 0,
+};
+
+/// A decode or verify row: its position and the row of `tables` its sequence's pages are in.
+pub const RowMeta = extern struct { pos: c_int, seq: c_int };
+
+/// A verify group: `rows` consecutive rows of one sequence from `first`, at most group_rows.
+pub const Group = extern struct { first: c_int, rows: c_int };
+
+/// attention.hpp's DecodeArgs, for decode and verify: partials of each row's chunks into part_o and part_ml.
+pub const DecodeArgs = extern struct {
+    q: u64,
+    kpool: u64,
+    vpool: u64,
+    kscale: u64 = 0,
+    vscale: u64 = 0,
+    tables: u64,
+    meta: u64,
+    groups: u64 = 0,
+    part_o: u64,
+    part_ml: u64,
+    q_ld: c_int,
+    table_ld: c_int,
+    wrap: c_int,
+    count: c_uint,
+    window: c_int,
+    max_chunks: c_int,
+    scale_log2: f32,
+    pad: c_int = 0,
+};
+
+/// attention.hpp's MergeArgs: each row's chunks in order, then out = o / l (x sigmoid(gate)).
+pub const MergeArgs = extern struct {
+    part_o: u64,
+    part_ml: u64,
+    meta: u64,
+    gate: u64 = 0,
+    out: u64,
+    g_ld: c_int,
+    o_ld: c_int,
+    window: c_int,
+    max_chunks: c_int,
+};
+
+/// attention.hpp's KvWriteArgs: row r's K and V at meta[r].pos into its sequence's page, V d-major.
+pub const KvWriteArgs = extern struct {
+    k: u64,
+    v: u64,
+    meta: u64,
+    tables: u64,
+    kpool: u64,
+    vpool: u64,
+    kscale: u64 = 0,
+    vscale: u64 = 0,
+    ld: c_int,
+    table_ld: c_int,
+    wrap: c_int,
+    count: c_uint,
+    rows: c_int,
+    pad: c_int = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(PrefillArgs) == 104);
+    std.debug.assert(@sizeOf(DecodeArgs) == 112);
+    std.debug.assert(@sizeOf(MergeArgs) == 56);
+    std.debug.assert(@sizeOf(KvWriteArgs) == 88);
+    std.debug.assert(@sizeOf(RowMeta) == 8 and @sizeOf(Group) == 8);
+    std.debug.assert(@offsetOf(PrefillArgs, "q_ld") == 64 and @offsetOf(PrefillArgs, "scale_log2") == 96);
+    std.debug.assert(@offsetOf(DecodeArgs, "q_ld") == 80 and @offsetOf(DecodeArgs, "scale_log2") == 104);
+    std.debug.assert(@offsetOf(KvWriteArgs, "ld") == 64 and @offsetOf(KvWriteArgs, "rows") == 80);
+}
+
+/// The five entry points; `served` is false off gfx12, whose bodies are empty, and every launch then refuses.
+pub const Kernels = struct {
+    prefill: Function,
+    decode: Function,
+    verify: Function,
+    merge: Function,
+    kv_write: Function,
+    served: bool,
+
+    pub fn load(m: Module) Error!Kernels {
+        return .{
+            .prefill = try m.function("tf_mg_attn_prefill_bf16"),
+            .decode = try m.function("tf_mg_attn_decode_bf16"),
+            .verify = try m.function("tf_mg_attn_verify_bf16"),
+            .merge = try m.function("tf_mg_attn_merge"),
+            .kv_write = try m.function("tf_mg_kv_write_bf16"),
+            .served = if (caps.Caps.of(kernels.arch)) |c| c.matrix == .wmma12 else false,
+        };
+    }
+};
+
+/// Pools [2 KV heads][count][page] for K and V; p's page is table[p / 64], in a ring table[(p / 64) % wrap].
+pub const Pool = struct { k: u64, v: u64, count: u32, wrap: u32 = 0 };
+
+/// The keys a row at `pos` sees: from rowLo(pos, window) to pos (window 0: every key from 0).
+pub fn rowLo(pos: u32, window: u32) u32 {
+    return if (window > 0 and pos + 1 > window) pos + 1 - window else 0;
+}
+
+/// A row's chunk: 1,024 keys on full layers from position 65,536, else 256.
+pub fn chunkKeys(pos: u32, window: u32) u32 {
+    return if (window == 0 and pos >= long_pos) 1024 else 256;
+}
+
+/// The keys a verify block covers: a whole number of chunks.
+pub fn superKeys(window: u32) u32 {
+    return if (window == 0) 1024 else 256;
+}
+
+/// The chunks a row at `pos` splits into, each at fixed absolute positions.
+pub fn rowChunks(pos: u32, window: u32) u32 {
+    const c = chunkKeys(pos, window);
+    return pos / c - rowLo(pos, window) / c + 1;
+}
+
+/// The workspace's chunk stride: the most chunks of any row; decode, verify and merge take the same value.
+pub fn maxChunks(meta: []const RowMeta, window: u32) u32 {
+    var most: u32 = 0;
+    for (meta) |m| most = @max(most, rowChunks(@intCast(m.pos), window));
+    return most;
+}
+
+/// part_o's bytes: [rows][32][max_chunks][128] f32.
+pub fn partOBytes(rows: usize, max_chunks: usize) usize {
+    return rows * heads * max_chunks * d * 4;
+}
+
+/// part_ml's bytes: [rows][32][max_chunks][2] f32 (the max times scale_log2, then the sum).
+pub fn partMlBytes(rows: usize, max_chunks: usize) usize {
+    return rows * heads * max_chunks * 2 * 4;
+}
+
+/// Verify's grid x: one more than the most super-chunks any row spans.
+pub fn verifySupers(meta: []const RowMeta, window: u32) u32 {
+    const sk = superKeys(window);
+    var most: u32 = 0;
+    for (meta) |m| {
+        const p: u32 = @intCast(m.pos);
+        most = @max(most, p / sk - rowLo(p, window) / sk + 1);
+    }
+    return most + 1;
+}
+
+/// Splits rows into verify groups (consecutive rows of one sequence, at most 16 each) and returns how many.
+pub fn buildGroups(meta: []const RowMeta, out: []Group) error{NoSpaceLeft}!usize {
+    var n: usize = 0;
+    var r: usize = 0;
+    while (r < meta.len) {
+        var k: usize = 1;
+        while (r + k < meta.len and k < group_rows and meta[r + k].seq == meta[r].seq and
+            meta[r + k].pos == meta[r + k - 1].pos + 1) k += 1;
+        if (n == out.len) return error.NoSpaceLeft;
+        out[n] = .{ .first = @intCast(r), .rows = @intCast(k) };
+        n += 1;
+        r += k;
+    }
+    return n;
+}
+
+/// Ring pages a launch needs when its rows span `rows` consecutive positions: every visible key on its own page.
+pub fn ringPages(window: u32, rows: u32) u32 {
+    return (window + rows - 2) / page + 2;
+}
+
+/// Softmax scale times log2(e) in fp32, as the kernels take it.
+pub fn scaleLog2(scale: f32) f32 {
+    return scale * @as(f32, std.math.log2e);
+}
+
+fn aligned(p: u64, by: u64) bool {
+    return p != 0 and p % by == 0;
+}
+
+fn rowsOk(p: u64, ld: u32, width: u32) bool {
+    return aligned(p, 16) and ld >= width and ld % 8 == 0 and ld <= std.math.maxInt(c_int);
+}
+
+fn poolOk(pool: Pool, window: u32, rows: u32) bool {
+    if (!aligned(pool.k, 16) or !aligned(pool.v, 16) or pool.count == 0) return false;
+    if (@as(u64, pool.count) * kv_heads * page_elems > std.math.maxInt(i64) / 2) return false;
+    return pool.wrap == 0 or (window > 0 and pool.wrap >= ringPages(window, rows) and pool.wrap <= std.math.maxInt(c_int));
+}
+
+/// A prompt chunk of one sequence: q rows at positions p0 .. p0 + rows - 1, out = attention (x sigmoid(gate)).
+pub const Chunk = struct {
+    q: u64,
+    gate: u64 = 0,
+    out: u64,
+    q_ld: u32 = q_width,
+    g_ld: u32 = q_width,
+    o_ld: u32 = q_width,
+    table: u64,
+    rows: u32,
+    p0: u32,
+    window: u32 = 0,
+};
+
+fn chunkOk(pool: Pool, c: Chunk) bool {
+    if (c.rows == 0 or @as(u64, c.p0) + c.rows > std.math.maxInt(c_int) or c.window > std.math.maxInt(c_int)) return false;
+    if (!rowsOk(c.q, c.q_ld, q_width) or !rowsOk(c.out, c.o_ld, q_width) or c.table == 0 or c.table % 4 != 0) return false;
+    if (c.gate != 0 and !rowsOk(c.gate, c.g_ld, q_width)) return false;
+    return poolOk(pool, c.window, c.rows);
+}
+
+/// Prefill of one sequence's chunk with its keys already in the pool: grid (ceil(rows / 8), 2), 256 threads.
+pub fn prefill(l: *const Launcher, pool: Pool, c: Chunk, scale: f32, s: S) Error!void {
+    if (!l.mg_attention.served or !chunkOk(pool, c)) return invalid("mg_attention prefill");
+    try prefillWith(l, l.mg_attention.prefill, pool, c, scale, s);
+}
+
+/// `prefill` on another kernel of the same ABI (the contract's planted controls).
+pub fn prefillWith(l: *const Launcher, f: Function, pool: Pool, c: Chunk, scale: f32, s: S) Error!void {
+    if (!chunkOk(pool, c)) return invalid("mg_attention prefill");
+    var a: Args = .{};
+    try a.add(PrefillArgs{
+        .q = c.q,
+        .kpool = pool.k,
+        .vpool = pool.v,
+        .table = c.table,
+        .gate = c.gate,
+        .out = c.out,
+        .q_ld = @intCast(c.q_ld),
+        .g_ld = @intCast(c.g_ld),
+        .o_ld = @intCast(c.o_ld),
+        .wrap = @intCast(pool.wrap),
+        .count = pool.count,
+        .rows = @intCast(c.rows),
+        .p0 = @intCast(c.p0),
+        .window = @intCast(c.window),
+        .scale_log2 = scaleLog2(scale),
+    });
+    try l.go(f, dim(util.cdiv(c.rows, 8), kv_heads, 1), dim(256, 1, 1), 0, s, &a);
+}
+
+/// Decode or verify rows: meta [rows] on the device, `tables` [seqs][table_ld] u32, partials into part_o and part_ml.
+pub const Rows = struct {
+    q: u64,
+    q_ld: u32 = q_width,
+    meta: u64,
+    tables: u64,
+    table_ld: u32,
+    rows: u32,
+    window: u32 = 0,
+    max_chunks: u32,
+    part_o: u64,
+    part_ml: u64,
+};
+
+fn decodeOk(pool: Pool, r: Rows, span: u32) bool {
+    if (r.rows == 0 or r.rows > 65535 or r.max_chunks == 0 or r.max_chunks > std.math.maxInt(c_int)) return false;
+    if (r.window > std.math.maxInt(c_int) or r.table_ld == 0 or r.table_ld > std.math.maxInt(c_int)) return false;
+    if (!rowsOk(r.q, r.q_ld, q_width) or !aligned(r.meta, 8) or !aligned(r.tables, 4)) return false;
+    return aligned(r.part_o, 32) and aligned(r.part_ml, 8) and poolOk(pool, r.window, span);
+}
+
+fn decodeArgs(pool: Pool, r: Rows, groups: u64, scale: f32) DecodeArgs {
+    return .{
+        .q = r.q,
+        .kpool = pool.k,
+        .vpool = pool.v,
+        .tables = r.tables,
+        .meta = r.meta,
+        .groups = groups,
+        .part_o = r.part_o,
+        .part_ml = r.part_ml,
+        .q_ld = @intCast(r.q_ld),
+        .table_ld = @intCast(r.table_ld),
+        .wrap = @intCast(pool.wrap),
+        .count = pool.count,
+        .window = @intCast(r.window),
+        .max_chunks = @intCast(r.max_chunks),
+        .scale_log2 = scaleLog2(scale),
+    };
+}
+
+/// Each row's chunks straight from the pages: grid (ceil(max_chunks / 4), 2, rows), 128 threads; then `merge`.
+pub fn decode(l: *const Launcher, pool: Pool, r: Rows, scale: f32, s: S) Error!void {
+    if (!l.mg_attention.served) return invalid("mg_attention decode");
+    try decodeWith(l, l.mg_attention.decode, pool, r, scale, s);
+}
+
+/// `decode` on another kernel of the same ABI.
+pub fn decodeWith(l: *const Launcher, f: Function, pool: Pool, r: Rows, scale: f32, s: S) Error!void {
+    if (!decodeOk(pool, r, 1)) return invalid("mg_attention decode");
+    var a: Args = .{};
+    try a.add(decodeArgs(pool, r, 0, scale));
+    try l.go(f, dim(util.cdiv(r.max_chunks, 4), kv_heads, r.rows), dim(128, 1, 1), 0, s, &a);
+}
+
+/// Groups of draft rows (buildGroups) on one read of their keys: grid (supers, 2, groups), 512 threads; then `merge`.
+pub fn verify(l: *const Launcher, pool: Pool, r: Rows, groups: u64, group_count: u32, supers: u32, scale: f32, s: S) Error!void {
+    if (!l.mg_attention.served) return invalid("mg_attention verify");
+    try verifyWith(l, l.mg_attention.verify, pool, r, groups, group_count, supers, scale, s);
+}
+
+/// `verify` on another kernel of the same ABI; `supers` is verifySupers of the rows.
+pub fn verifyWith(l: *const Launcher, f: Function, pool: Pool, r: Rows, groups: u64, group_count: u32, supers: u32, scale: f32, s: S) Error!void {
+    if (!decodeOk(pool, r, group_rows) or !aligned(groups, 8) or group_count == 0 or group_count > r.rows or group_count > 65535)
+        return invalid("mg_attention verify");
+    if (supers < 2 or supers > std.math.maxInt(c_int)) return invalid("mg_attention verify");
+    var a: Args = .{};
+    try a.add(decodeArgs(pool, r, groups, scale));
+    try l.go(f, dim(supers, kv_heads, group_count), dim(512, 1, 1), 0, s, &a);
+}
+
+/// The rows' partials merged in chunk order: out [rows][o_ld] bf16 (x sigmoid(gate)); grid (32, rows), 512 threads.
+pub const Merge = struct { gate: u64 = 0, g_ld: u32 = q_width, out: u64, o_ld: u32 = q_width };
+
+pub fn merge(l: *const Launcher, r: Rows, m: Merge, s: S) Error!void {
+    if (!l.mg_attention.served) return invalid("mg_attention merge");
+    try mergeWith(l, l.mg_attention.merge, r, m, s);
+}
+
+/// `merge` on another kernel of the same ABI.
+pub fn mergeWith(l: *const Launcher, f: Function, r: Rows, m: Merge, s: S) Error!void {
+    if (r.rows == 0 or r.rows > 65535 or r.max_chunks == 0 or r.max_chunks > std.math.maxInt(c_int)) return invalid("mg_attention merge");
+    if (!aligned(r.part_o, 32) or !aligned(r.part_ml, 8) or !aligned(r.meta, 8) or r.window > std.math.maxInt(c_int)) return invalid("mg_attention merge");
+    if (!rowsOk(m.out, m.o_ld, q_width) or (m.gate != 0 and !rowsOk(m.gate, m.g_ld, q_width))) return invalid("mg_attention merge");
+    var a: Args = .{};
+    try a.add(MergeArgs{
+        .part_o = r.part_o,
+        .part_ml = r.part_ml,
+        .meta = r.meta,
+        .gate = m.gate,
+        .out = m.out,
+        .g_ld = @intCast(m.g_ld),
+        .o_ld = @intCast(m.o_ld),
+        .window = @intCast(r.window),
+        .max_chunks = @intCast(r.max_chunks),
+    });
+    try l.go(f, dim(heads, r.rows, 1), dim(512, 1, 1), 0, s, &a);
+}
+
+/// New rows' keys and values [rows][ld] bf16 into their pages: grid ceil(rows * 32 / 256), 256 threads.
+pub const Write = struct { k: u64, v: u64, ld: u32 = kv_width, meta: u64, tables: u64, table_ld: u32, rows: u32 };
+
+pub fn kvWrite(l: *const Launcher, pool: Pool, w: Write, s: S) Error!void {
+    if (!l.mg_attention.served) return invalid("mg_attention kv_write");
+    try kvWriteWith(l, l.mg_attention.kv_write, pool, w, s);
+}
+
+/// `kvWrite` on another kernel of the same ABI.
+pub fn kvWriteWith(l: *const Launcher, f: Function, pool: Pool, w: Write, s: S) Error!void {
+    if (w.rows == 0 or w.rows > std.math.maxInt(c_int) / 32 or w.table_ld == 0 or w.table_ld > std.math.maxInt(c_int)) return invalid("mg_attention kv_write");
+    if (!rowsOk(w.k, w.ld, kv_width) or !rowsOk(w.v, w.ld, kv_width) or !aligned(w.meta, 8) or !aligned(w.tables, 4)) return invalid("mg_attention kv_write");
+    if (!aligned(pool.k, 16) or !aligned(pool.v, 16) or pool.count == 0 or pool.wrap > std.math.maxInt(c_int)) return invalid("mg_attention kv_write");
+    var a: Args = .{};
+    try a.add(KvWriteArgs{
+        .k = w.k,
+        .v = w.v,
+        .meta = w.meta,
+        .tables = w.tables,
+        .kpool = pool.k,
+        .vpool = pool.v,
+        .ld = @intCast(w.ld),
+        .table_ld = @intCast(w.table_ld),
+        .wrap = @intCast(pool.wrap),
+        .count = pool.count,
+        .rows = @intCast(w.rows),
+    });
+    try l.go(f, dim(util.cdiv(@as(usize, w.rows) * 32, 256), 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
+test "mg attention chunks: 256 keys at fixed positions, 1,024 on full layers from 64K" {
+    try std.testing.expectEqual(@as(u32, 1), rowChunks(0, 0));
+    try std.testing.expectEqual(@as(u32, 12), rowChunks(2999, 0));
+    try std.testing.expectEqual(@as(u32, 65), rowChunks(65536, 0));
+    try std.testing.expectEqual(@as(u32, 9), rowChunks(5000, 2048));
+    try std.testing.expectEqual(@as(u32, 3), rowLo(2050, 2048));
+    const meta = [_]RowMeta{ .{ .pos = 65530, .seq = 0 }, .{ .pos = 65545, .seq = 0 } };
+    try std.testing.expectEqual(@as(u32, 256), maxChunks(&meta, 0));
+    try std.testing.expectEqual(@as(u32, 66), verifySupers(&meta, 0));
+}
+
+test "mg attention groups: consecutive rows of one sequence, at most 16" {
+    var meta: [40]RowMeta = undefined;
+    for (&meta, 0..) |*m, i| m.* = .{ .pos = @intCast(100 + i), .seq = if (i < 20) 0 else if (i < 21) 1 else 2 };
+    var out: [8]Group = undefined;
+    const n = try buildGroups(&meta, &out);
+    try std.testing.expectEqual(@as(usize, 5), n);
+    try std.testing.expectEqual(Group{ .first = 0, .rows = 16 }, out[0]);
+    try std.testing.expectEqual(Group{ .first = 16, .rows = 4 }, out[1]);
+    try std.testing.expectEqual(Group{ .first = 20, .rows = 1 }, out[2]);
+    try std.testing.expectEqual(Group{ .first = 21, .rows = 16 }, out[3]);
+    try std.testing.expectEqual(Group{ .first = 37, .rows = 3 }, out[4]);
+    try std.testing.expectError(error.NoSpaceLeft, buildGroups(&meta, out[0..2]));
+}
+
+test "mg attention workspace and ring sizes" {
+    try std.testing.expectEqual(@as(usize, 16 * 32 * 12 * 128 * 4), partOBytes(16, 12));
+    try std.testing.expectEqual(@as(usize, 16 * 32 * 12 * 2 * 4), partMlBytes(16, 12));
+    try std.testing.expectEqual(@as(u32, 33), ringPages(2048, 1));
+    try std.testing.expectEqual(@as(u32, 34), ringPages(2048, 16));
+}

@@ -17,6 +17,11 @@ pub fn ops(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
 }
 
+/// The family's kernel groups after the shared ones, in zig/src/hip/kernels.zig's Group order.
+pub fn groups(comptime Source: type) [3]Source {
+    return .{ .{ .path = "muse_glimmer/text.hip", .strict = true }, .{ .path = "muse_glimmer/vision.hip", .strict = true }, .{ .path = "muse_glimmer/attention.hip" } };
+}
+
 /// The family module, its kernels the `muse_glimmer` group of `hip.kernels` and its config shared with CUDA.
 pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, hip: *Module, core: *Module, lanes: *Module, api: *Module, serve: *Module) *Module {
     const config = b.createModule(.{ .root_source_file = b.path("zig/src/families/muse_glimmer/cuda_q/config.zig"), .target = target, .optimize = optimize });

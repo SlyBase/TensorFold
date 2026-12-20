@@ -51,6 +51,7 @@ pub const nvfp4 = @import("launches/nvfp4.zig");
 pub const nvfp4_wmma = @import("launches/nvfp4_wmma.zig");
 pub const fp8 = @import("launches/fp8.zig");
 pub const tfq6 = @import("launches/tfq6.zig");
+pub const mg_attention = @import("launches/mg_attention.zig");
 pub const registry = @import("core").registry;
 pub const collective = @import("collective.zig");
 pub const moe = @import("moe.zig");

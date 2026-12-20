@@ -414,3 +414,58 @@ extern "C" __global__ __launch_bounds__(256, 2) void tf_ctl_tfq6_moe_down_a8_bm8
 extern "C" __global__ void __launch_bounds__(32) tf_ctl_dense_dec1_fold64(tf::rocm::Affine a) {
     tf::rocm::dense_decode_wave_impl<tf::rocm::DotBF16, 1, true>(a);
 }
+
+// Muse Glimmer attention's controls: each turns on one of muse_glimmer/attention.hpp's Exact faults.
+#include "muse_glimmer/attention.hpp"
+
+struct TfCtlMgKeepV : mg_attn::Exact {
+    static constexpr bool keep_masked_v = true;
+};
+struct TfCtlMgDropTile : mg_attn::Exact {
+    static constexpr bool drop_last_tile = true;
+};
+struct TfCtlMgMergeDrop : mg_attn::Exact {
+    static constexpr bool merge_drop_last = true;
+};
+struct TfCtlMgPlainV : mg_attn::Exact {
+    static constexpr bool kv_plain_v = true;
+};
+
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_keep_masked_v(
+    mg_attn::PrefillArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_attn::prefill<TfCtlMgKeepV, false>(a);
+#endif
+}
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_drop_last_tile(
+    mg_attn::PrefillArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_attn::prefill<TfCtlMgDropTile, false>(a);
+#endif
+}
+extern "C" __global__ __launch_bounds__(128) void tf_ctl_mg_decode_keep_masked_v(mg_attn::DecodeArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_attn::decode<TfCtlMgKeepV, false>(a);
+#endif
+}
+extern "C" __global__ __launch_bounds__(128) void tf_ctl_mg_decode_drop_last_tile(mg_attn::DecodeArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_attn::decode<TfCtlMgDropTile, false>(a);
+#endif
+}
+extern "C" __global__ __launch_bounds__(512) void tf_ctl_mg_verify_keep_masked_v(mg_attn::DecodeArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_attn::verify<TfCtlMgKeepV, false>(a);
+#endif
+}
+extern "C" __global__ __launch_bounds__(512) void tf_ctl_mg_verify_drop_last_tile(mg_attn::DecodeArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_attn::verify<TfCtlMgDropTile, false>(a);
+#endif
+}
+extern "C" __global__ __launch_bounds__(512) void tf_ctl_mg_merge_drop_last(mg_attn::MergeArgs a) {
+    mg_attn::merge<TfCtlMgMergeDrop>(a);
+}
+extern "C" __global__ __launch_bounds__(256) void tf_ctl_mg_kv_write_plain_v(mg_attn::KvWriteArgs a) {
+    mg_attn::kv_write<TfCtlMgPlainV>(a);
+}

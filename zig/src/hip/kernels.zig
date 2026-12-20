@@ -34,6 +34,7 @@ pub const Group = enum {
     affine_pair,
     muse_glimmer,
     muse_glimmer_vision,
+    mg_attention,
 };
 pub const group_count = @typeInfo(Group).@"enum".field_names.len;
 

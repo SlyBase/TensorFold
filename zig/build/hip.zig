@@ -521,9 +521,7 @@ const groups = [_]Source{
     .{ .path = "inkling2/norms.hip", .strict = true },
     .{ .path = "deepseek_v41/route.hip", .strict = true },
     .{ .path = "tiles/affine_pair.hip" },
-    .{ .path = "muse_glimmer/text.hip", .strict = true },
-    .{ .path = "muse_glimmer/vision.hip", .strict = true },
-};
+} ++ @import("muse_glimmer_hip.zig").groups(Source);
 /// What the group sources include, so an edit to one rebuilds them: every .hpp under the kernels root.
 const headers = @import("hip_headers.zig");
 /// The flags of the kernels' first build: no contraction, wave32 on RDNA, C++20.

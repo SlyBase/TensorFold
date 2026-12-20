@@ -58,6 +58,7 @@ pub const draft = @import("launches/draft.zig");
 pub const exl3 = @import("launches/exl3.zig");
 pub const dsv41 = @import("launches/dsv41.zig");
 pub const tfq6 = @import("launches/tfq6.zig");
+pub const mg_attention = @import("launches/mg_attention.zig");
 
 pub const ConvArgs = conv.ConvArgs;
 pub const PlanArgs = plan.PlanArgs;
@@ -146,6 +147,8 @@ pub const Launcher = struct {
     dsv41: dsv41.Fns,
     /// TFQ v6 wave32 A8 Hadamard MoE kernels (quant/tfq6_moe.hip).
     tfq6: tfq6.Fns,
+    /// Muse Glimmer's gfx12 GQA-16 attention (muse_glimmer/attention.hip).
+    mg_attention: mg_attention.Kernels,
 
     const PlanFns = struct {
         kv_write: Function,
@@ -402,6 +405,7 @@ pub const Launcher = struct {
         const chip = caps.Caps.of(kernels.arch) orelse return error.Invalid;
         l.tfq6 = try tfq6.Fns.load(l.mods[@backingInt(kernels.Group.tfq6)]);
         l.tfq6.configureWmma(chip, choices.products.matrix != .off);
+        l.mg_attention = try mg_attention.Kernels.load(l.mods[@backingInt(kernels.Group.mg_attention)]);
         const tiles = l.mods[@backingInt(kernels.Group.affine_tiles)];
         const dot2 = l.mods[@backingInt(kernels.Group.affine_dot2)];
         l.affine = try affine.Kernels.load(tiles, dot2, chip, choices.products);
