@@ -965,6 +965,20 @@ fused, the softmax and shares in descending source order and the device's `expf`
 serial chain, the butterfly reversed, the residual rounded to bf16 before its norm, the partial left out, x * inv
 rounded before the weight and query 0's norm skipped; and each kernel with its eps fixed at 1e-6.
 
+HIP checks Muse Glimmer 1.5's text kernels (`muse_glimmer/text.hip`, `contract_muse_glimmer*.zig`, records in
+`hip_records_muse_glimmer.zig`; `tf-hip-kernel-contract image muse_glimmer`) through the family's own launchers
+(`families/muse_glimmer/hip/ops.zig`) against float64 references that decode e2m1 (low nibble first) and E4M3 from their
+bits. The norms are the NVFP4 embedding's weightless RMS (level x scale exact, the f32 global's product, one bf16
+round), RMS with an f32 weight and without, and the sublayer tail r = bf16(rms(o) pw), h = bf16(h + r), x = rms(h) nw,
+whose bound lets r's rounding flip with its fp32 error and carries that into h and x. The projections run on the gfx12
+NVFP4 WMMA kernels (`nvfp4_wmma`, their own contract). QK covers the sliding layers (RoPE at positions past the 4,096-slot ring's end) and the global
+NoPE layers, writing K and V into caches whose untouched slots hold a finite pattern. Attend and the gated combine run
+as one operator over the windowed or global cache with the engine's split plan, and the combine alone takes synthetic
+partials [row][32][splits][130] with empty splits; the head's softcap runs in place. Gate 4 replays the sums: q
+= 0 with cancelling integer values for attention, unit-weight integer partials for the combine, and fp16-overflowing
+squares for the norms (the tail with pw = 0 so its second sum carries it). Two controls go red at `shapes`: the
+sliding window a key short, and the combine told one split fewer.
+
 XPU checks Inkling 2's attention on the Arc Pro B70 at Mini's 24 query and 8 key heads, as the named baselines
 XPU-ATT-QK, -SOFTMAX, -PV, -FOLD-256, -FOLD-128 and -MERGE (kernels in `zig/kernels/xpu/inkling2/`, launch plan in
 `families/inkling2/xpu_attention.zig`, registrations in `contract_inkling2_{rows,prep,fill}.zig`, records in

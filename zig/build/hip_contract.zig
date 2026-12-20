@@ -377,6 +377,7 @@ fn runner(
             .{ .name = "core", .module = core_mod },
             .{ .name = "hip_controls", .module = ctl },
             .{ .name = "glm_ocr_ops", .module = ocr_ops },
+            .{ .name = "muse_glimmer_ops", .module = @import("muse_glimmer_hip.zig").ops(b, target, optimize, hip_mod) },
             .{ .name = "lighton_ocr", .module = lighton_mod },
             .{ .name = "inkling2_hip", .module = inkling2(b, target, optimize, hip_mod, fam) },
             .{ .name = "inkling2_loop_hip", .module = inkling2Loop(b, target, optimize, hip_mod, fam) },

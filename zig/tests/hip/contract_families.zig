@@ -13,6 +13,7 @@ pub const entries = [_]Entry{
     .{ .group = .inkling2_norms, .run = @import("contract_inkling2_norms.zig").run },
     .{ .group = .joint_schema, .run = @import("contract_joint_schema.zig").run },
     .{ .group = .lighton_ocr, .run = @import("contract_lighton.zig").run },
+    .{ .group = .muse_glimmer, .run = @import("contract_muse_glimmer.zig").run },
     .{ .group = .muse_glimmer_vision, .run = @import("contract_muse_glimmer_vision.zig").run },
     .{ .group = .qwen_vision, .run = @import("contract_qwen_vision.zig").run },
     .{ .group = .tfq6, .run = @import("contract_tfq6.zig").run },
