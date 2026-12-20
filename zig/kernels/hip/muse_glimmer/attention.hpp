@@ -124,8 +124,19 @@ __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8], 
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
         bf16x8 pf;
-        if constexpr (SF::on) pf = pack8(s[b] * sf.v(b));
-        else pf = pack8(s[b]);
+        if constexpr (SF::on) {
+            f32x8 pv = s[b] * sf.v(b);
+            if constexpr (PART) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int key = k0 + 16 * b + 8 * hi + i;
+                    if (key < lo || key > P) pv[i] = 0.f;  // an unwritten key's scale may be NaN
+                }
+            }
+            pf = pack8(pv);
+        } else {
+            pf = pack8(s[b]);
+        }
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             bf16x8 v = vf(b, j);
