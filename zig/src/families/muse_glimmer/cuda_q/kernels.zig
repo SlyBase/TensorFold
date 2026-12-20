@@ -219,6 +219,7 @@ pub const W4a4 = struct {
     gemm2_narrow: Function,
     gemm_swiglu_decode: Function,
     gemm2_swiglu: Function,
+    add_rms_quant2: Function,
 
     /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
     pub const Scales = enum { static, token };
@@ -260,6 +261,7 @@ pub const W4a4 = struct {
             .gemm2_narrow = try mod.function("tf_mg4_gemm2_narrow"),
             .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
             .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"),
+            .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
         };
         try q.gemm.allowDynamicShared(smem);
         try q.gemm_narrow.allowDynamicShared(smem_narrow);
@@ -304,7 +306,24 @@ pub const W4a4 = struct {
     /// y [rows, inter] = swiglu(gate x, up x) on two-term rows, tf_swiglu_rows' epilogue; codes, sf: rows to 128 x k.
     pub fn gateUp2(q: *const W4a4, s: Stream, x: u64, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
         try q.quantize2(s, x, gate.k, gate.k, rows, codes, sf, inv);
+        try gateUp2Rows(q, s, gate, up, y, codes, sf, inv, rows);
+    }
+
+    /// gateUp2 on rows already quantized (addRmsQuant2): the GEMM alone.
+    pub fn gateUp2Rows(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
         try product(s, q.gemm2_swiglu, smem2, 128, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows);
+    }
+
+    /// norms.addRmsH (f32 weights) and quantize2 of its output in one launch, the same bytes; y stored unless null.
+    pub fn addRmsQuant2(q: *const W4a4, s: Stream, x: u64, r: u64, w: u64, h: u64, y: ?u64, rows: usize, width: usize, eps: f32, codes: u64, sf: u64, inv: u64) !void {
+        if (width % 64 != 0 or width > 8192) return error.RowShape;
+        if (rows == 0) return;
+        var a: Args = .{};
+        for ([_]u64{ x, r, w, h, y orelse 0 }) |v| a.add(v);
+        a.add(int(width));
+        a.add(eps);
+        for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+        try goDep(q.add_rms_quant2, s, .{ rows, 1, 1 }, 256, 0, &a, true);
     }
 
     /// x [rows, k] bf16 to NVFP4 codes and e4m3 scales in the GEMMs' 128-row tiles, and (token) fp32 inv [rows].

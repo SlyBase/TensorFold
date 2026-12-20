@@ -8,6 +8,7 @@
 #include "common/l2_policy.cuh"
 #include "common/qmm_frag.cuh"
 #include "common/act.cuh"
+#include "norms_tail.cuh"
 
 namespace tf_mg4 {
 
@@ -398,6 +399,99 @@ extern "C" __global__ void __launch_bounds__(256)
         tf_mg4::put(codes, scales, row, at, 2 * K, w, sf);
         sf = tf_mg4::block4f<false>(f, g, w);
         tf_mg4::put(codes, scales, row, at + 4, 2 * K, w, sf);
+    }
+}
+
+// tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2 in one launch, their bytes (h, codes, scales, inv; y if not null).
+extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
+    tf_mg4_add_rms_quant2(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ r,
+                          const float* __restrict__ w, __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ y,
+                          int width, float eps, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                          float* __restrict__ inv) {
+    constexpr int NT = tf_rms_tail::NT, MOST = tf_rms_tail::MOST;
+    tf_common::pdl_wait();  // the previous kernel's rows first
+    tf_common::pdl_launch();
+    const int row = blockIdx.x;
+    const int64_t at = static_cast<int64_t>(row) * width;
+    const int chunks = width / 8;
+    float v[MOST][8], wv[MOST][8];
+    uint4 xp[MOST], rp[MOST];
+#pragma unroll
+    for (int j = 0; j < MOST; ++j) {  // every load issued before any is used
+        const int c = threadIdx.x + j * NT;
+        if (c < chunks) {
+            xp[j] = reinterpret_cast<const uint4*>(x + at)[c];
+            rp[j] = reinterpret_cast<const uint4*>(r + at)[c];
+            const float4 a = reinterpret_cast<const float4*>(w + 8 * c)[0];
+            const float4 b = reinterpret_cast<const float4*>(w + 8 * c)[1];
+            wv[j][0] = a.x, wv[j][1] = a.y, wv[j][2] = a.z, wv[j][3] = a.w;
+            wv[j][4] = b.x, wv[j][5] = b.y, wv[j][6] = b.z, wv[j][7] = b.w;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < MOST; ++j) {
+        const int c = threadIdx.x + j * NT;
+        if (c < chunks) {
+            float rv[8];
+            tf_common::unpack8(xp[j], v[j]);
+            tf_common::unpack8(rp[j], rv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) v[j][i] = __fadd_rn(v[j][i], rv[i]);
+            const uint4 hp = tf_common::pack8(v[j]);
+            reinterpret_cast<uint4*>(h + at)[c] = hp;
+            tf_common::unpack8(hp, v[j]);  // the norm reads h as stored
+        }
+    }
+    float part = 0.f;
+#pragma unroll
+    for (int j = 0; j < MOST; ++j)
+        if (threadIdx.x + j * NT < chunks)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) part = __fmaf_rn(v[j][i], v[j][i], part);
+    const float rs = tf_rms_tail::inv_rms<true>(part, width, eps);
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < MOST; ++j) {
+        const int c = threadIdx.x + j * NT;
+        float o[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[i] = __fmul_rn(__fmul_rn(v[j][i], rs), wv[j][i]);
+        const uint4 yp = tf_common::pack8(o);
+        if (c < chunks) {
+            if (y != nullptr) reinterpret_cast<uint4*>(y + at)[c] = yp;
+            tf_common::unpack8(yp, v[j]);  // the quantizer reads y as stored
+#pragma unroll
+            for (int i = 0; i < 8; ++i) amax = tf_mg4::max_nan(amax, fabsf(v[j][i]));
+        }
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) amax = tf_mg4::max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    __shared__ float red[NT / 32];
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = amax;
+    __syncthreads();
+    amax = red[0];
+#pragma unroll
+    for (int k = 1; k < NT / 32; ++k) amax = tf_mg4::max_nan(amax, red[k]);
+    const float g = 2688.0f / fmaxf(amax, 1e-12f);
+    if (threadIdx.x == 0) inv[row] = 1.0f / g;
+    // a 16-input block is chunks 2b and 2b + 1: this lane's and its odd neighbour's, at the same j
+#pragma unroll
+    for (int j = 0; j < MOST; ++j) {
+        const int c = threadIdx.x + j * NT;
+        float f[16];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            f[i] = v[j][i];
+            f[8 + i] = __shfl_xor_sync(0xffffffffu, v[j][i], 1);
+        }
+        if (c < chunks && (c & 1) == 0) {
+            const int blk = c / 2, at2 = (blk >> 2) * 8 + (blk & 3);
+            uint2 q;
+            uint32_t sf = tf_mg4::block4f<true>(f, g, q);
+            tf_mg4::put(codes, scales, row, at2, 2 * width, q, sf);
+            sf = tf_mg4::block4f<false>(f, g, q);
+            tf_mg4::put(codes, scales, row, at2 + 4, 2 * width, q, sf);
+        }
     }
 }
 

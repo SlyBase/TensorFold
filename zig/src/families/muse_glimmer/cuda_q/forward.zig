@@ -380,14 +380,17 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
         try p.attnProject(l.o, false, x.y, x.o, rows);
         try k.norms.rms(s, x.o, .bf16, l.post_attn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
-        try k.norms.addRmsH(s, x.r, x.h, l.pre_ffn_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
+        // TF_MG_MLP4=two: the pre-FFN norm hands gate|up its two-term rows directly (addRmsQuant2, the same bytes)
+        const two = if (prompt and k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
+        if (two != null) {
+            try k.w4a4.?.addRmsQuant2(s, x.r, x.h, l.pre_ffn_norm, x.h, null, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+        } else try k.norms.addRmsH(s, x.r, x.h, l.pre_ffn_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
 
         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
         const w4a4 = if (mlp4) mlpW4a4(l) else null;
-        const two = if (prompt and k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
         if (two) |gu| {
             // two-term gate|up rows with the SwiGLU epilogue, then down as TF_MG_DOWN4 takes it
-            try k.w4a4.?.gateUp2(s, x.x, gu[0], gu[1], x.y, x.q4_codes, x.q4_scales, x.q4_inv, rows);
+            try k.w4a4.?.gateUp2Rows(s, gu[0], gu[1], x.y, x.q4_codes, x.q4_scales, x.q4_inv, rows);
             try p.mlpDown(l, rows);
         } else if (w4a4) |ws| {
             if (k.mlp4 == .gate_up) {
