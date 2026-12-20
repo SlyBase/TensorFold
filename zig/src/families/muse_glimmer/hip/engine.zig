@@ -10,11 +10,14 @@ pub const kv = @import("kv.zig");
 const Allocator = std.mem.Allocator;
 const DeviceBuffer = hip.DeviceBuffer;
 const attn = hip.mg_attention;
+const pre = hip.mg_prefill;
 
 /// Rows a decode or verify forward takes at most (all streams' windows together).
 pub const round_rows = 32;
 /// Device bytes kept free past the planned buffers.
 const reserve: usize = 768 << 20;
+/// Rows past which a projection runs as the prompt GEMM on the same records; at or below, the WMMA GEMV.
+pub const gemm_rows = 128;
 
 /// Rows of one stream in a forward: its page table row, its tokens and the position of the first.
 pub const Segment = struct {
@@ -132,6 +135,8 @@ pub const Engine = struct {
     ops: ops.Ops,
     w: wts.Weights,
     launcher: hip.Launcher,
+    pre_mod: hip.Module,
+    pre: pre.Kernels,
     arena: hip.Arena,
     drawer: serve.draw.Drawer,
     scratch: Scratch,
@@ -168,6 +173,10 @@ pub const Engine = struct {
         e.launcher = try hip.Launcher.load(&e.driver, dev.policy.choices(), hip.kernels.images);
         errdefer e.launcher.unload();
         if (!e.launcher.nvfp4_wmma.wmma12) return error.MuseGlimmerHipNeedsGfx12;
+        e.pre_mod = try hip.Module.load(&e.driver, hip.kernels.images[@backingInt(hip.kernels.Group.mg_prefill)]);
+        errdefer e.pre_mod.unload();
+        e.pre = try pre.Kernels.load(e.pre_mod, hip.kernels.arch);
+        if (!e.pre.gfx12) return error.MuseGlimmerHipNeedsGfx12;
         e.w = try wts.load(a, io, &e.driver, dir, &e.launcher.nvfp4_wmma, e.stream);
         errdefer e.w.deinit();
         e.arena = try hip.Arena.init(&e.driver, 8 << 20);
@@ -196,6 +205,7 @@ pub const Engine = struct {
         e.scratch.buffer.free();
         e.drawer.deinit();
         e.arena.deinit();
+        e.pre_mod.unload();
         e.launcher.unload();
         e.w.deinit();
         e.ops.unload();
@@ -215,9 +225,12 @@ pub const Engine = struct {
         return .{ .l = &e.launcher, .bf16 = true, .stream = e.stream.handle, .arena = &e.arena };
     }
 
-    /// out = x (rows, k) times each projection's records, one launch for up to four parts; rows never change bits.
+    /// out = x (rows, k) times each projection's records in one launch; past `gemm_rows` the prompt GEMM reads them.
     fn project(e: *Engine, x: u64, parts: []const hip.nvfp4_wmma.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !void {
-        try e.launcher.nvfp4_wmma.go(&e.driver, x, k, rows, k, parts, epi, e.stream.handle);
+        if (rows <= gemm_rows) return e.launcher.nvfp4_wmma.go(&e.driver, x, k, rows, k, parts, epi, e.stream.handle);
+        const a = try gemmArgs(x, parts, k, rows, epi);
+        if (epi == .swiglu) return e.pre.swiglu(&e.driver, a, e.stream.handle);
+        try e.pre.gemm(&e.driver, a, e.stream.handle);
     }
 
     /// The rows' ids, positions, table rows and verify groups to the device; the round's plan per layer kind.
@@ -362,4 +375,36 @@ test "muse_glimmer hip: scratch planning grows with the chunk" {
     try std.testing.expect(Scratch.bytes(4096, 32768) > Scratch.bytes(2048, 32768));
     try std.testing.expect(Scratch.bytes(32, 32768) < Scratch.bytes(2048, 32768));
     try std.testing.expect(Scratch.bytes(2048, 1 << 20) > Scratch.bytes(2048, 32768));
+}
+
+/// The prompt GEMM's launch over the projections' records: contiguous segments, or SwiGLU's gate and up pair.
+fn gemmArgs(x: u64, parts: []const hip.nvfp4_wmma.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !pre.Args {
+    if (epi == .f32 or parts.len == 0 or parts.len > 4) return error.Invalid;
+    if (epi == .swiglu and parts.len != 2) return error.Invalid;
+    const ki: c_int = @intCast(k);
+    var a: pre.Args = .{ .x = x, .seg = undefined, .ldx = ki, .m = @intCast(rows), .n = 0, .k = ki, .nseg = @intCast(parts.len), .rec = 1 };
+    for (&a.seg) |*g| g.* = .{ .w = 0, .y = 0, .s2 = 0, .ldy = 0, .n0 = 0, .n = 0 };
+    for (parts, 0..) |p, i| {
+        const n: c_int = @intCast(p.n);
+        a.seg[i] = .{ .w = p.pack, .y = p.out, .s2 = p.global, .ldy = @intCast(p.ldo), .n0 = if (epi == .swiglu) 0 else a.n, .n = n };
+        a.n += n;
+    }
+    return a;
+}
+
+test "prompt GEMM args pack projections as contiguous segments and SwiGLU as a pair" {
+    const P = hip.nvfp4_wmma.Part;
+    const qkvg = [_]P{
+        .{ .pack = 16, .out = 32, .global = 1, .n = 4096, .ldo = 4096 },
+        .{ .pack = 48, .out = 64, .global = 2, .n = 256, .ldo = 256 },
+        .{ .pack = 80, .out = 96, .global = 3, .n = 256, .ldo = 256 },
+        .{ .pack = 112, .out = 128, .global = 4, .n = 4096, .ldo = 4096 },
+    };
+    const a = try gemmArgs(256, &qkvg, 6656, 2048, .bf16);
+    try pre.validate(a, .{});
+    try std.testing.expectEqual(@as(c_int, 4608), a.seg[3].n0);
+    try std.testing.expectEqual(@as(c_int, 1), a.rec);
+    const gu = [_]P{ .{ .pack = 16, .out = 32, .global = 1, .n = 19968, .ldo = 19968 }, .{ .pack = 48, .out = 32, .global = 2, .n = 19968, .ldo = 19968 } };
+    try pre.validate(try gemmArgs(256, &gu, 6656, 300, .swiglu), .{ .pair = true });
+    try std.testing.expectError(error.Invalid, gemmArgs(256, &gu, 6656, 300, .f32));
 }
