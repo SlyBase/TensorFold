@@ -379,11 +379,10 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         // Elementwise sigmoid attention gate + o_proj + post-attention RMSNorm
         try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
         try p.attnProject(l.o, false, x.y, x.o, rows);
-        // TF_MG_MLP4=two: the pre-FFN norm hands gate|up its two-term rows directly (addRmsQuant2, the same bytes)
+        // TF_MG_MLP4=two: post-attention norm, add and pre-FFN norm hand gate|up its two-term rows in one launch
         const two = if (prompt and k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
         if (two != null) {
-            try k.norms.rms(s, x.o, .bf16, l.post_attn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
-            try k.w4a4.?.addRmsQuant2(s, x.r, x.h, l.pre_ffn_norm, x.h, null, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+            try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.h, null, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
         } else {
             // (rms(o) -> r, then addRmsH(r, h) -> h, x, in one launch with the same bits)
             try k.norms.rmsAddRmsH(s, x.o, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);

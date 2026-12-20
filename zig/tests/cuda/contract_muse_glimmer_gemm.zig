@@ -537,7 +537,7 @@ pub const Set = struct {
     quants: [6]quant.Quant = undefined,
     gemms: [12]Gemm = undefined,
     norms: ?cuda.norms.Norms = null,
-    fuses: [4]fuse.Fuse = undefined,
+    fuses: [7]fuse.Fuse = undefined,
     used: bool = false,
 
     pub fn add(self: *Set, gpu: tc.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !void {
@@ -558,10 +558,10 @@ pub const Set = struct {
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .base_f = b, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };
         }
         self.norms = try cuda.norms.Norms.load(gpu.d);
-        const plants = [4]struct { fuse.Kind, fuse.Plant }{ .{ .stored, .none }, .{ .served, .none }, .{ .served, .narrow }, .{ .stored, .short } };
+        const plants = [7]struct { fuse.Kind, fuse.Plant, bool }{ .{ .stored, .none, false }, .{ .served, .none, false }, .{ .served, .narrow, false }, .{ .stored, .short, false }, .{ .stored, .none, true }, .{ .served, .none, true }, .{ .served, .narrow, true } };
         for (&self.fuses, plants) |*x, p| {
-            const f = try m.function("tf_mg4_add_rms_quant2");
-            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .quant2 = try m.function("tf_mg4_quant_row2"), .norms = &self.norms.?, .kind = p[0], .plant = p[1] };
+            const f = try m.function(if (p[2]) "tf_mg4_rms_add_rms_quant2" else "tf_mg4_add_rms_quant2");
+            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .quant2 = try m.function("tf_mg4_quant_row2"), .norms = &self.norms.?, .kind = p[0], .plant = p[1], .pre = p[2] };
         }
         self.used = true;
         for (&self.quants) |*q| try kernels.append(gpu.gpa, q.kernel());

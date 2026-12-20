@@ -1,4 +1,4 @@
-//! Muse Glimmer's fused pre-FFN add, RMS norm and two-term rows, bit-equal to the two launches it replaces.
+//! Muse Glimmer's fused (post-attention norm,) pre-FFN add, RMS norm and two-term rows, bit-equal to the launches.
 const std = @import("std");
 const cuda = @import("cuda");
 const core = @import("core");
@@ -8,7 +8,9 @@ const quant = @import("contract_muse_glimmer_quant.zig");
 const c = core.contract.spec;
 const g = core.contract.gates;
 const eps: f32 = 1e-5; // config.zig default_rms_eps, the model's rms_norm_eps
+const eps_b: f32 = 1e-6; // the branch norm's eps (post_norm_eps)
 const replaces = "tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2";
+const replaces_pre = "tf_rms_rows_bf16, tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2";
 
 /// stored: y written, r its own input (in place on odd rows); served: y null and r in place over h, as decode calls it.
 pub const Kind = enum { stored, served };
@@ -29,18 +31,23 @@ const served = [_]c.Shape{
     .{ .rows = 3, .n = 64, .k = 1 },
 };
 
-pub fn spec(kind: Kind, plant: Plant) c.Spec {
-    const names = [3][]const u8{
+/// pre: tf_mg4_rms_add_rms_quant2, the branch normed from its input first.
+pub fn spec(kind: Kind, plant: Plant, pre: bool) c.Spec {
+    const names = [2][3][]const u8{ .{
         if (kind == .stored) "cuda muse_glimmer tf_mg4_add_rms_quant2 (add, RMS norm, two-term rows; y stored)" else "cuda muse_glimmer tf_mg4_add_rms_quant2 (served: y null, r in place)",
         "control: muse_glimmer tf_mg4_add_rms_quant2 told width - 64",
         "control: muse_glimmer tf_mg4_add_rms_quant2 told one row fewer",
-    };
+    }, .{
+        if (kind == .stored) "cuda muse_glimmer tf_mg4_rms_add_rms_quant2 (branch norm, add, RMS norm, two-term rows; y stored)" else "cuda muse_glimmer tf_mg4_rms_add_rms_quant2 (served: y null, r in place)",
+        "control: muse_glimmer tf_mg4_rms_add_rms_quant2 told width - 64",
+        "control: muse_glimmer tf_mg4_rms_add_rms_quant2 told one row fewer",
+    } };
     return .{
-        .name = names[@backingInt(plant)],
+        .name = names[@intFromBool(pre)][@backingInt(plant)],
         .accum = .none,
         .depth = noSums,
         .out = .raw,
-        .replaces = replaces,
+        .replaces = if (pre) replaces_pre else replaces,
         .nan = .{ .stated = rule },
         .tiles = .{ .{ .size = quant.bm }, .{ .size = 128, .step = 64, .min = 64 }, .{} },
         .served = &served,
@@ -56,10 +63,11 @@ pub const Fuse = struct {
     norms: *const cuda.norms.Norms,
     kind: Kind,
     plant: Plant = .none,
+    pre: bool = false,
     shape: c.Shape = undefined,
     alias: bool = false,
     r: []u16 = &.{},
-    dev: [8]u64 = @splat(0), // x, r, w, h, y, codes, scales, inv
+    dev: [10]u64 = @splat(0), // x, r, w, h, y, codes, scales, inv; pre: wb, the baseline's branch row
     base: [5]u64 = @splat(0), // h, y, codes, scales, inv
     want: std.ArrayList(u8) = .empty,
     msg: [240]u8 = undefined,
@@ -67,7 +75,7 @@ pub const Fuse = struct {
     const vt = g.hooks(Fuse);
 
     pub fn kernel(self: *Fuse) g.Kernel {
-        return .{ .spec = spec(self.kind, self.plant), .ctx = self, .vt = &vt, .control = if (self.plant != .none) .shapes else null };
+        return .{ .spec = spec(self.kind, self.plant, self.pre), .ctx = self, .vt = &vt, .control = if (self.plant != .none) .shapes else null };
     }
 
     pub fn deinit(self: *Fuse) void {
@@ -132,6 +140,11 @@ pub const Fuse = struct {
         self.dev[4] = if (self.stored()) try self.rig.output(sz[1]) else 0;
         for (self.dev[5..8], sz[2..5]) |*p, len| p.* = try self.rig.output(len);
         for (&self.base, sz) |*p, len| p.* = try self.rig.scratch(len);
+        if (self.pre) {
+            for (w) |*v| v.* = (0.5 + rng.float(f32) * 1.5) * @as(f32, if (rng.uintLessThan(u8, 8) == 0) -1 else 1);
+            self.dev[8] = try self.rig.input(std.mem.sliceAsBytes(w));
+            self.dev[9] = try self.rig.scratch(sz[0]);
+        }
         return true;
     }
 
@@ -146,7 +159,12 @@ pub const Fuse = struct {
         if (self.alias) try self.buffer(self.dev[3], self.sizes()[0]).upload(0, std.mem.sliceAsBytes(self.r));
         if (rows > 0 and width > 0) {
             var a: cuda.Args = .{};
-            for ([_]u64{ self.dev[0], if (self.alias) self.dev[3] else self.dev[1], self.dev[2], self.dev[3], self.dev[4] }) |p| a.add(p);
+            a.add(self.dev[0]);
+            if (self.pre) {
+                a.add(self.dev[8]);
+                a.add(eps_b);
+            }
+            for ([_]u64{ if (self.alias) self.dev[3] else self.dev[1], self.dev[2], self.dev[3], self.dev[4] }) |p| a.add(p);
             a.add(@as(c_int, @intCast(width)));
             a.add(eps);
             for (self.dev[5..8]) |p| a.add(p);
@@ -175,7 +193,9 @@ pub const Fuse = struct {
         for (self.base, sz) |p, len| try self.buffer(p, len).upload(0, poison[0..len]);
         const rows = self.shape.rows;
         const n = self.shape.n;
-        try self.norms.addRmsH(self.rig.s, self.dev[0], self.dev[1], self.dev[2], .f32, self.base[0], self.base[1], null, rows, n, eps);
+        const branch = if (self.pre) self.dev[9] else self.dev[0];
+        if (self.pre) try self.norms.rms(self.rig.s, self.dev[0], .bf16, self.dev[8], branch, .bf16, rows, n, eps_b);
+        try self.norms.addRmsH(self.rig.s, branch, self.dev[1], self.dev[2], .f32, self.base[0], self.base[1], null, rows, n, eps);
         var q: cuda.Args = .{};
         q.add(self.base[1]);
         q.add(@as(c_int, @intCast(n)));
@@ -225,7 +245,7 @@ pub const Fuse = struct {
         if (std.mem.indexOfDiff(u8, got, want)) |at| {
             const where = try a.dupe(u8, try self.locate(at));
             defer a.free(where);
-            return try std.fmt.bufPrint(&self.msg, "byte {d} ({s}) differs from {s}'s", .{ at, where, replaces });
+            return try std.fmt.bufPrint(&self.msg, "byte {d} ({s}) differs from {s}'s", .{ at, where, if (self.pre) replaces_pre else replaces });
         }
         for (0..self.shape.rows * self.shape.n) |i| if (c.classOf(c.read(.bf16, got, i)) != .finite) return null;
         return try std.fmt.bufPrint(&self.msg, "no h is non-finite: the plants prove nothing", .{});

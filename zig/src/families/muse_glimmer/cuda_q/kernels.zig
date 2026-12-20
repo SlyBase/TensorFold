@@ -222,6 +222,7 @@ pub const W4a4 = struct {
     gemm_swiglu_decode: Function,
     gemm2_swiglu: Function,
     add_rms_quant2: Function,
+    rms_add_rms_quant2: Function,
 
     /// Activation scales: the package's static input_scale, or the QAT recipe's per-token 2688 / row amax.
     pub const Scales = enum { static, token };
@@ -264,6 +265,7 @@ pub const W4a4 = struct {
             .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
             .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"),
             .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
+            .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
         };
         try q.gemm.allowDynamicShared(smem);
         try q.gemm_narrow.allowDynamicShared(smem_narrow);
@@ -326,6 +328,21 @@ pub const W4a4 = struct {
         a.add(eps);
         for ([_]u64{ codes, sf, inv }) |v| a.add(v);
         try goDep(q.add_rms_quant2, s, .{ rows, 1, 1 }, 256, 0, &a, true);
+    }
+
+    /// rms(o, wb, eps_b) as norms.rms stores it, then addRmsQuant2(that branch, r, ...) in one launch, the same bytes.
+    pub fn rmsAddRmsQuant2(q: *const W4a4, s: Stream, o: u64, wb: u64, eps_b: f32, r: u64, w: u64, h: u64, y: ?u64, rows: usize, width: usize, eps: f32, codes: u64, sf: u64, inv: u64) !void {
+        if (width % 64 != 0 or width > 8192) return error.RowShape;
+        if (rows == 0) return;
+        var a: Args = .{};
+        a.add(o);
+        a.add(wb);
+        a.add(eps_b);
+        for ([_]u64{ r, w, h, y orelse 0 }) |v| a.add(v);
+        a.add(int(width));
+        a.add(eps);
+        for ([_]u64{ codes, sf, inv }) |v| a.add(v);
+        try goDep(q.rms_add_rms_quant2, s, .{ rows, 1, 1 }, 256, 0, &a, true);
     }
 
     /// x [rows, k] bf16 to NVFP4 codes and e4m3 scales in the GEMMs' 128-row tiles, and (token) fp32 inv [rows].

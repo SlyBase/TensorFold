@@ -418,30 +418,54 @@ extern "C" __global__ void __launch_bounds__(256)
     }
 }
 
-// tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2 in one launch, their bytes (h, codes, scales, inv; y if not null).
-extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
-    tf_mg4_add_rms_quant2(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ r,
-                          const float* __restrict__ w, __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ y,
-                          int width, float eps, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
-                          float* __restrict__ inv) {
+namespace tf_mg4 {
+__device__ __forceinline__ void load8w(const float* __restrict__ w, float (&v)[8]) {
+    const float4 a = reinterpret_cast<const float4*>(w)[0], b = reinterpret_cast<const float4*>(w)[1];
+    v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w, v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
+}
+
+// RMS: x is the branch's input, first normed as tf_rms_rows_bf16 (wb, eps_b) stores it, its bf16 kept in registers.
+template <bool RMS>
+__device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__ x, const float* __restrict__ wb,
+                                               float eps_b, const __nv_bfloat16* __restrict__ r,
+                                               const float* __restrict__ w, __nv_bfloat16* __restrict__ h,
+                                               __nv_bfloat16* __restrict__ y, int width, float eps,
+                                               uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                                               float* __restrict__ inv) {
     constexpr int NT = tf_rms_tail::NT, MOST = tf_rms_tail::MOST;
     tf_common::pdl_wait();  // the previous kernel's rows first
     tf_common::pdl_launch();
     const int row = blockIdx.x;
     const int64_t at = static_cast<int64_t>(row) * width;
     const int chunks = width / 8;
-    float v[MOST][8], wv[MOST][8];
+    float v[MOST][8], wv[MOST][8], bv[RMS ? MOST : 1][8];
     uint4 xp[MOST], rp[MOST];
 #pragma unroll
     for (int j = 0; j < MOST; ++j) {  // every load issued before any is used
         const int c = threadIdx.x + j * NT;
         if (c < chunks) {
             xp[j] = reinterpret_cast<const uint4*>(x + at)[c];
+            if constexpr (RMS) load8w(wb + 8 * c, bv[j]);
             rp[j] = reinterpret_cast<const uint4*>(r + at)[c];
-            const float4 a = reinterpret_cast<const float4*>(w + 8 * c)[0];
-            const float4 b = reinterpret_cast<const float4*>(w + 8 * c)[1];
-            wv[j][0] = a.x, wv[j][1] = a.y, wv[j][2] = a.z, wv[j][3] = a.w;
-            wv[j][4] = b.x, wv[j][5] = b.y, wv[j][6] = b.z, wv[j][7] = b.w;
+            load8w(w + 8 * c, wv[j]);
+        }
+    }
+    if constexpr (RMS) {
+        float part = 0.f;
+#pragma unroll
+        for (int j = 0; j < MOST; ++j)
+            if (threadIdx.x + j * NT < chunks) {
+                tf_common::unpack8(xp[j], v[j]);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) part = __fmaf_rn(v[j][i], v[j][i], part);
+            }
+        const float rb = tf_rms_tail::inv_rms<false>(part, width, eps_b);
+#pragma unroll
+        for (int j = 0; j < MOST; ++j) {
+            float b[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) b[i] = __fmul_rn(__fmul_rn(v[j][i], rb), bv[j][i]);
+            xp[j] = tf_common::pack8(b);  // the branch as tf_rms_rows_bf16 stores it
         }
     }
 #pragma unroll
@@ -509,6 +533,25 @@ extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
             tf_mg4::put(codes, scales, row, at2 + 4, 2 * width, q, sf);
         }
     }
+}
+}  // namespace tf_mg4
+
+// tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2 in one launch, their bytes (h, codes, scales, inv; y if not null).
+extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
+    tf_mg4_add_rms_quant2(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ r,
+                          const float* __restrict__ w, __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ y,
+                          int width, float eps, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                          float* __restrict__ inv) {
+    tf_mg4::add_rms_quant2<false>(x, nullptr, 0.f, r, w, h, y, width, eps, codes, scales, inv);
+}
+
+// tf_rms_rows_bf16 (o, wb, eps_b) ahead of tf_mg4_add_rms_quant2 in the same launch: the branch never reaches DRAM.
+extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
+    tf_mg4_rms_add_rms_quant2(const __nv_bfloat16* __restrict__ o, const float* __restrict__ wb, float eps_b,
+                              const __nv_bfloat16* __restrict__ r, const float* __restrict__ w,
+                              __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ y, int width, float eps,
+                              uint8_t* __restrict__ codes, uint8_t* __restrict__ scales, float* __restrict__ inv) {
+    tf_mg4::add_rms_quant2<true>(o, wb, eps_b, r, w, h, y, width, eps, codes, scales, inv);
 }
 
 #define TF_MG4_ARGS                                                                                                   \
