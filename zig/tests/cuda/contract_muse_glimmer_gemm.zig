@@ -5,6 +5,7 @@ const core = @import("core");
 const tc = @import("check.zig");
 const rig_ = @import("contract_rig.zig");
 const quant = @import("contract_muse_glimmer_quant.zig");
+const fuse = @import("contract_muse_glimmer_fuse.zig");
 
 const contract = core.contract;
 const c = contract.spec;
@@ -496,12 +497,14 @@ pub const Gemm = struct {
     }
 };
 
-/// The nine kernels' registrations with their planted controls; on GPUs other than sm_12x the image does not load.
+/// The ten kernels' registrations with their planted controls; on GPUs other than sm_12x the image does not load.
 pub const Set = struct {
     mod: ?cuda.Module = null,
     pack: ?cuda.modelopt.Packer = null,
     quants: [6]quant.Quant = undefined,
     gemms: [12]Gemm = undefined,
+    norms: ?cuda.norms.Norms = null,
+    fuses: [4]fuse.Fuse = undefined,
     used: bool = false,
 
     pub fn add(self: *Set, gpu: tc.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !void {
@@ -519,16 +522,25 @@ pub const Set = struct {
             try f.allowDynamicShared(smem(kind));
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };
         }
+        self.norms = try cuda.norms.Norms.load(gpu.d);
+        const plants = [4]struct { fuse.Kind, fuse.Plant }{ .{ .stored, .none }, .{ .served, .none }, .{ .served, .narrow }, .{ .stored, .short } };
+        for (&self.fuses, plants) |*x, p| {
+            const f = try m.function("tf_mg4_add_rms_quant2");
+            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .quant2 = try m.function("tf_mg4_quant_row2"), .norms = &self.norms.?, .kind = p[0], .plant = p[1] };
+        }
         self.used = true;
         for (&self.quants) |*q| try kernels.append(gpu.gpa, q.kernel());
         for (&self.gemms) |*x| try kernels.append(gpu.gpa, x.kernel());
+        for (&self.fuses) |*x| try kernels.append(gpu.gpa, x.kernel());
     }
 
     pub fn deinit(self: *Set) void {
         if (self.used) {
             for (&self.quants) |*q| q.deinit();
             for (&self.gemms) |*x| x.deinit();
+            for (&self.fuses) |*x| x.deinit();
         }
+        if (self.norms) |*n| n.unload();
         if (self.pack) |*p| p.unload();
         if (self.mod) |*m| m.unload();
     }
