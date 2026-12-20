@@ -62,8 +62,8 @@ __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t s) {
     return r;
 }
 
-// Lane (g, t)'s B fragment (inputs 8t..8t+7, +32) from qmm.pack quad lanes holding 2q + {0,8,16,24,1,9,17,25}.
-__device__ __forceinline__ uint2 frag_b(const uint2* tile, int g, int t) {
+// Lane (g, t)'s B fragment (inputs 8t..8t+7, +32), qmm.pack quad lanes 2q + {0,8,16,24,1,9,17,25}, nibble by nibble.
+__device__ __forceinline__ uint2 frag_b1(const uint2* tile, int g, int t) {
     uint32_t x[4], y[4];
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
@@ -74,6 +74,19 @@ __device__ __forceinline__ uint2 frag_b(const uint2* tile, int g, int t) {
     }
     return make_uint2(prmt(prmt(x[0], x[1], 0x0040), prmt(x[2], x[3], 0x0040), 0x5410),
                       prmt(prmt(y[0], y[1], 0x0040), prmt(y[2], y[3], 0x0040), 0x5410));
+}
+
+// Two quads' word: prmt (sel) takes the bytes holding nibbles t and t + 4, shift sh and mask, pairs into bytes 0, 2.
+__device__ __forceinline__ uint32_t fold(uint32_t w0, uint32_t w1, uint32_t sel, int sh) {
+    const uint32_t d = (prmt(w0, w1, sel) >> sh) & 0x0F0F0F0Fu;
+    return d + (d >> 4);
+}
+
+// frag_b1's fragment from byte gathers: about half its operations.
+__device__ __forceinline__ uint2 frag_b(const uint2* tile, int g, uint32_t sel, int sh) {
+    const uint2 w0 = tile[g * 4], w1 = tile[g * 4 + 1], w2 = tile[g * 4 + 2], w3 = tile[g * 4 + 3];
+    return make_uint2(prmt(fold(w0.x, w1.x, sel, sh), fold(w2.x, w3.x, sel, sh), 0x6420),
+                      prmt(fold(w0.y, w1.y, sel, sh), fold(w2.y, w3.y, sel, sh), 0x6420));
 }
 
 // A shared address by a volatile cvta, as l2_policy.cuh cp16_l2 takes it (ptxas 13.0 sm_121a folds it otherwise).
@@ -152,8 +165,8 @@ struct Operands {
     int M, N, K;
 };
 
-// acc = tile A x B^T, term 0 then 1 each 64-input step into one accumulator (contract order); lane K may swap it.
-template <class G, int OUT>
+// acc = tile A x B^T, term 0 then 1 each 64-input step into one accumulator (contract order); B1: frag_b1 baselines.
+template <class G, int OUT, bool B1 = false>
 struct Mainloop {
     __device__ __forceinline__ static void run(const Operands& o, int m0, int n0,
                                                float (&acc)[G::MT][G::NT][4]) {
@@ -173,6 +186,8 @@ struct Mainloop {
         const int wm = warp / WN, wn = warp % WN;
         const int KG = K / 64, NBt = (N + 63) / 64, steps = KG / KS;
         const int rt = m0 / BM;
+        const uint32_t sel = 0x6420u + (t >> 1) * 0x1111u;
+        const int sh = 4 * (t & 1);
         const uint32_t base = shared_of(smem_raw), full = base + G::BAR, empty = full + STAGES * 8;
         const int lrow = (lane & 7) + ((lane >> 3) & 1) * 8, lchunk = lane >> 4;
         if (tid == 0) {
@@ -235,7 +250,8 @@ struct Mainloop {
 #pragma unroll
                 for (int j = 0; j < NT; ++j) {
                     const int nt = G::template frag<OUT>(wn, j);
-                    b[j] = frag_b(&p.b[nt >> 3][u][(nt & 7) * 32], g, t);
+                    b[j] = B1 ? frag_b1(&p.b[nt >> 3][u][(nt & 7) * 32], g, t)
+                              : frag_b(&p.b[nt >> 3][u][(nt & 7) * 32], g, sel, sh);
                     sb[j] = p.sb[nt >> 3][u][(nt & 7) * 8 + g];
                 }
 #pragma unroll
@@ -265,7 +281,7 @@ struct Mainloop {
 };
 
 // y = bf16(alpha * inv[row] * rows x w^T), or SWIGLU's bf16(silu(gate) * up) as tf_swiglu_rows; K % (64 KS) == 0.
-template <class G, int OUT>
+template <class G, int OUT, bool B1 = false>
 __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
                                           const float* __restrict__ inv, const uint32_t* __restrict__ w,
                                           const uint8_t* __restrict__ ws, float alpha, const uint32_t* __restrict__ w2,
@@ -279,7 +295,7 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
     const int2 at = qmm_frag::tile_of(blockIdx.x, M, N, BM, TN, group);
     const int m0 = at.x, n0 = at.y;
     float acc[MT][NT][4];
-    Mainloop<G, OUT>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, m0, n0, acc);
+    Mainloop<G, OUT, B1>::run(Operands{codes, xs, w, ws, w2, ws2, M, N, K}, m0, n0, acc);
     tf_common::pdl_launch();
 #pragma unroll
     for (int i = 0; i < MT; ++i)
@@ -308,7 +324,7 @@ __device__ __forceinline__ void gemm(const uint8_t* __restrict__ codes, const ui
         }
 }
 
-// GB10 cold M 512-4096: gate|up 232-234 TF; down 234-236 TF at 192 columns, 246-248 at 256 past 1024 rows.
+// GB10 cold M 512-4096: gate|up 245-260 TF (frag_b1 232-234); down 234-236 TF at 192 columns, 246-248 at 256 past 1K.
 using Wide = Geo<128, 256, 1, 8, 3, 2>;    // SMEM 82992: muse_glimmer kernels.zig W4a4.smem
 using Narrow = Geo<128, 192, 1, 8, 4, 2>;  // SMEM 92224: kernels.zig W4a4.smem_narrow
 // Two-term rows (hi + lo): twice the mma per weight byte, the FP8 tensor rate, about FP4-squared row error.
@@ -522,3 +538,15 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm2_sw
 extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) tf_mg4_gemm_swiglu_decode(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Decode, tf_mg4::SWIGLU>(TF_MG4_PASS);
 }
+
+// The gate-3 baselines: the same GEMMs with B fragments by frag_b1; the contract wants every output byte equal.
+#define TF_MG4_B1(name, G, OUT)                                                     \
+    extern "C" __global__ void __launch_bounds__(tf_mg4::THREADS, 1) name(TF_MG4_ARGS) { \
+        tf_mg4::gemm<tf_mg4::G, tf_mg4::OUT, true>(TF_MG4_PASS);                    \
+    }
+TF_MG4_B1(tf_mg4_gemm_b1, Wide, BF16)
+TF_MG4_B1(tf_mg4_gemm_narrow_b1, Narrow, BF16)
+TF_MG4_B1(tf_mg4_gemm_swiglu_b1, Wide, SWIGLU)
+TF_MG4_B1(tf_mg4_gemm2_b1, Wide2, BF16)
+TF_MG4_B1(tf_mg4_gemm2_narrow_b1, Narrow2, BF16)
+TF_MG4_B1(tf_mg4_gemm2_swiglu_b1, Wide2, SWIGLU)

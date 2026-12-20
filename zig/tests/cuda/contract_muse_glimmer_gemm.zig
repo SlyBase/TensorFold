@@ -47,6 +47,18 @@ fn smem(kind: Kind) u32 {
     };
 }
 
+/// The gate-3 baselines: each kernel with frag_b1's B fragments, in the same image.
+fn baseline(kind: Kind) [:0]const u8 {
+    return switch (kind) {
+        .wide => "tf_mg4_gemm_b1",
+        .narrow => "tf_mg4_gemm_narrow_b1",
+        .swiglu => "tf_mg4_gemm_swiglu_b1",
+        .wide2 => "tf_mg4_gemm2_b1",
+        .narrow2 => "tf_mg4_gemm2_narrow_b1",
+        .swiglu2 => "tf_mg4_gemm2_swiglu_b1",
+    };
+}
+
 fn symbol(kind: Kind) [:0]const u8 {
     return switch (kind) {
         .wide => "tf_mg4_gemm",
@@ -100,6 +112,14 @@ pub fn spec(kind: Kind, control: bool) c.Spec {
         .ops = if (paired(kind)) 0 else 2,
         .out = .bf16,
         .nan = .{ .stated = rule },
+        .replaces = if (control) null else switch (kind) {
+            .wide => "tf_mg4_gemm_b1 (B fragments nibble by nibble)",
+            .narrow => "tf_mg4_gemm_narrow_b1 (B fragments nibble by nibble)",
+            .swiglu => "tf_mg4_gemm_swiglu_b1 (B fragments nibble by nibble)",
+            .wide2 => "tf_mg4_gemm2_b1 (B fragments nibble by nibble)",
+            .narrow2 => "tf_mg4_gemm2_narrow_b1 (B fragments nibble by nibble)",
+            .swiglu2 => "tf_mg4_gemm2_swiglu_b1 (B fragments nibble by nibble)",
+        },
         .tiles = .{ .{ .size = bm }, n_tile, .{ .size = 128, .step = 128, .min = 128 } },
         .served = switch (kind) {
             .wide => &wide,
@@ -158,6 +178,8 @@ const Job = struct {
 pub const Gemm = struct {
     rig: rig_.Rig,
     f: cuda.Function,
+    base_f: cuda.Function, // baseline(kind)
+    base: u64 = 0, // its output
     pack: *const cuda.modelopt.Packer,
     kind: Kind,
     control: bool = false,
@@ -306,6 +328,7 @@ pub const Gemm = struct {
         }
         try self.rig.s.synchronize();
         self.dev[7] = try self.rig.output(x.rows * x.n * 2);
+        self.base = try self.rig.scratch(x.rows * x.n * 2);
     }
 
     /// Gate 4: values 4 and 6 mirrored across halves (8 a row lower), alphas and inv 1, w scales 4, x scales by inputs.
@@ -339,6 +362,16 @@ pub const Gemm = struct {
 
     /// One launch as W4a4.product makes it; the controls are told N or M rounded down to whole tiles.
     pub fn run(self: *Gemm) !void {
+        try self.launch(self.f, self.dev[7]);
+    }
+
+    /// The baseline's bytes on the same inputs and launch.
+    pub fn replaced(self: *Gemm) ![]const u8 {
+        try self.launch(self.base_f, self.base);
+        return self.rig.bytes(self.base, self.shape.rows * self.shape.n * 2);
+    }
+
+    fn launch(self: *Gemm, f: cuda.Function, out: u64) !void {
         const x = self.shape;
         const w = cols(self.kind);
         var rows = x.rows;
@@ -354,10 +387,10 @@ pub const Gemm = struct {
             a.add(self.dev[5]);
             a.add(self.dev[6]);
             a.add(self.alpha[1]);
-            a.add(self.dev[7]);
+            a.add(out);
             for ([_]usize{ rows, n, x.k, @min(rows_t, band) }) |v| a.add(@as(c_int, @intCast(v)));
             const grid: u32 = @intCast(rows_t * ((n + w - 1) / w));
-            try cuda.launch.launch(self.f, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .shared = smem(self.kind) }, self.rig.s, &a);
+            try cuda.launch.launch(f, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .shared = smem(self.kind) }, self.rig.s, &a);
         }
         try self.rig.s.synchronize();
     }
@@ -520,7 +553,9 @@ pub const Set = struct {
             const kind: Kind = @fromBackingInt(@intCast(i / 2));
             const f = try m.function(symbol(kind));
             try f.allowDynamicShared(smem(kind));
-            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };
+            const b = try m.function(baseline(kind));
+            try b.allowDynamicShared(smem(kind));
+            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .base_f = b, .pack = &self.pack.?, .kind = kind, .control = i % 2 == 1 };
         }
         self.norms = try cuda.norms.Norms.load(gpu.d);
         const plants = [4]struct { fuse.Kind, fuse.Plant }{ .{ .stored, .none }, .{ .served, .none }, .{ .served, .narrow }, .{ .stored, .short } };
