@@ -447,7 +447,7 @@ fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i
     var window_fns = try window_k.load(gpu.d);
     defer window_fns.unload();
     var windows: [window_k.cfgs.len]window_k.Window = undefined;
-    for (window_k.cfgs, &windows) |f, *x| x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .g = &window_fns };
+    for (window_k.cfgs, &windows) |f, *x| x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f, .g = &window_fns, .ctl_fn = try window_k.control(mods[5], f) };
     defer for (&windows) |*x| x.deinit();
     for (&windows) |*x| try kernels.append(a, x.kernel());
     var moe_fns = try cuda.moe_glue.MoeGlue.load(gpu.d);

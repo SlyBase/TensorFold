@@ -86,6 +86,7 @@ const Pass = struct {
             .win = c.sliding_window,
             .ring = ring,
             .scale = kern.scale,
+            .gqa = true, // prompt rows on tf_wattn_gqa_128
         };
         if (p.prompt) {
             const off = p.chains[0].slot * ring * m.w.kv_width * 2;
@@ -296,11 +297,10 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
     var full_at: usize = 0;
     var sliding_at: usize = 0;
     for (w.layers, 0..) |l, li| {
-        // Pre-attention centered RMSNorm (plus previous layer post-FFN residual add on layers > 0)
+        // Pre-attention centered RMSNorm (on layers > 0, the previous layer's post-FFN norm and residual add ran it)
         if (li == 0) {
             try k.norms.rms(s, x.h, .bf16, l.input_norm, x.x, .bf16, rows, c.hidden, cfg.rms_norm_eps);
         } else {
-            try k.norms.addRmsH(s, x.r, x.h, l.input_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
             if (m.n_taps > 0) {
                 if (graphed) {
                     if (std.mem.indexOfScalar(u32, m.taps[0..m.n_taps], @intCast(li - 1))) |ti| {
@@ -379,12 +379,15 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         // Elementwise sigmoid attention gate + o_proj + post-attention RMSNorm
         try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
         try p.attnProject(l.o, false, x.y, x.o, rows);
-        try k.norms.rms(s, x.o, .bf16, l.post_attn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
         // TF_MG_MLP4=two: the pre-FFN norm hands gate|up its two-term rows directly (addRmsQuant2, the same bytes)
         const two = if (prompt and k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
         if (two != null) {
+            try k.norms.rms(s, x.o, .bf16, l.post_attn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
             try k.w4a4.?.addRmsQuant2(s, x.r, x.h, l.pre_ffn_norm, x.h, null, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
-        } else try k.norms.addRmsH(s, x.r, x.h, l.pre_ffn_norm, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
+        } else {
+            // (rms(o) -> r, then addRmsH(r, h) -> h, x, in one launch with the same bits)
+            try k.norms.rmsAddRmsH(s, x.o, l.post_attn_norm, cfg.post_norm_eps, x.h, l.pre_ffn_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
+        }
 
         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
         const w4a4 = if (mlp4) mlpW4a4(l) else null;
@@ -403,14 +406,14 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
                 if (!d4) try p.project(l.mlp_down, x.y, x.o, rows);
             }
         } else try p.mlpW4a16(l, mg, mu, rows);
-        try k.norms.rms(s, x.o, .bf16, l.post_ffn_norm, x.r, .bf16, rows, c.hidden, cfg.post_norm_eps);
+        // Post-FFN norm, residual add, then the next layer's input norm (or the final norm) in one launch
+        const next_norm = if (li + 1 < w.layers.len) w.layers[li + 1].input_norm else w.final_norm_scaled;
+        try k.norms.rmsAddRmsH(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
     }
 
-    // Final residual add + standard RMSNorm (pre-scaled by output_multiplier)
+    // Final residual add + standard RMSNorm (pre-scaled by output_multiplier): the last layer's fused norm ran it
     if (w.layers.len == 0) {
         try k.norms.rms(s, x.h, .bf16, w.final_norm_scaled, x.x, .bf16, rows, c.hidden, cfg.rms_norm_eps);
-    } else {
-        try k.norms.addRmsH(s, x.r, x.h, w.final_norm_scaled, .f32, x.h, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
     }
 
     if (heads == 0) return;

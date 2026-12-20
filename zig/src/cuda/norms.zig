@@ -74,6 +74,7 @@ pub const Norms = struct {
     add_rms_bf16_fn: Function,
     add_rms_h_fn: Function,
     add_rms_h_f32w_fn: Function,
+    rms_add_rms_h_fn: Function, // rms then addRmsH (fp32 weights) in one launch
     moe_add_rms_h_fn: Function, // the expert slots' sum added to the residual, then the strided norm
     gated_fns: [3]Function, // head dim 64, 128, 256
     rms_sums_fn: Function,
@@ -97,6 +98,7 @@ pub const Norms = struct {
             .add_rms_bf16_fn = try mod.function("tf_add_rms_rows_bf16"),
             .add_rms_h_fn = try mod.function("tf_add_rms_rows_bf16h"),
             .add_rms_h_f32w_fn = try mod.function("tf_add_rms_rows_bf16h_f32w"),
+            .rms_add_rms_h_fn = try mod.function("tf_rms_add_rms_rows_bf16h_f32w"),
             .moe_add_rms_h_fn = try mod.function("tf_moe_add_rms_rows_bf16h"),
             .gated_fns = .{ try mod.function("tf_gated_rms_rows_64"), try mod.function("tf_gated_rms_rows_128"), try mod.function("tf_gated_rms_rows_256") },
             .rms_sums_fn = try mod.function("tf_rms_rows_sums"),
@@ -205,6 +207,20 @@ pub const Norms = struct {
         a.add(eps);
         const f = if (w_kind == .bf16) n.add_rms_h_fn else n.add_rms_h_f32w_fn;
         try launch_.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = vec_threads }, .pdl = n.pdl }, s, &a);
+    }
+
+    /// rms(o, wb, eps_b) to a bf16 branch kept in registers, then addRmsH(branch, h, w, h, y, xs, eps): the same bits.
+    pub fn rmsAddRmsH(n: *const Norms, s: Stream, o: u64, wb: u64, eps_b: f32, h: u64, w: u64, y: u64, xs: ?u64, rows: usize, width: usize, eps: f32) !void {
+        if (width % 64 != 0 or !vectorOk(width, &.{ o, wb, h, w, y })) return error.RowShape;
+        if (rows == 0) return;
+        var a: launch_.Args = .{};
+        a.add(o);
+        a.add(wb);
+        a.add(eps_b);
+        for ([_]u64{ h, w, y, xs orelse 0 }) |v| a.add(v);
+        a.add(@as(i32, @intCast(width)));
+        a.add(eps);
+        try launch_.launch(n.rms_add_rms_h_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = vec_threads }, .pdl = n.pdl }, s, &a);
     }
 
     /// h = bf16(x + bf16(the `routed` slots' fma chain by wt + the rest's sum)), y = rms(h) w, xs: moe_row's order.

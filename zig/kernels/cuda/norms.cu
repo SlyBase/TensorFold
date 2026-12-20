@@ -418,6 +418,8 @@ extern "C" __global__ void __launch_bounds__(VNT) tf_add_rms_rows_bf16h_f32w(con
     add_rms_h(x, r, w, h, y, xs, width, eps);
 }
 
+#include "norms_rms_add.cuh"
+
 // Per head of dv = 8 L: out = bf16(silu(z) * rms(y) * w), y and z rows at strides y_ld, z_ld; xs its 64-value sums.
 template <int L>
 __device__ __forceinline__ void gated_rms(const __nv_bfloat16* __restrict__ y, long long y_ld,

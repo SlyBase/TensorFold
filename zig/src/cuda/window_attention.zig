@@ -13,8 +13,8 @@ const Stream = stream_.Stream;
 /// A Window's `pg` (win 0, 128's prompt, 256, 512): caches name a layer in page 0, `table` rows of ids a slot.
 pub const Pages = struct { table: u64, page_elems: usize, tokens: usize, stride: usize = 0 };
 
-/// A row's heads and keys (pos - win, pos] (win 0: all) at cache row slot * ring + key % ring; p32: wide P in halves.
-pub const Window = struct { h: usize, hk: usize, d: usize, win: usize, ring: usize, scale: f32, p32: bool = false, pg: ?Pages = null };
+/// Keys (pos - win, pos] (win 0: all) at row slot * ring + key % ring; p32: P in halves; gqa: tf_wattn_gqa_128 rows.
+pub const Window = struct { h: usize, hk: usize, d: usize, win: usize, ring: usize, scale: f32, p32: bool = false, pg: ?Pages = null, gqa: bool = false };
 
 /// Positions a head dim 256 page holds (a multiple of): the decode chunk, so a chunk and a prompt tile stay in a page.
 pub const page_unit = chunk_keys;
@@ -61,6 +61,11 @@ const rows_smem = [_]u32{ 4 * 32 * 32 * 16 + 8 * 16 * 32 * 4, 2 * 32 * 64 * 16 +
 /// The prompt kernel's instances: head dim 128, 8 warps, 4 or 8 query heads a block (`hpc`), 8 staging slots.
 const prompt_name = "_ZN16tf_window_prompt12wattn_kernelILi128ELi8ELi{d}ELi8EEEvPK13__nv_bfloat16S3_S3_PS1_iiiiifii";
 const prompt_smem: u32 = 8 * 32 * 16 * 16; // NS * HALF * (D / 8) uint4
+/// tf_wattn_gqa_128: four warps (a query head each) over 16 rows, two 64-key K or V slots, two blocks an SM.
+pub const gqa_heads = 4;
+pub const gqa_rows = 16;
+pub const gqa_threads = 128;
+pub const gqa_smem: u32 = 2 * 64 * 128 * 2;
 /// tf_window_decode_tc: four warps' K and V slots of 32 keys (64 KiB), reused for the warps' partials.
 const tc_smem: u32 = 4 * 2 * 32 * 16 * 16;
 
@@ -71,6 +76,7 @@ pub const WindowAttention = struct {
     tc_fn: Function,
     prompt_fns: [2]Function, // 4, then 8 query heads a block
     prompt_pg_fns: [2]Function, // the same over a stream's pages (tf_window_prompt_h4_pg, _h8_pg)
+    gqa_fn: Function, // tf_wattn_gqa_128 (Window.gqa)
     rows: Module, // window_rows.cu
     pages: ?Module = null, // window_pages.cu (loadPages): window_rows.cuh over paged caches
     put_fn: ?Function = null, // tf_wrows_put: rows into paged caches
@@ -102,7 +108,9 @@ pub const WindowAttention = struct {
             for (f.prompt) |pf| try pf.allowDynamicShared(smem);
             if (dim == 512) try f.part.allowDynamicShared(staged_smem);
         }
-        return .{ .mod = mod, .part_fn = try mod.function("tf_window_part"), .merge_fn = try mod.function("tf_window_merge"), .tc_fn = tc: {
+        const gqa_fn = try mod.function("tf_wattn_gqa_128");
+        try gqa_fn.allowDynamicShared(gqa_smem);
+        return .{ .mod = mod, .gqa_fn = gqa_fn, .part_fn = try mod.function("tf_window_part"), .merge_fn = try mod.function("tf_window_merge"), .tc_fn = tc: {
             const f = try mod.function("tf_window_decode_tc");
             try f.allowDynamicShared(tc_smem);
             break :tc f;
@@ -275,6 +283,7 @@ pub const WindowAttention = struct {
         if (w.d != 128 or w.hk == 0 or w.h % w.hk != 0 or grp % 4 != 0) return error.WindowShape;
         if (w.pg) |pg| if (w.win != 0 or pg.tokens == 0 or pg.page_elems > std.math.maxInt(i63)) return error.WindowShape;
         if (n == 0) return;
+        if (w.gqa and w.pg == null) return promptGqa(g.gqa_fn, s, q, kc, vc, out, p0, n, w);
         const hpc: usize = if (grp % 8 == 0) 8 else 4;
         var a: launch_.Args = .{};
         for ([_]u64{ q, kc, vc, out }) |v| a.add(v);
@@ -286,6 +295,21 @@ pub const WindowAttention = struct {
         const rows = 16 * (8 / hpc);
         const cfg: launch_.Config = .{ .grid = .{ .x = @intCast((n + rows - 1) / rows), .y = @intCast(w.hk * (grp / hpc)), .z = 1 }, .block = .{ .x = 256 }, .shared = prompt_smem };
         try launch_.launch((if (w.pg != null) g.prompt_pg_fns else g.prompt_fns)[if (hpc == 8) 1 else 0], cfg, s, &a);
+    }
+
+    /// Head dim 128 prompt rows on tf_wattn_gqa_128 (or the contract's control `f`): a block 16 rows of 4 heads.
+    pub fn promptGqa(f: Function, s: Stream, q: u64, kc: u64, vc: u64, out: u64, p0: usize, n: usize, w: Window) !void {
+        const grp = w.h / w.hk;
+        if (w.d != 128 or w.pg != null or grp % gqa_heads != 0) return error.WindowShape;
+        if (n == 0) return;
+        var a: launch_.Args = .{};
+        for ([_]u64{ q, kc, vc, out }) |v| a.add(v);
+        for ([_]usize{ p0, n, w.h, w.hk, grp }) |v| a.add(@as(i32, @intCast(v)));
+        a.add(w.scale);
+        a.add(@as(i32, @intCast(w.win)));
+        a.add(@as(i32, @intCast(w.ring)));
+        const cfg: launch_.Config = .{ .grid = .{ .x = @intCast((n + gqa_rows - 1) / gqa_rows), .y = @intCast(w.hk * (grp / gqa_heads)), .z = 1 }, .block = .{ .x = gqa_threads }, .shared = gqa_smem };
+        try launch_.launch(f, cfg, s, &a);
     }
 
     /// Wide prompt rows, G up to 16; row i's last key hi[i] (int32, in [p0 + i, p0 + n)) or its position (null).

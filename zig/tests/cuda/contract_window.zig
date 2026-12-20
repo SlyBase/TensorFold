@@ -13,8 +13,11 @@ const wa = cuda.window_attention;
 /// Why the split decode (fp32 weights) runs attention_ref's bound: a score's rounding reaches its weight through exp.
 const split_why = "a score's absolute rounding error is its weight's relative error: gates 1 and 3 hold outputs to attention_ref's bound";
 
-/// A call's fixed heads, window and ring, and its kernels; `pages`: prompt keys in shuffled pages (_pg kernels).
-pub const Cfg = struct { name: []const u8, h: usize, hk: usize, d: usize, win: usize, ring: usize, streams: usize = 1, prompt: bool = false, pages: usize = 0, stale: bool = false, served: []const c.Shape };
+/// A call's heads, window, ring; pages: shuffled prompt pages; gqa: tf_wattn_gqa_128 (gate 3); ctl: its planted twin.
+pub const Cfg = struct { name: []const u8, h: usize, hk: usize, d: usize, win: usize, ring: usize, streams: usize = 1, prompt: bool = false, pages: usize = 0, stale: bool = false, gqa: bool = false, ctl: ?[:0]const u8 = null, served: []const c.Shape };
+
+/// Muse Glimmer's sliding layers: 32 query heads over 2, window 2048, a 6144-row ring (4096-row passes).
+const muse_served = [_]c.Shape{ .{ .rows = 256, .n = 32, .k = 0 }, .{ .rows = 64, .n = 32, .k = 3000 }, .{ .rows = 100, .n = 32, .k = 6100 }, .{ .rows = 33, .n = 32, .k = 2040 } };
 
 pub const cfgs = [_]Cfg{
     // Kolibri's sliding layers (48 heads over 4, window 513): decode on tensor cores, prompt rows 4 heads a block
@@ -27,6 +30,8 @@ pub const cfgs = [_]Cfg{
     .{ .name = "cuda window prompt tf_window_prompt_h4_pg, 48/4 heads, no window, pages of 512", .h = 48, .hk = 4, .d = 128, .win = 0, .ring = 0, .prompt = true, .pages = 512, .served = &.{ .{ .rows = 128, .n = 48, .k = 0 }, .{ .rows = 96, .n = 48, .k = 1500 } } },
     .{ .name = "cuda window prompt tf_window_prompt_h4_pg, 48/4 heads, no window, pages of 37", .h = 48, .hk = 4, .d = 128, .win = 0, .ring = 0, .prompt = true, .pages = 37, .served = &.{ .{ .rows = 128, .n = 48, .k = 0 }, .{ .rows = 96, .n = 48, .k = 700 } } },
     .{ .name = "cuda window prompt tf_window_prompt_h8_pg, 16/2 heads, no window, pages of 64", .h = 16, .hk = 2, .d = 128, .win = 0, .ring = 0, .prompt = true, .pages = 64, .served = &.{ .{ .rows = 64, .n = 16, .k = 100 }, .{ .rows = 48, .n = 16, .k = 0 } } },
+    .{ .name = "cuda window prompt tf_wattn_gqa_128, 32/2 heads, window 2048, ring 6144", .h = 32, .hk = 2, .d = 128, .win = 2048, .ring = 6144, .prompt = true, .gqa = true, .served = &muse_served },
+    .{ .name = "control: tf_wattn_gqa_128 reading its values from the neighbouring 8 dims", .h = 32, .hk = 2, .d = 128, .win = 2048, .ring = 6144, .prompt = true, .gqa = true, .ctl = "tf_ctl_wattn_gqa_128", .served = &muse_served },
     .{ .name = "control: paged prompt rows whose first page id is a spare page's (all NaN)", .h = 48, .hk = 4, .d = 128, .win = 0, .ring = 0, .prompt = true, .pages = 37, .stale = true, .served = &.{ .{ .rows = 128, .n = 48, .k = 0 }, .{ .rows = 96, .n = 48, .k = 700 } } },
 };
 
@@ -38,9 +43,11 @@ fn keyChain(s: c.Shape) usize {
 /// Decode: rows, query heads (n) and the positions' bound (k); prompt: chunk rows, query heads and the chunk's start.
 pub fn spec(f: Cfg) c.Spec {
     const key_tile: usize = if (f.prompt or f.d != 128) 64 else 32;
-    const row_tile: usize = if (f.prompt) 16 * (8 / (if ((f.h / f.hk) % 8 == 0) @as(usize, 8) else 4)) else 0;
+    const row_tile: usize = if (f.gqa) wa.gqa_rows else if (f.prompt) 16 * (8 / (if ((f.h / f.hk) % 8 == 0) @as(usize, 8) else 4)) else 0;
     const k_tile: c.Tile = if (f.prompt) .{ .size = 64, .min = 0 } else .{ .size = key_tile };
-    return .{ .name = f.name, .accum = .f32, .depth = keyChain, .ops = 1, .out = .bf16, .tiles = .{ .{ .size = row_tile }, .{}, k_tile }, .served = f.served, .sums = .{ .why = if (f.d == 128) attn.why else split_why } };
+    var s: c.Spec = .{ .name = f.name, .accum = .f32, .depth = keyChain, .ops = 1, .out = .bf16, .tiles = .{ .{ .size = row_tile }, .{}, k_tile }, .served = f.served, .sums = .{ .why = if (f.d == 128) attn.why else split_why } };
+    if (f.gqa and f.ctl == null) s.replaces = "wattn_kernel<128, 8, 8, 8>";
+    return s;
 }
 
 /// The runner's window kernels: window_attention.cu and window_rows.cu, with window_pages.cu for the paged rows.
@@ -51,10 +58,18 @@ pub fn load(d: *const cuda.Driver) !wa.WindowAttention {
     return w;
 }
 
+/// Cfg.ctl's kernel from the controls image, its shared memory allowed, or null.
+pub fn control(ctl: cuda.Module, f: Cfg) !?cuda.Function {
+    const fun = try ctl.function(f.ctl orelse return null);
+    try fun.allowDynamicShared(wa.gqa_smem);
+    return fun;
+}
+
 pub const Window = struct {
     rig: rig_.Rig,
     f: Cfg,
     g: *const wa.WindowAttention,
+    ctl_fn: ?cuda.Function = null, // Cfg.ctl's kernel from the controls image
     r: ?attn.Ref = null,
     shape: c.Shape = .{ .rows = 0, .n = 0, .k = 0 },
     pos: std.ArrayList(i32) = .empty,
@@ -66,6 +81,7 @@ pub const Window = struct {
     table: u64 = 0, // paged: the stream's row of page ids
     scratch: u64 = 0,
     out: u64 = 0,
+    base: u64 = 0, // gqa: wattn_kernel<128, 8, 8, 8>'s output on the same inputs
 
     pub fn deinit(self: *Window) void {
         const a = self.rig.gpu.gpa;
@@ -75,7 +91,7 @@ pub const Window = struct {
     }
 
     pub fn kernel(self: *Window) g.Kernel {
-        return .{ .spec = spec(self.f), .ctx = self, .vt = &vt, .control = if (self.f.stale) .shapes else null };
+        return .{ .spec = spec(self.f), .ctx = self, .vt = &vt, .control = if (self.f.stale or self.f.ctl != null) .shapes else null };
     }
 
     const vt = g.hooks(Window);
@@ -83,7 +99,7 @@ pub const Window = struct {
     fn win(self: *const Window) wa.Window {
         const f = self.f;
         const pg: ?wa.Pages = if (f.pages > 0) .{ .table = self.table, .page_elems = 2 * f.pages * f.hk * f.d, .tokens = f.pages } else null;
-        return .{ .h = f.h, .hk = f.hk, .d = f.d, .win = f.win, .ring = f.ring, .scale = @floatCast(1 / @sqrt(@as(f64, @floatFromInt(f.d)))), .pg = pg };
+        return .{ .h = f.h, .hk = f.hk, .d = f.d, .win = f.win, .ring = f.ring, .scale = @floatCast(1 / @sqrt(@as(f64, @floatFromInt(f.d)))), .pg = pg, .gqa = f.gqa };
     }
 
     /// A row's position and its cache's first row (stream slot * ring; a prompt's cache holds one stream).
@@ -142,6 +158,7 @@ pub const Window = struct {
         if (f.pages > 0) try self.paged(rng, crow);
         self.scratch = if (f.prompt) 0 else try self.rig.scratch(wa.WindowAttention.scratchBytes(self.win(), n));
         self.out = try self.rig.output(n * f.h * f.d * 2);
+        if (f.gqa) self.base = try self.rig.scratch(n * f.h * f.d * 2);
         return true;
     }
 
@@ -258,10 +275,21 @@ pub const Window = struct {
 
     pub fn run(self: *Window) !void {
         const n = self.shape.rows;
-        if (self.f.prompt) {
+        if (self.ctl_fn) |f| {
+            try wa.WindowAttention.promptGqa(f, self.rig.s, self.dev[0], self.dev[1], self.dev[2], self.out, self.shape.k, n, self.win());
+        } else if (self.f.prompt) {
             try self.g.prompt(self.rig.s, self.dev[0], self.dev[1], self.dev[2], self.out, self.shape.k, n, self.win());
         } else try self.g.decode(self.rig.s, self.dev[0], self.dev[1], self.dev[2], self.out, self.dev[3], self.dev[4], self.win(), self.scratch, n);
         try self.rig.s.synchronize();
+    }
+
+    /// gqa: wattn_kernel<128, 8, 8, 8>'s bytes on the prepared inputs (gate 3's baseline for the replacement).
+    pub fn replaced(self: *Window) ![]const u8 {
+        var w = self.win();
+        w.gqa = false;
+        try self.g.prompt(self.rig.s, self.dev[0], self.dev[1], self.dev[2], self.base, self.shape.k, self.shape.rows, w);
+        try self.rig.s.synchronize();
+        return self.rig.bytes(self.base, self.shape.rows * self.f.h * self.f.d * 2);
     }
 
     pub fn count(self: *Window) usize {

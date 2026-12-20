@@ -1,4 +1,4 @@
-//! Muse Glimmer 1.5 CUDA kernel records: NVFP4 embedding, global prompt attention, W4A4 prompt MLP (nvcc 13.0).
+//! Muse Glimmer 1.5 CUDA kernel records: NVFP4 embedding, prompt attention, fused norms, W4A4 prompt MLP (nvcc 13.0).
 const std = @import("std");
 const registry = @import("registry.zig");
 const R = registry.CudaRecord;
@@ -34,6 +34,26 @@ pub const cuda = [_]R{
     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_narrow", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_narrow", .threads = 256, .dynamic = 80720, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 }, .{ .regs = 187, .static = 0, .bound = 256 } } },
     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_gemm2_swiglu", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_gemm2_swiglu", .threads = 256, .dynamic = 73792, .opt_in = true, .min_sm = 120 }, .usage = .{ .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 }, .{ .regs = 206, .static = 0, .bound = 256 } } },
     .{ .launch = .{ .name = "muse_glimmer_w4a4 tf_mg4_add_rms_quant2", .image = "muse_glimmer_w4a4", .symbol = "tf_mg4_add_rms_quant2", .threads = 256, .min_sm = 120 }, .usage = .{ .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 }, .{ .regs = 79, .static = 128, .bound = 256 } } },
+    .{
+        .launch = .{ .name = "muse_glimmer norms tf_rms_add_rms_rows_bf16h_f32w", .image = "norms", .symbol = "tf_rms_add_rms_rows_bf16h_f32w", .threads = 256 },
+        .usage = .{
+            .{ .regs = 140, .static = 64, .bound = 256 },
+            .{ .regs = 140, .static = 64, .bound = 256 },
+            .{ .regs = 140, .static = 64, .bound = 256 },
+            .{ .regs = 124, .static = 64, .bound = 256 },
+            .{ .regs = 124, .static = 64, .bound = 256 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer tf_wattn_gqa_128", .image = "window_attention", .symbol = "tf_wattn_gqa_128", .threads = 128, .dynamic = 32768 },
+        .usage = .{
+            .{ .regs = 255, .static = 0, .bound = 128 },
+            .{ .regs = 255, .static = 0, .bound = 128 },
+            .{ .regs = 255, .static = 0, .bound = 128 },
+            .{ .regs = 245, .static = 0, .bound = 128 },
+            .{ .regs = 245, .static = 0, .bound = 128 },
+        },
+    },
 };
 
 test "Muse Glimmer records: each launch fits every SM by its measured record" {

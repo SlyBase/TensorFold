@@ -5,6 +5,8 @@
 #include <math.h>
 #include <stdint.h>
 
+#include <type_traits>
+
 #include "attn_odd.cuh"
 #include "common/kv_pages.cuh"
 #include "common/qmm_frag.cuh"
@@ -58,20 +60,21 @@ __device__ __forceinline__ float rowsum(const float (&c)[8]) {
                      __fadd_rn(__fadd_rn(w[1], w[5]), __fadd_rn(w[3], w[7])));
 }
 
-// ODD: every NaN and infinite value leaves the mma, and the rows that see them add them back at float64's weights.
-template <int D, int WARPS, int HPC, int NS, bool ODD, typename... P> // P: empty, or one Pg read as tab[k / tok]
+// ODD: NaN/Inf leave the mma and rows add them back at float64's weights; XY: block (bx, by), else blockIdx.
+template <int D, int WARPS, int HPC, int NS, bool ODD, bool XY = false, typename... P> // P: empty, or one Pg read as tab[k / tok]
 __device__ __forceinline__ bool wattn_rows(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
                                            const __nv_bfloat16* __restrict__ vc, __nv_bfloat16* __restrict__ out,
                                            int p0, int W, int H, int HK, int G, float scale, int win, int ring,
-                                           P... pg) {
+                                           int bx, int by, P... pg) {
     constexpr int C = D / 8, K16 = D / 16, NB = D / 8, RB = WARPS / HPC, THREADS = 32 * WARPS;
     constexpr bool QREG = D <= 128;               // the queries' fragments stay in registers, else in shared memory
     extern __shared__ uint4 wsmem[];
     uint4* slots = wsmem;
     uint4* qs = wsmem + NS * HALF * C;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, qd = lane % 4, mt = lane / 8;
-    const int groups = G / HPC, hk = blockIdx.y / groups, hg = blockIdx.y % groups;
-    const int row0 = blockIdx.x * 16 * RB, last = min(row0 + 16 * RB, W) - 1;
+    const unsigned ux = XY ? unsigned(bx) : blockIdx.x, uy = XY ? unsigned(by) : blockIdx.y; // unsigned, as blockIdx
+    const int groups = G / HPC, hk = uy / groups, hg = uy % groups;
+    const int row0 = ux * 16 * RB, last = min(row0 + 16 * RB, W) - 1;
     const int head = hk * G + hg * HPC + warp % HPC, wrow = row0 + (warp / HPC) * 16;
     // the first tile any row of the block sees: its first row's window start (win 0: key 0)
     const int t0 = win > 0 ? max(p0 + row0 - win + 1, 0) / BN : 0;
@@ -282,7 +285,7 @@ template <int D, int WARPS, int HPC, int NS>
 __device__ __noinline__ void wattn_odd(const __nv_bfloat16* q, const __nv_bfloat16* kc, const __nv_bfloat16* vc,
                                        __nv_bfloat16* out, int p0, int W, int H, int HK, int G, float scale, int win,
                                        int ring) {
-    wattn_rows<D, WARPS, HPC, NS, true>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring);
+    wattn_rows<D, WARPS, HPC, NS, true>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, 0, 0);
 }
 
 template <int D, int WARPS, int HPC, int NS>
@@ -290,7 +293,7 @@ __global__ void __launch_bounds__(32 * WARPS, 1)
 wattn_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
              const __nv_bfloat16* __restrict__ vc, __nv_bfloat16* __restrict__ out, int p0, int W, int H, int HK,
              int G, float scale, int win, int ring) {
-    if (wattn_rows<D, WARPS, HPC, NS, false>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring))
+    if (wattn_rows<D, WARPS, HPC, NS, false>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, 0, 0))
         wattn_odd<D, WARPS, HPC, NS>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring);
 }
 
@@ -299,7 +302,7 @@ template <int D, int WARPS, int HPC, int NS>
 __device__ __noinline__ void wattn_odd_pg(const __nv_bfloat16* q, const __nv_bfloat16* kc, const __nv_bfloat16* vc,
                                           __nv_bfloat16* out, int p0, int W, int H, int HK, int G, float scale,
                                           int win, int ring, Pg pg) {
-    wattn_rows<D, WARPS, HPC, NS, true>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, pg);
+    wattn_rows<D, WARPS, HPC, NS, true>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, 0, 0, pg);
 }
 
 // wattn_kernel over a stream's pages: kc/vc a layer's region, tab the stream's row of page ids.
@@ -309,7 +312,7 @@ __device__ __forceinline__ void wattn_pg(const __nv_bfloat16* __restrict__ q, co
                                          int W, int H, int HK, int G, float scale, int win, int ring,
                                          const int* __restrict__ tab, long long page, int tok) {
     const Pg pg{tab, page, tok, 0};
-    if (wattn_rows<D, WARPS, HPC, NS, false>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, pg))
+    if (wattn_rows<D, WARPS, HPC, NS, false>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, 0, 0, pg))
         wattn_odd_pg<D, WARPS, HPC, NS>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, pg);
 }
 
@@ -564,6 +567,8 @@ extern "C" __global__ void __launch_bounds__(128) tf_window_decode_tc(
     if (decode_tc_rows<false>(q, kc, vc, out, pos, slot, h, hk, win, ring, scale))
         decode_tc_odd(q, kc, vc, out, pos, slot, h, hk, win, ring, scale);
 }
+
+#include "window_attention_gqa.cuh"
 
 } // namespace tf_window_prompt
 

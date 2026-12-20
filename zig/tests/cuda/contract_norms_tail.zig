@@ -11,8 +11,8 @@ const rows = core.contract.rows;
 const ref = core.norms_ref;
 const bfr = core.bf16_round;
 
-/// Kernels by output (y, residual h; add_: add_rms_h; moe_: on 8 bf16 or fp32 expert slots), controls drop a rounding.
-pub const Which = enum { round_y, round_h, once_y, once_h, add_y, add_h, moe_bf16_y, moe_bf16_h, moe_f32_y, moe_f32_h, parts_once_y, parts_round_y, drop_branch_row, drop_branch_out, drop_sum, drop_row, moe_keep_f32 };
+/// Kernels by output (y, h; add_: add_rms_h; moe_: 8 expert slots; fused_: rms, add_rms_h); controls drop a rounding.
+pub const Which = enum { round_y, round_h, once_y, once_h, add_y, add_h, moe_bf16_y, moe_bf16_h, moe_f32_y, moe_f32_h, parts_once_y, parts_round_y, fused_y, fused_h, drop_branch_row, drop_branch_out, drop_sum, drop_row, moe_keep_f32 };
 
 /// Nemotron's expert slots a row: top 6 routed, then 2 shared of weight 1.
 pub const moe_slots = 8;
@@ -55,6 +55,8 @@ pub fn spec(which: Which) c.Spec {
             .moe_f32_h => "cuda norm tf_moe_add_rms_rows_bf16h (h = x + bf16 combine of 8 fp32 slots), residual h",
             .parts_once_y => "cuda norm parts tf_rms_rows_bf16h_parts (strided rows, rounded once, two parts a row), output y",
             .parts_round_y => "cuda norm parts tf_rms_rows_bf16h_parts_round (strided rows, MLX's, two parts a row), output y",
+            .fused_y => "cuda norm tf_rms_add_rms_rows_bf16h_f32w (h += bf16 rms(x) wb, fp32 weights), output y",
+            .fused_h => "cuda norm tf_rms_add_rms_rows_bf16h_f32w (h += bf16 rms(x) wb, fp32 weights), residual h",
             .drop_branch_row => "control: MLX tail without the branch's normalized-row rounding",
             .drop_branch_out => "control: MLX tail without the branch output's rounding",
             .drop_sum => "control: MLX tail without the sum's rounding before the scalar",
@@ -71,11 +73,13 @@ pub fn spec(which: Which) c.Spec {
         .ops = 8,
         .mids = 4, // a rounding point decided the other way by the fp32 inverse: two output half-ulps a point
         .out = .bf16,
+        .replaces = if (fused(which)) "tf_rms_rows_bf16 then tf_add_rms_rows_bf16h_f32w" else null,
         .tiles = .{ .{}, .{}, .{ .size = 2048, .step = 64, .min = 64 } },
         .served = switch (which) {
             .add_y, .add_h, .moe_bf16_y, .moe_bf16_h, .moe_f32_y, .moe_f32_h, .moe_keep_f32 => &.{ .{ .rows = 16, .n = 2688, .k = 2688 }, .{ .rows = 300, .n = 2688, .k = 2688 } }, // Nemotron's residual
             .parts_once_y => &.{ .{ .rows = 32, .n = 2688, .k = 2688 }, .{ .rows = 2, .n = 2688, .k = 2688 } }, // its MTP halves
             .parts_round_y => &.{ .{ .rows = 128, .n = 512, .k = 512 }, .{ .rows = 2400, .n = 512, .k = 512 } }, // its Mamba groups
+            .fused_y, .fused_h => &.{ .{ .rows = 16, .n = 6656, .k = 6656 }, .{ .rows = 300, .n = 6656, .k = 6656 } }, // Muse Glimmer's residual
             else => &.{ .{ .rows = 17, .n = 3840, .k = 3840 }, .{ .rows = 3, .n = 5376, .k = 5376 }, .{ .rows = 16, .n = 1152, .k = 1152 } }, // Gemma 4 12B, 31B; Hy4-flash ViT PatchMerger
         },
         .sums = .{ .f16 = 40, .bf16 = 0, .why = if (hView(which) and moe(which)) why_slots else why },
@@ -84,7 +88,7 @@ pub fn spec(which: Which) c.Spec {
 
 pub fn control(which: Which) ?g.Gate {
     return switch (which) {
-        .round_y, .round_h, .once_y, .once_h, .add_y, .add_h, .moe_bf16_y, .moe_bf16_h, .moe_f32_y, .moe_f32_h, .parts_once_y, .parts_round_y => null,
+        .round_y, .round_h, .once_y, .once_h, .add_y, .add_h, .moe_bf16_y, .moe_bf16_h, .moe_f32_y, .moe_f32_h, .parts_once_y, .parts_round_y, .fused_y, .fused_h => null,
         else => .shapes,
     };
 }
@@ -98,14 +102,14 @@ pub fn symbol(which: Which) [:0]const u8 {
 
 fn round(which: Which) bool {
     return switch (which) {
-        .once_y, .once_h, .add_y, .add_h, .moe_bf16_y, .moe_bf16_h, .moe_f32_y, .moe_f32_h, .moe_keep_f32, .parts_once_y => false,
+        .once_y, .once_h, .add_y, .add_h, .moe_bf16_y, .moe_bf16_h, .moe_f32_y, .moe_f32_h, .moe_keep_f32, .parts_once_y, .fused_y, .fused_h => false,
         else => true,
     };
 }
 
 fn hView(which: Which) bool {
     return switch (which) {
-        .round_h, .once_h, .add_h, .moe_bf16_h, .moe_f32_h, .moe_keep_f32 => true,
+        .round_h, .once_h, .add_h, .moe_bf16_h, .moe_f32_h, .moe_keep_f32, .fused_h => true,
         else => false,
     };
 }
@@ -117,6 +121,11 @@ fn residual(which: Which) bool {
 
 fn branch(which: Which) bool {
     return residual(which) and which != .add_y and which != .add_h and !moe(which);
+}
+
+/// The branch norm and the add in one launch, fp32 weights, no scalar: Muse Glimmer's two norms around a residual add.
+fn fused(which: Which) bool {
+    return which == .fused_y or which == .fused_h;
 }
 
 fn moe(which: Which) bool {
@@ -159,6 +168,9 @@ pub const Tail = struct {
     ys: u64 = 0, // moe_'s expert slots [rows, slots, width] and their weights [rows, slots]
     wt: u64 = 0,
     out: [3]u64 = undefined, // h, y, xs
+    w32: [2]u64 = undefined, // fused_: wb and w as fp32
+    base: [4]u64 = undefined, // fused_: the replaced launches' branch, h, y, xs
+    r: []const u16 = &.{}, // fused_: the residual h starts as, uploaded into out[0] before each launch
     msg: [200]u8 = undefined,
 
     pub fn deinit(self: *Tail) void {
@@ -256,7 +268,7 @@ pub const Tail = struct {
             }
         }
         const br = branch(self.which);
-        self.k = .{ .rows = shape.rows, .width = width, .round = round(self.which), .x = x, .w = w, .r = if (residual(self.which) and !mo) r else null, .wb = if (br) wb else null, .sc = if (br) sc else null, .moe = if (mo) .{ .slots = moe_slots, .ys = ys, .wt = wt } else null, .chain_sums = mo or !residual(self.which) };
+        self.k = .{ .rows = shape.rows, .width = width, .round = round(self.which), .x = x, .w = w, .r = if (residual(self.which) and !mo) r else null, .wb = if (br) wb else null, .sc = if (br and !fused(self.which)) sc else null, .moe = if (mo) .{ .slots = moe_slots, .ys = ys, .wt = wt } else null, .chain_sums = mo or !residual(self.which) };
         for ([_][]const u8{ std.mem.sliceAsBytes(x), std.mem.sliceAsBytes(r), std.mem.sliceAsBytes(wb), std.mem.asBytes(&sc), std.mem.sliceAsBytes(w) }, &self.dev) |bytes, *d| d.* = try self.rig.input(bytes);
         if (hView(self.which)) {
             self.out[0] = try self.rig.output(n * 2);
@@ -266,6 +278,15 @@ pub const Tail = struct {
             self.out[0] = try self.rig.output(n * 2);
         }
         self.out[2] = try self.rig.output(n / 64 * 4);
+        if (fused(self.which)) {
+            for ([_][]const u16{ wb, w }, &self.w32) |bf, *d| {
+                const f = try a.alloc(f32, width);
+                for (f, bf) |*v, b| v.* = @floatCast(bfr.value(b));
+                d.* = try self.rig.input(std.mem.sliceAsBytes(f));
+            }
+            for ([_]usize{ n * 2, n * 2, n * 2, n / 64 * 4 }, &self.base) |len, *d| d.* = try self.rig.scratch(len);
+            self.r = r;
+        }
         if (mo) {
             const bytes = try a.alloc(u8, ys.len * @as(usize, if (slotKind(self.which) == .f32) 4 else 2));
             for (ys, 0..) |y, i| {
@@ -298,6 +319,9 @@ pub const Tail = struct {
             args.add(@as(c_int, @intCast(k.width)));
             args.add(@as(f32, 1e-6));
             try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(k.rows), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &args);
+        } else if (fused(self.which)) {
+            try self.upload(self.out[0]);
+            try self.norms.rmsAddRmsH(s, self.dev[0], self.w32[0], 1e-6, self.out[0], self.w32[1], self.out[1], self.out[2], k.rows, k.width, 1e-6);
         } else if (!residual(self.which)) {
             const p = partsOf(k.rows); // contract row i is part i % p of row i / p, so the rows stay contiguous
             try self.norms.rmsParts(s, self.dev[0], p * k.width, @intCast(k.width), self.dev[4], 0, self.out[1], p * k.width, k.width, self.out[2], k.rows / p, p, k.width, 1e-6, k.round);
@@ -305,6 +329,30 @@ pub const Tail = struct {
             try self.norms.addRmsH(s, self.dev[0], self.dev[1], self.dev[4], .bf16, self.out[0], self.out[1], self.out[2], k.rows, k.width, 1e-6);
         } else try self.norms.addRmsTail(s, self.dev[0], self.dev[1], self.dev[4], self.out[0], self.out[1], self.out[2], k.rows, k.width, 1e-6, .{ .round = k.round, .branch = self.dev[2], .scalar = self.dev[3] });
         try s.synchronize();
+    }
+
+    /// The residual's starting rows into h: fused_ adds the branch into h in place.
+    fn upload(self: *Tail, h: u64) !void {
+        try self.rig.s.synchronize();
+        const b: cuda.DeviceBuffer = .{ .d = self.rig.gpu.d, .ptr = h, .len = self.r.len * 2 };
+        try b.upload(0, std.mem.sliceAsBytes(self.r));
+    }
+
+    /// fused_'s baseline: tf_rms_rows_bf16 then tf_add_rms_rows_bf16h_f32w, bytes in output order (h first for h).
+    pub fn replaced(self: *Tail) ![]const u8 {
+        const s = self.rig.s;
+        const k = self.k;
+        const n = k.rows * k.width;
+        try self.upload(self.base[1]);
+        try self.norms.rms(s, self.dev[0], .bf16, self.w32[0], self.base[0], .bf16, k.rows, k.width, 1e-6);
+        try self.norms.addRmsH(s, self.base[0], self.base[1], self.w32[1], .f32, self.base[1], self.base[2], self.base[3], k.rows, k.width, 1e-6);
+        const a = self.arena.?.allocator();
+        const out = try a.alloc(u8, 2 * n * 2 + n / 64 * 4);
+        const first: usize, const second: usize = if (hView(self.which)) .{ 1, 2 } else .{ 2, 1 };
+        @memcpy(out[0 .. n * 2], try self.rig.bytes(self.base[first], n * 2));
+        @memcpy(out[n * 2 .. 2 * n * 2], try self.rig.bytes(self.base[second], n * 2));
+        @memcpy(out[2 * n * 2 ..], try self.rig.bytes(self.base[3], n / 64 * 4));
+        return out;
     }
 
     pub fn count(self: *Tail) usize {

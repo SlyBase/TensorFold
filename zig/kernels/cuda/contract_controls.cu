@@ -219,7 +219,6 @@ extern "C" __global__ void tf_ctl_vit_unrounded_bias(const float* ACC, const __n
     O[at] = __float2bfloat16_rn(__fadd_rn(__fadd_rn(ACC[at], __bfloat162float(BIAS[c])), __bfloat162float(R[at])));
 }
 
-
 // Gate 3: vit.cu's LayerNorm rows (8192 wide) keeping the points in `keep`; the shapes gate must go red.
 #include "vit_norm.cuh"
 
@@ -501,6 +500,7 @@ extern "C" __global__ void __launch_bounds__(GQA_THREADS, 2) tf_ctl_pattn_gqa_12
     int W, int H, int HK, int G, float scale, const int* __restrict__ PT, long long PS) {
     gqa_rows(q, kc, vc, out, p0, W, H, HK, G, scale, PT, PS);
 }
+#include "contract_ctl_wattn_gqa.cuh"
 }  // namespace tf_prefill_attention
 #include "contract_ctl_router.cuh"
 #include "contract_glm_mtp_pick.cuh"
