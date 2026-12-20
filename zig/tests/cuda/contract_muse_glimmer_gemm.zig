@@ -479,7 +479,7 @@ pub const Gemm = struct {
         threads.run(Job, list[0..used], .normal);
     }
 
-    /// SwiGLU: the distance from float64 to the far end of the output's interval; the others keep the generic bound.
+    /// SwiGLU: float64 to the interval's far bf16 end, so a far-end output reads 1.000 (GB10: holds at 0.05x error)
     pub fn bounds(self: *Gemm, want: []const f64, _: []const f64, allow: []f64) !void {
         if (!paired(self.kind)) return;
         for (allow, want, self.lo, self.hi) |*l, w, lo, hi| l.* = @max(@max(w - lo, hi - w), 0);
