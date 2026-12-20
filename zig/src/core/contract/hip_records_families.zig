@@ -13,7 +13,6 @@ pub const records = .{
     @import("hip_records_inkling2_norms.zig").records,
     @import("hip_records_joint.zig").records,
     @import("hip_records_lighton_ocr.zig").records,
-    @import("hip_records_muse_glimmer.zig").records,
     @import("hip_records_qwen_vision.zig").records,
     @import("hip_records_relu2_widths.zig").records,
     @import("hip_records_tfq6.zig").records,
