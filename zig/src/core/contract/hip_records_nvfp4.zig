@@ -75,3 +75,61 @@ pub const records = [_]Record{
         },
     },
 };
+
+/// gfx12's NVFP4 W4A16 WMMA launches (quant/nvfp4_wmma.hpp), after the frozen base table.
+pub const wmma_records = [_]Record{
+    .{
+        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, 16 rows", .symbol = "tf_nv4_r16", .image = "affine_tiles", .threads = 256 },
+        .usage = .{
+            .{ .vgprs = 0, .served = false },
+            .{ .vgprs = 0, .served = false },
+            .{ .vgprs = 0, .served = false },
+            .{ .vgprs = 119, .sgprs = 28, .lds = 8192, .private = 0, .bound = 256, .wave = 32 },
+        },
+    },
+    .{
+        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, 32 rows", .symbol = "tf_nv4_r32", .image = "affine_tiles", .threads = 256 },
+        .usage = .{
+            .{ .vgprs = 0, .served = false },
+            .{ .vgprs = 0, .served = false },
+            .{ .vgprs = 0, .served = false },
+            .{ .vgprs = 147, .sgprs = 28, .lds = 16384, .private = 0, .bound = 256, .wave = 32 },
+        },
+    },
+    .{
+        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, SwiGLU 32 rows paired", .symbol = "tf_nv4_r32_pair", .image = "affine_tiles", .threads = 256 },
+        .usage = .{
+            .{ .vgprs = 0, .served = false },
+            .{ .vgprs = 0, .served = false },
+            .{ .vgprs = 0, .served = false },
+            .{ .vgprs = 229, .sgprs = 30, .lds = 16384, .private = 0, .bound = 256, .wave = 32 },
+        },
+    },
+    .{
+        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, 64 rows", .symbol = "tf_nv4_r64", .image = "affine_tiles", .threads = 256 },
+        .usage = .{
+            .{ .vgprs = 0, .served = false },
+            .{ .vgprs = 0, .served = false },
+            .{ .vgprs = 0, .served = false },
+            .{ .vgprs = 207, .sgprs = 32, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
+        },
+    },
+    .{
+        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA, 128 rows", .symbol = "tf_nv4_r128", .image = "affine_tiles", .threads = 256 },
+        .usage = .{
+            .{ .vgprs = 0, .served = false },
+            .{ .vgprs = 0, .served = false },
+            .{ .vgprs = 0, .served = false },
+            .{ .vgprs = 256, .sgprs = 42, .lds = 65536, .private = 40, .bound = 256, .wave = 32 },
+        },
+    },
+    .{
+        .launch = .{ .name = "ModelOpt NVFP4 W4A16 WMMA records repack", .symbol = "tf_nv4_pack", .image = "affine_tiles", .threads = 256 },
+        .usage = .{
+            .{ .vgprs = 20, .sgprs = 22, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 18, .sgprs = 22, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 17, .sgprs = 22, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 17, .sgprs = 24, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
+        },
+    },
+};

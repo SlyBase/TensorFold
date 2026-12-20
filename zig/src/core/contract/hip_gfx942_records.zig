@@ -59,10 +59,21 @@ const muse_glimmer_vision = [_]Row{
     .{ .symbol = "tf_mgv_attention96", .usage = .{ .vgprs = 120, .sgprs = 30, .lds = 0, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
 };
 
+// NVFP4 W4A16 WMMA (group 7) postdates the pinned TSV too; measured with the same compiler: traps, then the repack.
+const nv4_rows = [_]Row{
+    affineTrap("tf_nv4_r16", 256),
+    affineTrap("tf_nv4_r32", 256),
+    affineTrap("tf_nv4_r32_pair", 256),
+    affineTrap("tf_nv4_r64", 256),
+    affineTrap("tf_nv4_r128", 256),
+    .{ .symbol = "tf_nv4_pack", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
+};
+
 pub fn find(symbol: []const u8) ?*const Row {
     for (&rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     for (&affine_traps) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     for (&muse_glimmer_vision) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+    for (&nv4_rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     return null;
 }
 
@@ -110,6 +121,11 @@ pub const unserved = [_][]const u8{
     "tf_fn_sparse_vreg1_gate_bf16",
     "tf_fn_sparse_vreg1_gate_batch_f16",
     "tf_fn_sparse_vreg1_gate_batch_bf16",
+    nv4_rows[0].symbol,
+    nv4_rows[1].symbol,
+    nv4_rows[2].symbol,
+    nv4_rows[3].symbol,
+    nv4_rows[4].symbol,
 };
 
 pub const Architecture = struct { name: []const u8, wave: u32, vector_total: u32, lds: u32, threads: u32 };

@@ -17,8 +17,8 @@ pub const record: usize = 2304;
 pub const most_parts: usize = 4;
 /// Rows one launch serves; `go` runs wider calls in slices of this many.
 pub const most_rows: usize = 128;
-/// From this depth a wave reads two adjacent tiles: measured on gfx1201 for down (k 19968), not for k 6656.
-const pair_k: usize = 16384;
+/// Waves a workgroup (quant/nvfp4_wmma.hpp's kNv4LdsWaves).
+const waves: u32 = 8;
 
 /// What the launch stores: f32, BF16, or BF16 silu(part 0) * part 1 into part 0's out (gate | up, equal shapes).
 pub const Epi = enum(c_int) { f32 = 0, bf16 = 1, swiglu = 2 };
@@ -58,9 +58,9 @@ pub fn fits(n: usize, k: usize) bool {
 }
 
 pub const Kernels = struct {
-    /// Up to 16, 32, 64 and 128 rows; pairs (two tiles a wave) up to 16 and 32.
+    /// Up to 16, 32, 64 and 128 rows, and SwiGLU's 17 to 32 rows with gate and up on one wave.
     rows: [4]Function,
-    pairs: [2]Function,
+    pair32: Function,
     pack_fn: Function,
     /// Only gfx12 builds carry the WMMA bodies; elsewhere the symbols trap and `go` refuses.
     wmma12: bool,
@@ -69,7 +69,7 @@ pub const Kernels = struct {
     pub fn load(tiles: Module, wmma12: bool) Error!Kernels {
         return .{
             .rows = .{ try tiles.function("tf_nv4_r16"), try tiles.function("tf_nv4_r32"), try tiles.function("tf_nv4_r64"), try tiles.function("tf_nv4_r128") },
-            .pairs = .{ try tiles.function("tf_nv4_r16_pair"), try tiles.function("tf_nv4_r32_pair") },
+            .pair32 = try tiles.function("tf_nv4_r32_pair"),
             .pack_fn = try tiles.function("tf_nv4_pack"),
             .wmma12 = wmma12,
         };
@@ -97,19 +97,18 @@ pub const Kernels = struct {
         var done: usize = 0;
         while (done < m) : (done += most_rows) {
             const rows = @min(most_rows, m - done);
-            // pairs (gate and up, or adjacent tiles of a deep k) stop at 32 rows; past it gate and up meet in LDS
-            const pair = rows <= 32 and (epi == .swiglu or kdim >= pair_k);
-            var a = retile(base, parts, epi, pair);
+            const which: usize = if (rows <= 16) 0 else if (rows <= 32) 1 else if (rows <= 64) 2 else 3;
+            const pair = which == 1 and epi == .swiglu;
+            var a = retile(base, parts, epi);
             a.x = x + done * ldx * 2;
             a.m = @intCast(rows);
             for (a.mem[0..parts.len], parts) |*mem, p| mem.out = p.out + done * p.ldo * width;
-            const which: usize = if (rows <= 16) 0 else if (rows <= 32) 1 else if (rows <= 64) 2 else 3;
-            const waves: u32 = if (which == 0) 4 else 8;
-            const per: u32 = if (which >= 2 and epi == .swiglu) waves / 2 else waves;
+            // eight waves a workgroup, one tile each; SwiGLU's gate and up take two waves unless paired
+            const per: u32 = if (epi == .swiglu and !pair) waves / 2 else waves;
             var la: hl.Args = .{};
             try la.add(a);
             const grid: u32 = (@as(u32, @intCast(a.tiles)) + per - 1) / per;
-            try go_(r, if (pair) k.pairs[which] else k.rows[which], .{ .x = grid }, .{ .x = waves * 32 }, s, &la);
+            try go_(r, if (pair) k.pair32 else k.rows[which], .{ .x = grid }, .{ .x = waves * 32 }, s, &la);
         }
     }
 
@@ -132,10 +131,10 @@ pub fn args(x: u64, ldx: usize, m: usize, kdim: usize, parts: []const Part, epi:
     return a;
 }
 
-/// Each member's cumulative tiles for the chosen width: 16 columns a tile, 32 for adjacent pairs.
-fn retile(a: Args, parts: []const Part, epi: Epi, pair: bool) Args {
+/// Each member's cumulative 16-column tiles; SwiGLU counts gate's only.
+fn retile(a: Args, parts: []const Part, epi: Epi) Args {
     var b = a;
-    const cols: usize = if (pair and epi != .swiglu) 32 else 16;
+    const cols: usize = 16;
     var total: usize = 0;
     for (parts, 0..) |p, i| {
         if (epi == .swiglu and i == 1) {

@@ -20,7 +20,6 @@ namespace rocm {
 constexpr int kNv4Block = 256;    // K a record covers
 constexpr int kNv4Record = 2304;  // bytes a record: 2048 of codes, 256 of scales
 constexpr int kNv4Members = 4;    // projections one launch may group
-constexpr int kNv4Threads = 128;  // four waves a workgroup, one tile each
 
 // One projection of a grouped launch: its codes, scales, global scale, outputs and their row stride.
 struct Nv4Member {
@@ -175,128 +174,8 @@ __device__ __forceinline__ void nv4_store(const Nv4Wmma& a, const Nv4Tile& tile,
     }
 }
 
-// One wave a tile of NT 16-column pieces and MT 16-row pieces, each output one WMMA chain over all of K in order.
-template <int MT, int NT, class Step = Nv4Exact, int DEPTH = 2>
-__device__ __forceinline__ void nv4_wmma_tile(const Nv4Wmma& a) {
-#if TF_DEVICE_WMMA_GFX12
-    const int lane = threadIdx.x & 31;
-    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
-    const int c16 = lane & 15, h = lane >> 4;
-    const int t = blockIdx.x * (blockDim.x >> 5) + wave;
-    if (t >= a.tiles) return;
-    const Nv4Tile tile = nv4_tile<NT>(a, t);
-    const int b0 = 0, b1 = a.k / kNv4Block;
-    const nv4_u32x4* wp[NT];
-    const nv4_u32x2* sp[NT];
-#pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
-        wp[nt] = reinterpret_cast<const nv4_u32x4*>(tile.rec[nt]) + lane;
-        sp[nt] = reinterpret_cast<const nv4_u32x2*>(tile.rec[nt] + 2048) + lane;
-    }
-    const __bf16* x = static_cast<const __bf16*>(a.x);
-    const nv4_u32x4* xp[MT];
-    bool live[MT];
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt) {
-        const int r = mt * 16 + c16;
-        live[mt] = r < a.m;
-        xp[mt] = reinterpret_cast<const nv4_u32x4*>(x + static_cast<long long>(live[mt] ? r : 0) * a.ldx + h * 128);
-    }
-
-    nv4_f32x8 acc[NT][MT];
-#pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) acc[nt][mt] = nv4_f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-    }
-
-    // Weights run DEPTH blocks ahead; a block's activations load before the next weights so waits never cover them.
-    constexpr bool kWhole = MT <= 2;
-    nv4_u32x4 wn[DEPTH][NT][4];
-    nv4_u32x2 sn[DEPTH][NT];
-    auto fetch = [&](int d, int b) {
-#pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
-#pragma unroll
-            for (int q = 0; q < 4; ++q) wn[d][nt][q] = __builtin_nontemporal_load(wp[nt] + b * (kNv4Record / 16) + q * 32);
-            sn[d][nt] = __builtin_nontemporal_load(sp[nt] + b * (kNv4Record / 8));
-        }
-    };
-#pragma unroll
-    for (int d = 0; d < DEPTH; ++d) {
-        if (b0 + d < b1) fetch(d, b0 + d);
-    }
-    for (int b = b0; b < b1; ++b) {
-        nv4_u32x4 xw[kWhole ? MT : 1][kWhole ? 16 : 1];
-        if constexpr (kWhole) {
-#pragma unroll
-            for (int mt = 0; mt < MT; ++mt) {
-#pragma unroll
-                for (int j = 0; j < 16; ++j) xw[mt][j] = live[mt] ? xp[mt][b * 32 + j] : nv4_u32x4{0, 0, 0, 0};
-            }
-        }
-        nv4_u32x4 wc[NT][4];
-        nv4_u32x2 sc[NT];
-#pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
-#pragma unroll
-            for (int q = 0; q < 4; ++q) wc[nt][q] = wn[0][nt][q];
-            sc[nt] = sn[0][nt];
-        }
-#pragma unroll
-        for (int d = 0; d + 1 < DEPTH; ++d) {
-#pragma unroll
-            for (int nt = 0; nt < NT; ++nt) {
-#pragma unroll
-                for (int q = 0; q < 4; ++q) wn[d][nt][q] = wn[d + 1][nt][q];
-                sn[d][nt] = sn[d + 1][nt];
-            }
-        }
-        if (b + DEPTH < b1) fetch(DEPTH - 1, b + DEPTH);
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            nv4_u32x4 xa[MT][4];
-#pragma unroll
-            for (int mt = 0; mt < MT; ++mt) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    if constexpr (kWhole) xa[mt][j] = xw[mt][q * 4 + j];
-                    else xa[mt][j] = live[mt] ? xp[mt][b * 32 + q * 4 + j] : nv4_u32x4{0, 0, 0, 0};
-                }
-            }
-#pragma unroll
-            for (int gg = 0; gg < 2; ++gg) {
-                Nv4Table tb[NT];
-#pragma unroll
-                for (int nt = 0; nt < NT; ++nt) {
-                    const unsigned sw = sc[nt][q >> 1];
-                    const int by = (q & 1) * 2 + gg;
-                    tb[nt] = by == 0 ? nv4_table<0>(sw) : by == 1 ? nv4_table<1>(sw) : by == 2 ? nv4_table<2>(sw) : nv4_table<3>(sw);
-                }
-#pragma unroll
-                for (int hs = 0; hs < 2; ++hs) {
-                    const int j = gg * 2 + hs;
-#pragma unroll
-                    for (int nt = 0; nt < NT; ++nt) {
-                        const nv4_bf16x8 bf = nv4_dequant(tb[nt], wc[nt][q][j]);
-#pragma unroll
-                        for (int mt = 0; mt < MT; ++mt) {
-                            acc[nt][mt] = Step::mma(__builtin_bit_cast(nv4_bf16x8, xa[mt][j]), bf, acc[nt][mt]);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    nv4_store<MT, NT>(a, tile, acc, c16, h);
-#else
-    __builtin_trap();
-#endif
-}
-
-// More rows: the workgroup stages each block's activations in LDS once for its kNv4LdsWaves waves, then every wave
-// runs the register path's exact WMMA sequence on its own tile and its MT / MS row pieces. Slot h * 16 + (c16 ^ (4q + j))
+// The workgroup stages each block's activations in LDS once for its W waves, then every wave runs the same WMMA
+// sequence on its own tile and its MT / MS row pieces, each output one chain over all of K in order. Slot h * 16 + (c16 ^ (4q + j))
 // keeps both the row stores and the fragment reads free of bank conflicts. SwiGLU with NT = 1 puts gate and up tiles on
 // different waves and hands the up sums over in LDS.
 constexpr int kNv4LdsWaves = 8;
@@ -486,13 +365,10 @@ __device__ __forceinline__ void nv4_pack(const uint8_t* codes, const uint8_t* sc
 }  // namespace rocm
 }  // namespace tf
 
-// Up to 16 rows each wave reads its own activations; past 16 the workgroup shares them through LDS. Pairs read two
-// 16-column tiles a wave (adjacent tiles, or gate and up for the SwiGLU epilogue).
-extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4Threads) tf_nv4_r16(tf::rocm::Nv4Wmma a) {
-    tf::rocm::nv4_wmma_tile<1, 1>(a);
-}
-extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4Threads) tf_nv4_r16_pair(tf::rocm::Nv4Wmma a) {
-    tf::rocm::nv4_wmma_tile<1, 2>(a);
+#ifndef TF_NV4_NO_ENTRIES
+// One tile a wave; SwiGLU's 17 to 32 rows keep gate and up on one wave (pair), elsewhere they meet in LDS.
+extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r16(tf::rocm::Nv4Wmma a) {
+    tf::rocm::nv4_wmma_lds<1, 1>(a);
 }
 extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r32(tf::rocm::Nv4Wmma a) {
     tf::rocm::nv4_wmma_lds<2, 1>(a);
@@ -510,3 +386,4 @@ extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4
 extern "C" __global__ void __launch_bounds__(256) tf_nv4_pack(const uint8_t* codes, const uint8_t* scales, uint8_t* pack, int n, int k) {
     tf::rocm::nv4_pack(codes, scales, pack, n, k);
 }
+#endif

@@ -33,6 +33,7 @@ const heads_rows_k = @import("contract_heads_rows.zig");
 const dense_k = @import("contract_dense.zig");
 const nvfp4_k = @import("contract_nvfp4.zig");
 const nvfp4_routed_k = @import("contract_nvfp4_routed.zig");
+const nv4_wmma_k = @import("contract_nvfp4_wmma.zig");
 const dense12_k = @import("contract_dense_wmma12.zig");
 const silu_k = @import("contract_silu_fuse.zig");
 const gate_k = @import("contract_moe_gate.zig");
@@ -345,6 +346,16 @@ fn run(a: std.mem.Allocator, io: std.Io) !usize {
         silu[2].planted = try ctl.function("tf_ctl_silu_unrounded");
         for (&silu) |*d| try kernels.append(a, d.kernel());
     } else std.debug.print("N/A  hip dense_wmma12_gemm_silu: not served off gfx12\n", .{});
+    // ModelOpt NVFP4 W4A16 on gfx12 WMMA: fp32, BF16 and SwiGLU, one row a launch against all rows, then its controls
+    var nv4_wmma: [std.enums.values(nv4_wmma_k.Mode).len]nv4_wmma_k.Nv4 = undefined;
+    for (&nv4_wmma, std.enums.values(nv4_wmma_k.Mode)) |*x, m| x.* = .init(a, &r, s, &l, m);
+    defer for (&nv4_wmma) |*x| x.deinit();
+    if (l.nvfp4_wmma.wmma12) {
+        for (&nv4_wmma) |*x| {
+            if (x.mode == .ctl_bf16_sum or x.mode == .ctl_halves) x.planted = try ctl.function(x.mode.symbol());
+            try kernels.append(a, x.kernel());
+        }
+    } else std.debug.print("N/A  hip tf_nv4 NVFP4 W4A16 WMMA: not served off gfx12\n", .{});
     var gates: [3]gate_k.Gate = undefined;
     for (&gates, std.enums.values(gate_k.Which)) |*m, w| m.* = .init(a, &r, s, &l, w);
     defer for (&gates) |*m| m.deinit();

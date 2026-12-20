@@ -30,11 +30,6 @@ __global__ void __launch_bounds__(256) bench_pack(const uint8_t* c, const uint8_
     tf::rocm::nv4_pack(c, s, p, n, k);
 }
 
-template <int MT, int NT, int D>
-__global__ void __launch_bounds__(256) bench_nv4(Nv4Wmma a) {
-    tf::rocm::nv4_wmma_tile<MT, NT, tf::rocm::Nv4Exact, D>(a);
-}
-
 // The kernel's weight reads alone (no dequant, no WMMA): the access pattern's own roof. V = 16-byte loads a lane makes
 // per row visit (native layout); V = 0 reads the same bytes as one contiguous stream a wave (a repacked layout).
 template <int V>
@@ -122,63 +117,19 @@ static uint32_t rnd() {
     return static_cast<uint32_t>(rng >> 16);
 }
 
-static int g_nt_override = 0, g_waves = 4;
 
-template <int MT, int NT, int MS = 1>
-__global__ void __launch_bounds__(256) bench_lds(Nv4Wmma a) {
-    tf::rocm::nv4_wmma_lds<MT, NT, MS>(a);
-}
-
-static int g_depth = 2, g_lds = 0;
-template <int MT, int NT>
-static void go(const Nv4Wmma& a, int grid, hipStream_t s) {
-    auto f = g_depth == 2 ? bench_nv4<MT, NT, 2> : g_depth == 3 ? bench_nv4<MT, NT, 3> : bench_nv4<MT, NT, 4>;
-    f<<<(grid + g_waves - 1) / g_waves, 32 * g_waves, 0, s>>>(a);
-}
-template <int MT, int NT>
-static void go_lds(const Nv4Wmma& a, int grid, hipStream_t s) {
-    bench_lds<MT, NT><<<(grid + 7) / 8, 256, 0, s>>>(a);
-}
-static void launch(const Nv4Wmma& a, int nt, int grid, hipStream_t s) {
+// The launch policy of zig/src/hip/launches/nvfp4_wmma.zig: one tile a wave on eight-wave workgroups, SwiGLU's gate
+// and up meeting in LDS except at 17 to 32 rows, where one wave reads both.
+static void launch(const Nv4Wmma& a, hipStream_t s) {
     const int m = a.m;
-    if (g_lds && m > 32) {
-        // the served policy past 32 rows: one tile a wave, SwiGLU across waves, 128 rows split over two waves
-        Nv4Wmma b = a;
-        const int parts = a.epi == 2 ? 2 : 1;
-        if (a.epi != 2 && nt == 2) {
-            b.tiles = a.tiles * 2;
-            for (int i = 0; i < b.members; ++i) b.mem[i].tiles *= 2;
-        }
-        const int tiles = b.tiles;
-        if (m <= 64) bench_lds<4, 1, 1><<<(tiles + 8 / parts - 1) / (8 / parts), 256, 0, s>>>(b);
-        else bench_lds<8, 1, 2><<<(tiles + 4 / parts - 1) / (4 / parts), 256, 0, s>>>(b);
-        return;
-    }
-    if (g_lds && (m > 16 || g_lds == 2)) {
-        if (nt == 1) {
-            if (m <= 16) go_lds<1, 1>(a, grid, s);
-            else if (m <= 32) go_lds<2, 1>(a, grid, s);
-            else if (m <= 64) go_lds<4, 1>(a, grid, s);
-            else go_lds<8, 1>(a, grid, s);
-        } else {
-            if (m <= 16) go_lds<1, 2>(a, grid, s);
-            else if (m <= 32) go_lds<2, 2>(a, grid, s);
-            else if (m <= 64) go_lds<4, 2>(a, grid, s);
-            else go_lds<8, 2>(a, grid, s);
-        }
-        return;
-    }
-    if (nt == 1) {
-        if (m <= 16) go<1, 1>(a, grid, s);
-        else if (m <= 32) go<2, 1>(a, grid, s);
-        else if (m <= 64) go<4, 1>(a, grid, s);
-        else go<8, 1>(a, grid, s);
-    } else {
-        if (m <= 16) go<1, 2>(a, grid, s);
-        else if (m <= 32) go<2, 2>(a, grid, s);
-        else if (m <= 64) go<4, 2>(a, grid, s);
-        else go<8, 2>(a, grid, s);
-    }
+    const bool pair = a.epi == 2 && m > 16 && m <= 32;
+    const int per = a.epi == 2 && !pair ? 4 : 8;
+    const int grid = (a.tiles + per - 1) / per;
+    if (pair) tf_nv4_r32_pair<<<grid, 256, 0, s>>>(a);
+    else if (m <= 16) tf_nv4_r16<<<grid, 256, 0, s>>>(a);
+    else if (m <= 32) tf_nv4_r32<<<grid, 256, 0, s>>>(a);
+    else if (m <= 64) tf_nv4_r64<<<grid, 256, 0, s>>>(a);
+    else tf_nv4_r128<<<grid, 256, 0, s>>>(a);
 }
 
 int main(int argc, char** argv) {
@@ -191,11 +142,7 @@ int main(int argc, char** argv) {
     bool check = true;
     for (int i = 1; i < argc; ++i) {
         std::string s = argv[i];
-        if (s.rfind("--lds=", 0) == 0) g_lds = atoi(s.c_str() + 6);
-        else if (s.rfind("--depth=", 0) == 0) g_depth = atoi(s.c_str() + 8);
-        else if (s.rfind("--waves=", 0) == 0) g_waves = atoi(s.c_str() + 8);
-        else if (s.rfind("--nt=", 0) == 0) g_nt_override = atoi(s.c_str() + 5);
-        else if (s.rfind("--reps=", 0) == 0) reps = atoi(s.c_str() + 7);
+        if (s.rfind("--reps=", 0) == 0) reps = atoi(s.c_str() + 7);
         else if (s == "--nocheck") check = false;
         else if (s.rfind("--m=", 0) == 0) {
             ms.clear();
@@ -271,7 +218,6 @@ int main(int argc, char** argv) {
         void* dout;
         CK(hipMalloc(&dout, static_cast<size_t>(MMAX) * N * 4));
 
-        const int nt = sh.epi == 2 ? 2 : (g_nt_override ? g_nt_override : 1);
         auto make = [&](int l, int m) {
             Nv4Wmma a{};
             a.x = dx;
@@ -281,7 +227,7 @@ int main(int argc, char** argv) {
             a.members = sh.epi == 2 ? 2 : mem;
             a.epi = sh.epi;
             int tiles = 0;
-            const int cols_per = sh.epi == 2 ? 16 : 16 * nt;
+            const int cols_per = 16;
             for (int i = 0; i < a.members; ++i) {
                 auto& M = a.mem[i];
                 M.pack = dc[l] + static_cast<size_t>(i) * nper * K / 16 * 9;
@@ -305,7 +251,7 @@ int main(int argc, char** argv) {
             for (int m : ms) {
                 auto [a, grid] = make(0, m);
                 CK(hipMemsetAsync(dout, 0xff, static_cast<size_t>(MMAX) * N * 4, st));
-                launch(a, nt, grid, st);
+                launch(a, st);
                 CK(hipStreamSynchronize(st));
                 std::vector<uint8_t> o(static_cast<size_t>(m) * ocols * osz);
                 CK(hipMemcpy(o.data(), dout, o.size(), hipMemcpyDeviceToHost));
@@ -371,8 +317,8 @@ int main(int argc, char** argv) {
             }
         }
 
-        printf("%-9s N=%6d K=%5d mem=%d epi=%d nt=%d waves=%d  L=%d  exact(f64 bound ratio max)=%.3f %s  invariance mismatched rows=%lld %s\n",
-               sh.name.c_str(), N, K, mem, sh.epi, nt, g_waves, L, worst, worst <= 1 ? "PASS" : "FAIL", bad,
+        printf("%-9s N=%6d K=%5d mem=%d epi=%d L=%d  exact(f64 bound ratio max)=%.3f %s  invariance mismatched rows=%lld %s\n",
+               sh.name.c_str(), N, K, mem, sh.epi, L, worst, worst <= 1 ? "PASS" : "FAIL", bad,
                bad == 0 ? "PASS" : "FAIL");
         {
             std::vector<std::pair<Nv4Wmma, int>> as;
@@ -403,13 +349,13 @@ int main(int argc, char** argv) {
         for (int m : ms) {
             std::vector<std::pair<Nv4Wmma, int>> as;
             for (int l = 0; l < L; ++l) as.push_back(make(l, m));
-            for (int l = 0; l < L; ++l) launch(as[l].first, nt, as[l].second, st);
+            for (int l = 0; l < L; ++l) launch(as[l].first, st);
             CK(hipStreamSynchronize(st));
             std::vector<float> t;
             for (int rr = 0; rr < 5; ++rr) {
                 CK(hipEventRecord(e0, st));
                 for (int i = 0; i < reps; ++i)
-                    for (int l = 0; l < L; ++l) launch(as[l].first, nt, as[l].second, st);
+                    for (int l = 0; l < L; ++l) launch(as[l].first, st);
                 CK(hipEventRecord(e1, st));
                 CK(hipEventSynchronize(e1));
                 float ms_;

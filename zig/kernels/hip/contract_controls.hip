@@ -8,6 +8,8 @@
 #include "attention/prefill.hpp"
 #include "quant/dense_tiles.hpp"
 #include "quant/mlx_tiles.hpp"
+#define TF_NV4_NO_ENTRIES
+#include "quant/nvfp4_wmma.hpp"
 #include "tiles/wmma12_gemm_k32_ref.hpp"
 #include "quant/act.hpp"
 #include "quant/mlx_decoder.hpp"
@@ -128,6 +130,40 @@ struct TfCtlBf16Step {
 extern "C" __global__ void __launch_bounds__(tf::rocm::W12Small::Threads) tf_ctl_wmma12_bf16_sum(tf::rocm::Affine a) {
     using namespace tf::rocm;
     wmma12_gemm_tile<W12Small, IdentityAct<DotBF16>, GemmOut<DotBF16>, TfCtlBf16Step>(a);
+}
+
+// Gate 4: the NVFP4 W4A16 16-row tile adding each 16-deep step in BF16, while its spec declares fp32 sums.
+struct TfCtlNv4Bf16Step {
+#if TF_DEVICE_WMMA_GFX12
+    __device__ static tf::rocm::nv4_f32x8 mma(tf::rocm::nv4_bf16x8 a, tf::rocm::nv4_bf16x8 b, tf::rocm::nv4_f32x8 c) {
+        tf::rocm::nv4_bf16x8 s;
+        for (int e = 0; e < 8; ++e) s[e] = static_cast<__bf16>(c[e]);
+        s = __builtin_amdgcn_wmma_bf16_16x16x16_bf16_w32_gfx12(a, b, s);
+        tf::rocm::nv4_f32x8 d;
+        for (int e = 0; e < 8; ++e) d[e] = static_cast<float>(s[e]);
+        return d;
+    }
+#endif
+};
+
+// Gate 3: each step's K halves (lanes 16-31's, then 0-15's) as two fp32 WMMAs, so a one-row launch's bits differ.
+struct TfCtlNv4HalvesStep {
+#if TF_DEVICE_WMMA_GFX12
+    __device__ static tf::rocm::nv4_f32x8 mma(tf::rocm::nv4_bf16x8 a, tf::rocm::nv4_bf16x8 b, tf::rocm::nv4_f32x8 c) {
+        const tf::rocm::nv4_bf16x8 zero = {};
+        const bool high = (threadIdx.x & 31) >= 16;
+        c = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(high ? a : zero, b, c);
+        return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(high ? zero : a, b, c);
+    }
+#endif
+};
+
+extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_ctl_nv4_bf16_sum(tf::rocm::Nv4Wmma a) {
+    tf::rocm::nv4_wmma_lds<1, 1, 1, tf::rocm::kNv4LdsWaves, TfCtlNv4Bf16Step>(a);
+}
+
+extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_ctl_nv4_halves(tf::rocm::Nv4Wmma a) {
+    tf::rocm::nv4_wmma_lds<1, 1, 1, tf::rocm::kNv4LdsWaves, TfCtlNv4HalvesStep>(a);
 }
 
 __device__ __forceinline__ uint16_t tf_ctl_bf16(float f) {

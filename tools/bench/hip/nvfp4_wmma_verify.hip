@@ -28,12 +28,6 @@ using tf::rocm::Nv4Wmma;
 
 constexpr int H = 6656, F = 19968, QKVG = 8704, Q = 4096, V = 202048, LAYERS = 52;
 
-template <int MT, int MS, int W>
-__global__ void __launch_bounds__(256) v_lds(Nv4Wmma a) {
-    tf::rocm::nv4_wmma_lds<MT, 1, MS, W>(a);
-}
-static int g_ms64 = 1, g_ms128 = 1, g_w = 8;
-
 struct Part {
     uint8_t* pack;
     void* out;
@@ -41,13 +35,12 @@ struct Part {
     int n, ldo;
 };
 
-// The launch policy of zig/src/hip/launches/nvfp4_wmma.zig: register path to 16 rows, LDS path past it.
+// The launch policy of zig/src/hip/launches/nvfp4_wmma.zig: one tile a wave on eight-wave workgroups, slices of 128 rows.
 static void go(const void* x, int m, int k, const Part* parts, int np, int epi, hipStream_t s) {
     const int width = epi == 0 ? 4 : 2;
-    const int slice = 128;
-    for (int done = 0; done < m; done += slice) {
-        const int rows = std::min(slice, m - done);
-        const bool pair = rows <= 32 && (epi == 2 || k >= 16384);
+    for (int done = 0; done < m; done += 128) {
+        const int rows = std::min(128, m - done);
+        const bool pair = epi == 2 && rows > 16 && rows <= 32;
         Nv4Wmma a{};
         a.x = static_cast<const char*>(x) + static_cast<size_t>(done) * k * 2;
         a.ldx = k;
@@ -55,7 +48,6 @@ static void go(const void* x, int m, int k, const Part* parts, int np, int epi, 
         a.k = k;
         a.members = np;
         a.epi = epi;
-        const int cols = pair && epi != 2 ? 32 : 16;
         int tiles = 0;
         for (int i = 0; i < np; ++i) {
             auto& M = a.mem[i];
@@ -64,37 +56,17 @@ static void go(const void* x, int m, int k, const Part* parts, int np, int epi, 
             M.global = parts[i].global;
             M.n = parts[i].n;
             M.ldo = parts[i].ldo;
-            if (!(epi == 2 && i == 1)) tiles += parts[i].n / cols;
+            if (!(epi == 2 && i == 1)) tiles += parts[i].n / 16;
             M.tiles = tiles;
         }
         a.tiles = tiles;
-        const int which = rows <= 16 ? 0 : rows <= 32 ? 1 : rows <= 64 ? 2 : 3;
-        const int ms = which == 2 ? g_ms64 : which == 3 ? g_ms128 : 1;
-        const int per = which == 0 ? 4 : which == 1 ? 8 : g_w / (ms * (epi == 2 ? 2 : 1));
+        const int per = epi == 2 && !pair ? 4 : 8;
         const int grid = (tiles + per - 1) / per;
-        if (which == 0) {
-            if (pair) tf_nv4_r16_pair<<<grid, 128, 0, s>>>(a);
-            else tf_nv4_r16<<<grid, 128, 0, s>>>(a);
-        } else if (which == 1) {
-            if (pair) tf_nv4_r32_pair<<<grid, 256, 0, s>>>(a);
-            else tf_nv4_r32<<<grid, 256, 0, s>>>(a);
-        } else if (g_w == 8) {
-            if (which == 2) {
-                if (ms == 1) v_lds<4, 1, 8><<<grid, 256, 0, s>>>(a);
-                else v_lds<4, 2, 8><<<grid, 256, 0, s>>>(a);
-            } else {
-                if (ms == 1) v_lds<8, 1, 8><<<grid, 256, 0, s>>>(a);
-                else v_lds<8, 2, 8><<<grid, 256, 0, s>>>(a);
-            }
-        } else {
-            if (which == 2) {
-                if (ms == 1) v_lds<4, 1, 4><<<grid, 128, 0, s>>>(a);
-                else v_lds<4, 2, 4><<<grid, 128, 0, s>>>(a);
-            } else {
-                if (ms == 1) v_lds<8, 1, 4><<<grid, 128, 0, s>>>(a);
-                else v_lds<8, 2, 4><<<grid, 128, 0, s>>>(a);
-            }
-        }
+        if (pair) tf_nv4_r32_pair<<<grid, 256, 0, s>>>(a);
+        else if (rows <= 16) tf_nv4_r16<<<grid, 256, 0, s>>>(a);
+        else if (rows <= 32) tf_nv4_r32<<<grid, 256, 0, s>>>(a);
+        else if (rows <= 64) tf_nv4_r64<<<grid, 256, 0, s>>>(a);
+        else tf_nv4_r128<<<grid, 256, 0, s>>>(a);
     }
 }
 
@@ -281,9 +253,6 @@ int main(int argc, char** argv) {
             if (*p == ',') ++p;
         }
     }
-    if (argc > 3) g_ms64 = atoi(argv[3]);
-    if (argc > 4) g_ms128 = atoi(argv[4]);
-    if (argc > 5) g_w = atoi(argv[5]);
     if (!strcmp(argv[1], "verify")) verify(ms);
     else baseline(ms);
     return 0;
