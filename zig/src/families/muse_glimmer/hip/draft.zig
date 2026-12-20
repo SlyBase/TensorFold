@@ -141,7 +141,7 @@ pub const Taps = struct {
     pub fn features(t: *const Taps, slot: usize, layers: []const u32, start: u64, count: u32, written: usize) !lanes.backend.Features {
         if (!std.mem.eql(u32, layers, t.spec.layers[0..t.spec.n])) return error.TapsMismatch;
         const end = start + count;
-        if (count == 0 or end > written or start + t.spec.rows < written) return error.RowsNotHeld;
+        if (count == 0 or end > written or @max(start, end -| serve.draft_config.tap_window) + t.spec.rows < written) return error.RowsNotHeld;
         return .{
             .buffer = t.rings[slot].base(),
             .offset = start,
@@ -223,6 +223,8 @@ test "muse_glimmer hip draft: a ring holds the drafter's window and a chunk; fea
     try std.testing.expectError(error.TapsMismatch, t.features(0, &.{1}, 0, 4, 10));
     try std.testing.expectError(error.RowsNotHeld, t.features(0, &.{ 1, 13 }, 8, 4, 10));
     try std.testing.expectError(error.RowsNotHeld, t.features(0, &.{ 1, 13 }, 0, 4, 4000));
+    const long = try t.features(0, &.{ 1, 13 }, 0, 4000, 4000);
+    try std.testing.expectEqual(@as(u32, 4000), long.rows);
     const f = try t.features(0, &.{ 1, 13 }, 6, 4, 10);
     try std.testing.expectEqual(@as(u64, 6), f.offset);
     try std.testing.expectEqual(@as(u32, 2 * 6656 * 2), f.row_bytes);
