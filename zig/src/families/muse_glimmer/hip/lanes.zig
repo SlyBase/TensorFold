@@ -5,6 +5,8 @@ const serve = @import("hip_serve");
 const eng = @import("engine.zig");
 const vision = @import("muse_glimmer_hip_vision");
 const hip = @import("hip");
+const pc = @import("engine_api").prompt_cache;
+const snap = @import("snap.zig");
 
 const Engine = eng.Engine;
 const glue = serve.backend;
@@ -12,6 +14,7 @@ const be = lanes.backend;
 
 pub const Lane = struct {
     slot: usize,
+    stream: *lanes.Stream,
     len: usize = 0,
     id: u32 = 0,
     fill: ?glue.Fill = null,
@@ -27,6 +30,16 @@ pub const Lane = struct {
 /// The images a request may carry (the chunk copies' bound); the offer caps --vision's max_images to it.
 pub const max_images = 8;
 
+/// A raw prompt sent again keeps its state this near its end, so a third send resumes (CUDA's snap_repeat_min).
+pub const repeat_min: u32 = 16;
+/// A restored prompt re-runs the rows a DFlash-2 drafter reads (window plus a block): it keeps no taps in the cache.
+pub const rerun_rows: usize = @import("muse_glimmer_config").sliding_window + 16;
+
+/// The prompt cache's rules: cuts at any row of the family's own chunks, the head reading no token past its row.
+pub fn cacheRules(chunk: usize) pc.Rules {
+    return .{ .lookahead = 0, .min_prompt = 0, .chunk = @intCast(chunk), .chunk_starts = false, .repeat_min = repeat_min };
+}
+
 pub const Hip = struct {
     gpa: std.mem.Allocator,
     e: *Engine,
@@ -37,6 +50,8 @@ pub const Hip = struct {
     max_shared: usize = 0,
     /// The image tower when served with --vision; a request with images is refused without it.
     tower: ?*vision.Tower = null,
+    /// Kept prompt states (snap.zig); the host reads it only when the budget is above 0.
+    store: pc.Store,
     const Shared = glue.Backend(Hip);
     pub const backend = Shared.backend;
 
@@ -45,13 +60,15 @@ pub const Hip = struct {
         errdefer a.destroy(h);
         const taken = try a.alloc(bool, e.streams());
         @memset(taken, false);
-        h.* = .{ .gpa = a, .e = e, .streams = .init(a), .tp = .{ .gpa = a }, .taken = taken };
+        h.* = .{ .gpa = a, .e = e, .streams = .init(a), .tp = .{ .gpa = a }, .taken = taken, .store = pc.Store.init(a, .{ .ptr = h, .vtable = &snapshots }, cacheRules(e.chunk), e.cache_bytes) };
+        if (e.cache_slots > 0) h.store.most = e.cache_slots;
         return h;
     }
 
     pub fn deinit(h: *Hip) void {
         var it = h.streams.map.valueIterator();
         while (it.next()) |lane| h.release(lane.*);
+        h.store.deinit();
         h.streams.deinit();
         h.tp.deinit();
         h.gpa.free(h.taken);
@@ -81,7 +98,8 @@ pub const Hip = struct {
         const lane = try h.gpa.create(Lane);
         errdefer h.gpa.destroy(lane);
         s.cached = 0;
-        lane.* = .{ .slot = slot, .fill = glue.Fill.init(0, &.{}) };
+        const from = h.resumeAt(s, slot, ids.len);
+        lane.* = .{ .slot = slot, .stream = s, .len = from, .fill = glue.Fill.init(from, s.reuse.marks) };
         lane.id = try h.streams.idOf(s);
         errdefer _ = h.streams.ids.remove(s);
         try h.streams.map.put(h.gpa, s, lane);
@@ -95,7 +113,31 @@ pub const Hip = struct {
         return lane;
     }
 
-    /// The prompt's images through the tower into the lane's rows, on the engine's stream.
+    /// The kept state into `slot`, where the pass starts (0: none or refused); a drafting stream re-runs its rows.
+    fn resumeAt(h: *Hip, s: *lanes.Stream, slot: usize, len: usize) usize {
+        const saved = s.reuse.saved orelse return 0;
+        const k: *const snap.Saved = @ptrCast(@alignCast(saved));
+        if (k.at != s.reuse.at or k.at == 0 or k.at >= len) {
+            s.reuse_failed = true;
+            return 0;
+        }
+        snap.restore(h.e.stream, &h.e.kv, slot, k) catch |err| {
+            s.reuse_failed = true;
+            s.reuse_error = err;
+            return 0;
+        };
+        s.cached = k.at;
+        if (h.e.taps != null and s.drafts) {
+            const from = (len - 1) -| rerun_rows;
+            if (from < k.at) {
+                s.rebuilt = @intCast(from);
+                return from;
+            }
+        }
+        return k.at;
+    }
+
+    /// The prompt's images through the tower into the lane's rows, on the engine's stream; restored ones are skipped.
     fn encodeImages(h: *Hip, s: *lanes.Stream, lane: *Lane) !void {
         if (s.images.len == 0) return;
         const t = h.tower orelse return error.MuseGlimmerTextOnly;
@@ -110,6 +152,7 @@ pub const Hip = struct {
         const row_bytes: u64 = @as(u64, t.c.text_hidden_size) * 2;
         lane.vis = try hip.DeviceBuffer.alloc(&h.e.driver, (@as(u64, last.src_row) + last.count) * row_bytes);
         for (s.images, spans) |im, sp| {
+            if (sp.pos + sp.count <= lane.len) continue;
             if (t.tokensOf(im.gh, im.gw) != sp.count) return error.ImageRowsMismatch;
             const got = try t.encode(im.pixels, im.gh, im.gw, lane.vis.?.base() + sp.src_row * row_bytes);
             if (got != sp.count) return error.ImageRowsMismatch;
@@ -156,8 +199,11 @@ pub const Hip = struct {
         lane.len = to;
     }
 
-    pub fn keepCut(_: *Hip, _: *Lane, _: []const u32, _: usize) !void {
-        return error.PromptCacheUnsupported;
+    /// The pass stands on a cut: the cache keeps the stream's state there.
+    pub fn keepCut(_: *Hip, lane: *Lane, _: []const u32, at: usize) !void {
+        if (lane.len != at) return error.UnplannedPromptCut;
+        const s = lane.stream;
+        if (s.reuse.hook) |hook| hook.at(hook.ptr, s, @intCast(at));
     }
 
     /// The prompt's last chunk, then the first token drawn from its last row.
@@ -172,11 +218,37 @@ pub const Hip = struct {
         const logits = (try h.e.forward(&.{h.segment(lane, prompt, at, prompt.len, &spans)}, true, 1)).?;
         lane.len = prompt.len;
         h.clearImages(lane);
+        if (std.mem.indexOfScalar(u32, lane.stream.reuse.marks, @intCast(prompt.len)) != null) try h.keepCut(lane, prompt, prompt.len);
         var token: [1]u32 = undefined;
         h.e.arena.reset();
         try h.e.drawer.draw(h.e.drawOps(), h.e.stream, .{ .ptr = logits, .kind = .bf16 }, &.{request}, &token, false);
         return token[0];
     }
+
+    fn of(ptr: *anyopaque) *Hip {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn snapBytes(_: *anyopaque, at: u32) u64 {
+        return snap.bytes(at);
+    }
+
+    fn snapSave(ptr: *anyopaque, owner: ?*anyopaque, at: u32) !pc.Saved {
+        const h = of(ptr);
+        const lane = try h.streams.get(@ptrCast(@alignCast(owner orelse return error.UnknownStream)));
+        if (lane.len != at) return error.NotAtMark;
+        return @ptrCast(try snap.save(h.gpa, &h.e.driver, h.e.stream, &h.e.kv, lane.slot, at));
+    }
+
+    fn snapRestore(_: *anyopaque, _: ?*anyopaque, _: pc.Saved) !void {
+        return error.BackendRestores;
+    }
+
+    fn snapDrop(ptr: *anyopaque, saved: pc.Saved) void {
+        snap.drop(of(ptr).gpa, @ptrCast(@alignCast(saved)));
+    }
+
+    const snapshots: pc.Snapshots.VTable = .{ .bytes = snapBytes, .save = snapSave, .restore = snapRestore, .drop = snapDrop };
 
     pub fn keepRows(_: *Hip, lane: *Lane, rows: usize) !void {
         const pending = lane.pending orelse return error.NoPendingRows;

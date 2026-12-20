@@ -147,8 +147,12 @@ pub const Engine = struct {
     chunk: usize,
     window: usize,
     taps: ?TapSink = null,
+    /// The prompt cache's device bytes and the states it keeps at most (0: any number).
+    cache_bytes: usize = 0,
+    cache_slots: usize = 0,
 
-    pub const Options = struct { window: usize, streams: usize, chunk: usize = 2048, fixed: bool = false };
+    /// `cache_gib`: --prompt-cache-gib, held back before the streams (null: up to 1 GiB of what they leave).
+    pub const Options = struct { window: usize, streams: usize, chunk: usize = 2048, fixed: bool = false, cache_gib: ?f64 = null, cache_slots: usize = 0 };
 
     pub fn load(a: Allocator, io: std.Io, dev: hip.Device, dir: []const u8, o: Options) !*Engine {
         if (o.window == 0 or o.streams == 0 or o.chunk < round_rows) return error.Invalid;
@@ -190,8 +194,12 @@ pub const Engine = struct {
         errdefer e.meta.free();
         const one = kv.Plan.of(o.window, o.chunk, 1);
         const free = (try e.ctx.memInfo()).free -| reserve;
-        const fit = @min(o.streams, free / one.streamBytes());
+        const asked = try cacheAsked(o.cache_gib);
+        if (asked) |b| if (b >= free) return error.MuseGlimmerPromptCacheDoesNotFit;
+        const fit = @min(o.streams, (free - (asked orelse 0)) / one.streamBytes());
         if (fit == 0 or (o.fixed and fit != o.streams)) return error.MuseGlimmerCachesDoNotFit;
+        e.cache_bytes = asked orelse @min(default_cache, free - fit * one.streamBytes());
+        e.cache_slots = o.cache_slots;
         e.kv = try kv.Kv.init(a, &e.driver, kv.Plan.of(o.window, o.chunk, fit));
         e.round = .{};
         return e;
@@ -343,6 +351,16 @@ pub const Engine = struct {
     }
 };
 
+/// The prompt cache when --prompt-cache-gib is not given: at most this much of what the streams leave.
+const default_cache: usize = 1 << 30;
+
+/// The bytes --prompt-cache-gib asks for (null: not given).
+pub fn cacheAsked(gib: ?f64) !?usize {
+    const g = gib orelse return null;
+    if (!std.math.isFinite(g) or g < 0 or g >= 1 << 32) return error.BadCacheBudget;
+    return @intFromFloat(g * (1 << 30));
+}
+
 /// A verify or decode round's plan: its verify groups and, per layer kind (ring, full), the chunk stride and blocks.
 const Round = struct { groups: u32 = 0, verify: bool = false, chunks: [2]u32 = .{ 1, 1 }, supers: [2]u32 = .{ 2, 2 } };
 
@@ -369,6 +387,13 @@ fn check(r: *const hip.Runtime, res: hip.abi.Result) !void {
         std.log.err("muse_glimmer hip: {s}", .{r.errorName(res)});
         return error.HipFailed;
     }
+}
+
+test "muse_glimmer hip: the prompt cache budget is finite and nonnegative" {
+    try std.testing.expectEqual(@as(?usize, null), try cacheAsked(null));
+    try std.testing.expectEqual(@as(?usize, 0), try cacheAsked(0));
+    try std.testing.expectEqual(@as(?usize, 3 << 29), try cacheAsked(1.5));
+    for ([_]f64{ -1, std.math.nan(f64), std.math.inf(f64), 1 << 32 }) |g| try std.testing.expectError(error.BadCacheBudget, cacheAsked(g));
 }
 
 test "muse_glimmer hip: scratch planning grows with the chunk" {

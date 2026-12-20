@@ -64,10 +64,10 @@ fn release(ptr: *anyopaque) void {
 
 pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.Device, dir: []const u8, o: serve.Options, problem: *[]const u8) !Loaded {
     if (o.world != 1 or o.rank != 0 or dev.group != null) return refuse(a, problem, "{s}", .{tp_refusal});
-    if (o.cache_gib) |g| if (g > 0) std.log.info("muse_glimmer HIP: no prompt cache yet; --prompt-cache-gib is ignored", .{});
+    _ = eng.cacheAsked(o.cache_gib) catch return refuse(a, problem, "--prompt-cache-gib must be a finite number of GiB, 0 or more", .{});
     // the policy's prefill_step (--policy prefill_step=N) is the prompt chunk; the ring holds a chunk past the window
     const chunk = @max(@as(usize, dev.policy.prefill_step), eng.round_rows);
-    const e = eng.Engine.load(gpa, io, dev, dir, .{ .window = o.window, .streams = o.streams, .chunk = chunk, .fixed = o.fixed }) catch |err| return refuse(a, problem, "cannot load Muse Glimmer on HIP: {s}", .{@import("sys").optional_libraries.explain(err) orelse @errorName(err)});
+    const e = eng.Engine.load(gpa, io, dev, dir, .{ .window = o.window, .streams = o.streams, .chunk = chunk, .fixed = o.fixed, .cache_gib = o.cache_gib, .cache_slots = dev.policy.slots }) catch |err| return refuse(a, problem, "cannot load Muse Glimmer on HIP: {s}", .{@import("sys").optional_libraries.explain(err) orelse @errorName(err)});
     errdefer e.deinit();
     const h = try Hip.init(gpa, e);
     errdefer h.deinit();
@@ -83,7 +83,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
         h.tower = t;
     }
     errdefer if (own.tower) |t| t.deinit();
-    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}, {d:.2} GiB cache each; prompt chunks of {d} rows{s}", .{
+    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}, {d:.2} GiB cache each; prompt chunks of {d} rows; prompt cache {d:.2} GiB{s}", .{
         hip.kernels.arch,
         dev.index,
         @as(f64, @floatFromInt(e.w.bytes)) / (1 << 30),
@@ -91,11 +91,16 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
         e.window,
         @as(f64, @floatFromInt(e.kv.plan.streamBytes())) / (1 << 30),
         chunk,
+        @as(f64, @floatFromInt(e.cache_bytes)) / (1 << 30),
         if (own.tower != null) "; image tower (packed MXFP8/NVFP4)" else "",
     });
     own.startup = startup;
     const offered: ?api.Vision = if (own.tower != null) visionOf(&own.offer, o.vision.?) else null;
-    return .{ .backend = h.backend(), .facts = h.facts(), .ctx = own, .deinit = release, .streams = e.streams(), .startup = startup, .offer = .{ .vision = offered } };
+    return .{ .backend = h.backend(), .facts = h.facts(), .ctx = own, .deinit = release, .streams = e.streams(), .startup = startup, .offer = .{
+        .vision = offered,
+        .cache = if (e.cache_bytes > 0) &h.store else null,
+        .cache_capacity = .{ .budget_bytes = e.cache_bytes, .minimum_state_bytes = @import("snap.zig").bytes(1) },
+    } };
 }
 
 /// The server's view of the tower: the image token run wrapped in <|image_start|> and <|image_end|>, as on CUDA.

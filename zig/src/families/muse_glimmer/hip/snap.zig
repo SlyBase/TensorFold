@@ -1,0 +1,188 @@
+//! Muse Glimmer prompt-cache states on HIP: the whole pages a cut at `at` reads, copied out of and into a stream.
+const std = @import("std");
+const hip = @import("hip");
+const c = @import("muse_glimmer_config");
+const kv = @import("kv.zig");
+
+const attn = hip.mg_attention;
+
+/// Bytes of one KV head's K or V page: a pool is four such planes (K head 0, K head 1, V head 0, V head 1).
+pub const plane_page: usize = attn.page_elems * 2;
+pub const planes = 2 * attn.kv_heads;
+
+/// The page indices (position / 64) a cut at `at` keeps in a layer of `kind`: [first, first + n).
+pub const Span = struct { first: usize, n: usize };
+
+/// Global layers keep every page below `at`; sliding layers the pages of the 2047 positions the next row reads.
+pub fn span(kind: kv.Kind, at: usize) Span {
+    if (at == 0) return .{ .first = 0, .n = 0 };
+    const last = (at - 1) / attn.page;
+    const first = if (kind == .full) 0 else (at - @min(at, c.sliding_window - 1)) / attn.page;
+    return .{ .first = first, .n = last - first + 1 };
+}
+
+/// Device bytes of a state at `at` over every layer.
+pub fn bytes(at: usize) u64 {
+    const pages = c.slidingLayers() * span(.ring, at).n + c.fullLayers() * span(.full, at).n;
+    return @as(u64, pages) * kv.page_bytes;
+}
+
+/// Consecutive pages of a span: `count` state pages from `index` (within the span) lie in pool pages from `page`.
+pub const Run = struct { index: usize, page: u32, count: usize };
+
+/// The span's pages in `row` (a stream's table row of `kind`) as runs of consecutive pool pages, into `out`.
+pub fn runs(kind: kv.Kind, row: []const u32, at: usize, out: []Run) ![]Run {
+    const s = span(kind, at);
+    if (kind == .full and s.n > row.len) return error.PastPages;
+    if (kind == .ring and s.n > row.len) return error.RingTooShort;
+    var n: usize = 0;
+    for (0..s.n) |i| {
+        const q = s.first + i;
+        const page = row[if (kind == .ring) q % row.len else q];
+        if (n > 0 and out[n - 1].page + out[n - 1].count == page) {
+            out[n - 1].count += 1;
+            continue;
+        }
+        if (n == out.len) return error.TooManyRuns;
+        out[n] = .{ .index = i, .page = page, .count = 1 };
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// Most runs any span can split into: one a page.
+pub const most_runs = @max(attn.ringPages(c.sliding_window, attn.page), 1) + 1;
+
+/// A kept state: the pages of every layer at `at`, each layer's four planes of `span(kind, at).n` pages in turn.
+pub const Saved = struct {
+    at: u32,
+    buf: hip.DeviceBuffer,
+};
+
+/// Where a copy goes: out of the pools into a state (`save`), or back (`restore`).
+pub const Way = enum { save, restore };
+
+/// One copy of `len` bytes between layer `layer`'s pool byte `pool` and the state's byte `off`.
+pub const Copy = struct { layer: usize, pool: u64, off: usize, len: usize };
+
+/// Every copy between `k`'s slot `slot` and a state at `at`, in the state's byte order, through `f(ctx, copy)`.
+pub fn each(k: *const kv.Kv, slot: usize, at: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), Copy) anyerror!void) !void {
+    var off: usize = 0;
+    var buf: [most_runs]Run = undefined;
+    var full_buf: [256]Run = undefined;
+    for (0..c.layers) |li| {
+        const kind = kv.kindOf(li);
+        const n = span(kind, at).n;
+        if (n == 0) continue;
+        const list = try runs(kind, k.pages(kind, slot), at, if (kind == .ring) &buf else &full_buf);
+        const count: u64 = k.plan.count(kind);
+        for (0..planes) |p| {
+            const plane = @as(u64, p) * count * plane_page;
+            for (list) |r| try f(ctx, .{ .layer = li, .pool = plane + @as(u64, r.page) * plane_page, .off = off + r.index * plane_page, .len = r.count * plane_page });
+            off += n * plane_page;
+        }
+    }
+}
+
+const Device = struct { buf: hip.DeviceBuffer, way: Way, stream: hip.Stream, pools: *const kv.Kv };
+
+fn copyOne(d: Device, cp: Copy) anyerror!void {
+    switch (d.way) {
+        .save => try d.buf.copyFromAsync(cp.off, d.pools.pools[cp.layer].base() + cp.pool, cp.len, d.stream),
+        .restore => try d.pools.pools[cp.layer].copyFromAsync(cp.pool, d.buf.base() + cp.off, cp.len, d.stream),
+    }
+}
+
+/// A new state holding slot `slot`'s pages at `at`, copied on `stream` (in order before the slot's next chunk).
+pub fn save(gpa: std.mem.Allocator, r: *const hip.Runtime, stream: hip.Stream, k: *const kv.Kv, slot: usize, at: u32) !*Saved {
+    var buf = try hip.DeviceBuffer.alloc(r, @max(bytes(at), 256));
+    errdefer buf.free();
+    try each(k, slot, at, Device{ .buf = buf, .way = .save, .stream = stream, .pools = k }, copyOne);
+    const saved = try gpa.create(Saved);
+    saved.* = .{ .at = at, .buf = buf };
+    return saved;
+}
+
+/// The state's pages into slot `slot` on `stream`: each page to the slot's page of the same position.
+pub fn restore(stream: hip.Stream, k: *const kv.Kv, slot: usize, saved: *const Saved) !void {
+    try each(k, slot, saved.at, Device{ .buf = saved.buf, .way = .restore, .stream = stream, .pools = k }, copyOne);
+}
+
+pub fn drop(gpa: std.mem.Allocator, saved: *Saved) void {
+    saved.buf.free();
+    gpa.destroy(saved);
+}
+
+const testing = std.testing;
+
+test "muse_glimmer hip snap: sliding layers keep the pages of the 2047 positions before the cut" {
+    try testing.expectEqual(Span{ .first = 0, .n = 0 }, span(.ring, 0));
+    try testing.expectEqual(Span{ .first = 0, .n = 1 }, span(.ring, 1));
+    try testing.expectEqual(Span{ .first = 0, .n = 32 }, span(.ring, 2048));
+    try testing.expectEqual(Span{ .first = 0, .n = 33 }, span(.ring, 2049));
+    try testing.expectEqual(Span{ .first = 1, .n = 32 }, span(.ring, 2111));
+    try testing.expectEqual(Span{ .first = 1, .n = 33 }, span(.ring, 2113));
+    try testing.expectEqual(Span{ .first = 0, .n = 512 }, span(.full, 32768));
+    try testing.expectEqual(Span{ .first = 0, .n = 513 }, span(.full, 32769));
+    try testing.expectEqual(@as(u64, (39 * 33 + 13 * 40) * kv.page_bytes), bytes(2500));
+    try testing.expect(most_runs >= span(.ring, 100000).n + 1);
+}
+
+test "muse_glimmer hip snap: a restore into another stream maps each page by its position" {
+    const p = kv.Plan.of(8192, 256, 2);
+    var words: [2 * (37 + 128)]u32 = undefined;
+    kv.fillTables(p, &words);
+    var a: [64]Run = undefined;
+    var b: [64]Run = undefined;
+    for ([_]usize{ 1, 63, 64, 65, 2047, 2048, 2049, 3000, 4095, 5000 }) |at| {
+        const from = try runs(.ring, words[p.rowAt(.ring, 0)..][0..p.wrap], at, &a);
+        const into = try runs(.ring, words[p.rowAt(.ring, 1)..][0..p.wrap], at, &b);
+        const s = span(.ring, at);
+        var covered: usize = 0;
+        for (from) |r| covered += r.count;
+        try testing.expectEqual(s.n, covered);
+        for (0..s.n) |i| {
+            const q = s.first + i;
+            try testing.expectEqual(words[p.rowAt(.ring, 1) + q % p.wrap], pageAt(into, i));
+            try testing.expectEqual(words[p.rowAt(.ring, 0) + q % p.wrap], pageAt(from, i));
+        }
+        const full = try runs(.full, words[p.rowAt(.full, 1)..][0..p.full], at, &b);
+        try testing.expectEqual(@as(usize, 1), full.len);
+        try testing.expectEqual(words[p.rowAt(.full, 1)], full[0].page);
+    }
+    try testing.expectError(error.PastPages, runs(.full, words[p.rowAt(.full, 0)..][0..p.full], 8193, &a));
+}
+
+fn pageAt(list: []const Run, i: usize) u32 {
+    for (list) |r| if (i >= r.index and i < r.index + r.count) return r.page + @as(u32, @intCast(i - r.index));
+    unreachable;
+}
+
+const Tally = struct {
+    end: *usize,
+    fn add(t: Tally, cp: Copy) anyerror!void {
+        if (cp.off != t.end.*) return error.Gap;
+        t.end.* += cp.len;
+    }
+};
+
+test "muse_glimmer hip snap: the copies fill a state's bytes in order, over every layer" {
+    const p = kv.Plan.of(8192, 256, 2);
+    var words: [2 * (37 + 128)]u32 = undefined;
+    kv.fillTables(p, &words);
+    const k: kv.Kv = .{ .plan = p, .pools = undefined, .tables = undefined, .owned = &words };
+    for ([_]usize{ 1, 64, 2047, 2049, 5000, 8192 }) |at| for (0..2) |slot| {
+        var end: usize = 0;
+        try each(&k, slot, at, Tally{ .end = &end }, Tally.add);
+        try testing.expectEqual(bytes(at), end);
+    };
+}
+
+test "muse_glimmer hip snap: a wrapped ring splits into two runs" {
+    const row = [_]u32{ 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46 };
+    var out: [8]Run = undefined;
+    const got = try runs(.ring, &row, 2500, &out);
+    try testing.expectEqual(@as(usize, 2), got.len);
+    try testing.expectEqual(Run{ .index = 0, .page = 17, .count = 30 }, got[0]);
+    try testing.expectEqual(Run{ .index = 30, .page = 10, .count = 3 }, got[1]);
+}
