@@ -1,9 +1,45 @@
 // pattn_kernel<128, 8, 8, 8>'s bits at two 128-thread blocks an SM, a query head a warp, whole 64-key tiles.
 #pragma once
 
+#include <type_traits>
+
 #include "prefill_attention.cuh"
 
 namespace tf_prefill_attention {
+
+// tile_weights for a tile every row sees whole: the same bits, without the subnormal range steps in the common case.
+__device__ __forceinline__ void tile_weights_whole(float (&sc)[8][4], bool act0, bool act1, float n0, float n1,
+                                                   float (&c0)[8], float (&c1)[8]) {
+    float lo = INFINITY;
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        sc[n][0] = __fmul_rn(__fsub_rn(sc[n][0], n0), LOG2E);
+        sc[n][1] = __fmul_rn(__fsub_rn(sc[n][1], n0), LOG2E);
+        sc[n][2] = __fmul_rn(__fsub_rn(sc[n][2], n1), LOG2E);
+        sc[n][3] = __fmul_rn(__fsub_rn(sc[n][3], n1), LOG2E);
+        lo = fminf(lo, fminf(fminf(sc[n][0], sc[n][1]), fminf(sc[n][2], sc[n][3])));
+    }
+    if (__all_sync(0xffffffffu, act0 && act1 && lo >= -126.0f)) {
+#pragma unroll
+        for (int n = 0; n < 8; ++n)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) asm("ex2.approx.ftz.f32 %0, %0;\n" : "+f"(sc[n][e]));
+    } else {
+#pragma unroll
+        for (int n = 0; n < 8; ++n)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                float y;
+                asm("ex2.approx.f32 %0, %1;\n" : "=f"(y) : "f"(sc[n][e]));
+                sc[n][e] = (e < 2 ? act0 : act1) ? y : 0.0f;
+            }
+    }
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        c0[n] = __fadd_rn(sc[n][0], sc[n][1]);
+        c1[n] = __fadd_rn(sc[n][2], sc[n][3]);
+    }
+}
 
 constexpr int GQA_THREADS = 128, GQA_HEADS = 4, GQA_ROWS = 16, GQA_SMEM = 2 * BN * 128 * 2;
 
@@ -57,7 +93,8 @@ gqa_rows(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ 
         commit();
         return smem + (it % NSL) * ITEM;
     };
-    for (int t = 0; t < tiles; ++t) {
+    auto step = [&](int t, auto masked) {
+        constexpr bool MASK = decltype(masked)::value;
         float sc[8][4];
         const uint4* ks = take(2 * t);
 #pragma unroll
@@ -79,12 +116,18 @@ gqa_rows(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ 
         {                                                // pattn_kernel's fold of the tile's 64 scores
             const int kb = t * BN + 2 * qd;
             float tm0, tm1;
-            tile_mask(sc, kb, pos0, pos1, scale, tm0, tm1);
+            if constexpr (MASK)
+                tile_mask(sc, kb, pos0, pos1, scale, tm0, tm1);
+            else
+                tile_mask(sc, 0, BN, BN, scale, tm0, tm1);  // every compare holds
             const bool act0 = tm0 != -INFINITY, act1 = tm1 != -INFINITY;
             const float n0 = run_max(m0, tm0, act0), n1 = run_max(m1, tm1, act1);
             const float a0 = run_factor(m0, n0, act0), a1 = run_factor(m1, n1, act1);
             float c0[8], c1[8];
-            tile_weights(sc, kb, pos0, pos1, act0, act1, n0, n1, c0, c1);
+            if constexpr (MASK)
+                tile_weights(sc, kb, pos0, pos1, act0, act1, n0, n1, c0, c1);
+            else
+                tile_weights_whole(sc, act0, act1, n0, n1, c0, c1);
             l0 = __fmaf_rn(l0, a0, rowsum(c0));
             l1 = __fmaf_rn(l1, a1, rowsum(c1));
             m0 = n0;
@@ -109,7 +152,11 @@ gqa_rows(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ 
                 mma(o[i + 1], pa[j], b[2], b[3]);
             }
         }
-    }
+    };
+    const int whole = min(tiles, (p0 + row0) / BN);  // tiles every row of the block sees whole
+    int t = 0;
+    for (; t < whole; ++t) step(t, std::false_type{});
+    for (; t < tiles; ++t) step(t, std::true_type{});
 #pragma unroll
     for (int i = 0; i < C; ++i) {
         const int d = 8 * i + 2 * qd;

@@ -22,11 +22,11 @@ pub const cuda = [_]R{
     .{
         .launch = .{ .name = "muse_glimmer tf_pattn_gqa_128", .image = "prefill_attention", .symbol = "tf_pattn_gqa_128", .threads = 128, .dynamic = 32768 },
         .usage = .{
-            .{ .regs = 218, .static = 0, .bound = 128 },
-            .{ .regs = 218, .static = 0, .bound = 128 },
-            .{ .regs = 218, .static = 0, .bound = 128 },
-            .{ .regs = 251, .static = 0, .bound = 128 },
-            .{ .regs = 251, .static = 0, .bound = 128 },
+            .{ .regs = 219, .static = 0, .bound = 128 },
+            .{ .regs = 219, .static = 0, .bound = 128 },
+            .{ .regs = 219, .static = 0, .bound = 128 },
+            .{ .regs = 252, .static = 0, .bound = 128 },
+            .{ .regs = 252, .static = 0, .bound = 128 },
         },
     },
 };
