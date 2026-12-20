@@ -42,6 +42,7 @@ pub const Options = struct {
     room: ?Room = null,
     drafter: ?[]const u8 = null,
     vision: ?VisionOptions = null,
+    precision: ?kern.Precision = null, // --precision: the prompt FFN's math (null: two-term W4A4, kernels.promptFfn)
 };
 
 pub const Loaded = struct {
@@ -144,7 +145,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer gpa.destroy(own);
     own.* = .{ .gpa = gpa, .d = ctx.d, .w = undefined, .k = undefined, .s = undefined, .m = undefined, .mb = undefined };
 
-    own.k = try kern.Kernels.load(ctx);
+    own.k = try kern.Kernels.load(ctx, o.precision);
     errdefer own.k.deinit();
     own.s = try cuda.Stream.init(ctx.d, true);
     errdefer own.s.deinit();

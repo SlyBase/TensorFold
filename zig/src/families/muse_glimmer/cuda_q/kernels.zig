@@ -69,7 +69,7 @@ pub const Kernels = struct {
     mlp4: Mlp4 = .two, // TF_MG_MLP4 at load: which MLP rows take W4A4
     attn4: Attn4 = .off, // TF_MG_ATTN4 at load: whether prompt qkvg and o take two-term W4A4 rows
 
-    pub fn load(ctx: *const cuda.Context) !Kernels {
+    pub fn load(ctx: *const cuda.Context, precision: ?Precision) !Kernels {
         const d = ctx.d;
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
         var k: Kernels = undefined;
@@ -112,9 +112,9 @@ pub const Kernels = struct {
         errdefer k.win.unload();
         k.w4a4 = if ((try ctx.capability()) / 10 == 12) try W4a4.load(d) else null;
         const env = @import("sys").environment;
-        k.mlp4 = @fromBackingInt(@intCast(try env.read(u32, "TF_MG_MLP4", @backingInt(Mlp4.two))));
-        // unset TF_MG_DOWN4 follows TF_MG_MLP4: two-term down with two-term gate|up (ffn2), else W4A16
-        k.down4 = @fromBackingInt(@intCast(try env.read(u32, "TF_MG_DOWN4", @backingInt(if (k.mlp4 == .two) Down4.two else Down4.off))));
+        const ffn = promptFfn(precision, try env.read(?u32, "TF_MG_MLP4", null), try env.read(?u32, "TF_MG_DOWN4", null));
+        k.mlp4 = ffn.mlp4;
+        k.down4 = ffn.down4;
         k.attn4 = @fromBackingInt(@intCast(try env.read(u32, "TF_MG_ATTN4", 0)));
         return k;
     }
@@ -190,6 +190,37 @@ pub const Kernels = struct {
         try go(k.pattn, s, .{ (rows + pattn_rows - 1) / pattn_rows, hk * (g / pattn_heads), 1 }, pattn_threads, pattn_smem, &a);
     }
 };
+
+/// --precision: checkpoint, one-term W4A4 gate|up as the checkpoint's input_scale gives it; full, W4A16 throughout.
+pub const Precision = enum { checkpoint, full };
+
+/// The prompt FFN's modes: --precision when given, else TF_MG_MLP4 (default two) with TF_MG_DOWN4 following it.
+pub fn promptFfn(precision: ?Precision, mlp4_env: ?u32, down4_env: ?u32) struct { mlp4: Mlp4, down4: Down4 } {
+    if (precision) |p| return switch (p) {
+        .checkpoint => .{ .mlp4 = .prompt, .down4 = .off },
+        .full => .{ .mlp4 = .off, .down4 = .off },
+    };
+    const mlp4: Mlp4 = if (mlp4_env) |v| @fromBackingInt(v) else .two;
+    const down4: Down4 = if (down4_env) |v| @fromBackingInt(v) else if (mlp4 == .two) .two else .off;
+    return .{ .mlp4 = mlp4, .down4 = down4 };
+}
+
+test "prompt FFN: two-term by default, --precision over the environment, unset down follows gate|up" {
+    const two = promptFfn(null, null, null);
+    try std.testing.expectEqual(Mlp4.two, two.mlp4);
+    try std.testing.expectEqual(Down4.two, two.down4);
+    const ck = promptFfn(.checkpoint, @backingInt(Mlp4.two), @backingInt(Down4.two));
+    try std.testing.expectEqual(Mlp4.prompt, ck.mlp4);
+    try std.testing.expectEqual(Down4.off, ck.down4);
+    const full = promptFfn(.full, null, null);
+    try std.testing.expectEqual(Mlp4.off, full.mlp4);
+    try std.testing.expectEqual(Down4.off, full.down4);
+    const one = promptFfn(null, @backingInt(Mlp4.prompt), null);
+    try std.testing.expectEqual(Down4.off, one.down4);
+    const off_two = promptFfn(null, @backingInt(Mlp4.off), @backingInt(Down4.two));
+    try std.testing.expectEqual(Mlp4.off, off_two.mlp4);
+    try std.testing.expectEqual(Down4.two, off_two.down4);
+}
 
 /// TF_MG_DOWN4: prompt down on W4A16, one-term per-token or two-term (hi + lo) W4A4 rows (default with MLP4 two).
 pub const Down4 = enum(u32) { off, one, two };
