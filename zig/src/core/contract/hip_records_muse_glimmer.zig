@@ -37,16 +37,16 @@ pub const records = [_]Record{
         .{ .vgprs = 20, .sgprs = 34, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
         .{ .vgprs = 20, .sgprs = 32, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
     } },
-    .{ .launch = .{ .name = "Muse Glimmer tf_mg_nv4_tail_r16", .symbol = "tf_mg_nv4_tail_r16", .image = "muse_glimmer", .threads = 256 }, .usage = .{
+    .{ .launch = .{ .name = "Muse Glimmer tf_mg_nv4_tail_r16", .symbol = "tf_mg_nv4_tail_r16", .image = "muse_glimmer", .threads = 128 }, .usage = .{
         .{ .vgprs = 0, .served = false },
         .{ .vgprs = 0, .served = false },
         .{ .vgprs = 0, .served = false },
-        .{ .vgprs = 142, .sgprs = 42, .lds = 8240, .private = 0, .bound = 256, .wave = 32 },
+        .{ .vgprs = 135, .sgprs = 44, .lds = 8240, .private = 0, .bound = 128, .wave = 32 },
     } },
     .{ .launch = .{ .name = "Muse Glimmer tf_mg_nv4_tail_r32", .symbol = "tf_mg_nv4_tail_r32", .image = "muse_glimmer", .threads = 256 }, .usage = .{
         .{ .vgprs = 0, .served = false },
         .{ .vgprs = 0, .served = false },
         .{ .vgprs = 0, .served = false },
-        .{ .vgprs = 150, .sgprs = 42, .lds = 16432, .private = 0, .bound = 256, .wave = 32 },
+        .{ .vgprs = 151, .sgprs = 42, .lds = 16432, .private = 0, .bound = 256, .wave = 32 },
     } },
 };

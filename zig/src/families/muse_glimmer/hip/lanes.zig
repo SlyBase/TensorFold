@@ -327,17 +327,17 @@ pub const Hip = struct {
         const most = eng.round_rows;
         if (windows.len == 0 or windows.len > h.e.streams() or windows.len != out.len) return error.WindowTooWide;
         var segments: [most]eng.Segment = undefined;
-        var tokens: [most][most]u32 = undefined;
+        var tokens: [most]u32 = undefined;
         var reqs: [most]serve.draw.Request = undefined;
         var drawn: [most]u32 = undefined;
         var total: usize = 0;
         for (windows, out, 0..) |w, result, i| {
             const lane = try h.streams.get(w.stream);
             try glue.settle(h, lane);
-            const n = try glue.windowTokens(w, &.{}, lane.len, &tokens[i]);
+            const n = try glue.windowTokens(w, &.{}, lane.len, tokens[total..]);
             if (n > most - total or result.sampled.len != n or result.drafts.len != n - 1 or lane.len + n > h.e.window) return error.WindowTooWide;
             if (w.masks.len != 0 and w.masks.len != n * ((h.e.drawer.vocab + 31) / 32)) return error.Invalid;
-            segments[i] = .{ .slot = lane.slot, .tokens = tokens[i][0..n], .p0 = lane.len };
+            segments[i] = .{ .slot = lane.slot, .tokens = tokens[total..][0..n], .p0 = lane.len };
             glue.requests(w, reqs[total..]);
             total += n;
         }

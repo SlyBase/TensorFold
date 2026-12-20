@@ -134,8 +134,9 @@ pub const Ops = struct {
         a.m = @intCast(rows);
         a.tiles = @intCast(part.n / 16);
         a.mem[0].tiles = a.tiles;
-        const grid: u32 = @intCast((part.n / 16 + 7) / 8);
-        try go(o.tail_fns[if (rows <= 16) 0 else 1], s, .{ .x = grid }, threads, .{ a, t });
+        const r16 = rows <= 16;
+        const grid: u32 = @intCast(if (r16) (part.n / 16 + 3) / 4 else (part.n / 16 + 7) / 8);
+        try go(o.tail_fns[if (r16) 0 else 1], s, .{ .x = grid }, if (r16) 128 else threads, .{ a, t });
     }
 
     pub fn softcap(o: *const Ops, s: Stream, x: u64, n: usize, cap: f32) !void {

@@ -166,19 +166,44 @@ const Rig = struct {
     }
 
     pub fn time(r: *Rig, widths: []const usize) !f64 {
-        var segments: [serve.costs.most_streams]eng.Segment = undefined;
+        var segments: [eng.round_rows]eng.Segment = undefined;
         if (widths.len > segments.len or widths.len > r.e.streams()) return error.WindowTooWide;
         var rows: usize = 0;
         for (widths, 0..) |w, i| {
             segments[i] = .{ .slot = i, .tokens = r.tokens[0..w], .p0 = 0 };
             rows += w;
         }
-        return serve.costs.mean(Run{ .e = r.e, .segments = segments[0..widths.len], .rows = rows }, once);
+        const n = serve.costs.runs(rows);
+        var spent: u64 = 0;
+        for (0..n.warm + n.reps) |i| {
+            const t0 = std.Io.Clock.awake.now(r.e.io).toNanoseconds();
+            try once(.{ .e = r.e, .segments = segments[0..widths.len], .rows = rows });
+            if (i >= n.warm) spent += @intCast(std.Io.Clock.awake.now(r.e.io).toNanoseconds() - t0);
+        }
+        return @as(f64, @floatFromInt(spent)) / @as(f64, @floatFromInt(n.reps)) / 1e6;
     }
 };
 
 /// Milliseconds of verify rounds run before the first timing.
 const warm_ms = 1500;
+/// Shared-round totals timed across up to `streams` lanes so the DTVB1 cost curve is measured through 256 rows.
+const shared_anchors = [_]u32{ 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256 };
+
+/// Time lone verify windows to `widest` and shared anchor totals up to `eng.round_rows` over `streams` lanes.
+pub fn measureShared(r: anytype, widest: usize, streams: usize, out: *serve.costs.Costs) !void {
+    try serve.costs.windows(r, widest, out);
+    out.shareds = 0;
+    const lanes_n = @min(streams, serve.draft.max_streams);
+    if (lanes_n == 0) return;
+    for (shared_anchors) |total| {
+        if (total > eng.round_rows or total > lanes_n * widest) break;
+        const n = @min(lanes_n, total);
+        var widths: [serve.draft.max_streams]usize = undefined;
+        for (widths[0..n], 0..) |*w, i| w.* = total / n + @intFromBool(i < total % n);
+        out.shared[out.shareds] = .{ .width = total, .ms = try r.time(widths[0..n]) };
+        out.shareds += 1;
+    }
+}
 
 /// Lone verify windows to `widest` rows and shared rounds over the engine's slots, timed into `out`.
 pub fn measure(e: *eng.Engine, widest: usize, out: *serve.costs.Costs) !void {
@@ -186,7 +211,7 @@ pub fn measure(e: *eng.Engine, widest: usize, out: *serve.costs.Costs) !void {
     // the card idles at low clocks after the load: widest-row rounds first, so the first window timed reads steady
     const t0 = std.Io.Clock.awake.now(e.io).toNanoseconds();
     while (std.Io.Clock.awake.now(e.io).toNanoseconds() - t0 < warm_ms * std.time.ns_per_ms) _ = try r.time(&.{widest});
-    try serve.costs.forwards(&r, widest, @min(e.streams(), serve.costs.most_streams), eng.round_rows, out);
+    try measureShared(&r, widest, e.streams(), out);
 }
 
 /// The timed costs as the lane core reads them: lone windows guard plain decode, shared rounds price shared drafts.
@@ -228,4 +253,23 @@ test "muse_glimmer hip draft: a ring holds the drafter's window and a chunk; fea
     const f = try t.features(0, &.{ 1, 13 }, 6, 4, 10);
     try std.testing.expectEqual(@as(u64, 6), f.offset);
     try std.testing.expectEqual(@as(u32, 2 * 6656 * 2), f.row_bytes);
+}
+
+test "muse_glimmer hip draft: shared cost anchors span 2..256 rows across 16 streams" {
+    const Fake = struct {
+        pub fn time(_: @This(), widths: []const usize) !f64 {
+            var rows: usize = 0;
+            for (widths) |w| rows += w;
+            return @floatFromInt(rows);
+        }
+    };
+    var out: serve.costs.Costs = .{};
+    try measureShared(Fake{}, 16, 16, &out);
+    try std.testing.expectEqual(@as(usize, 16), out.windows);
+    try std.testing.expectEqual(shared_anchors.len, out.shareds);
+    try std.testing.expectEqual(@as(u32, 256), out.shared[out.shareds - 1].width);
+    try std.testing.expectApproxEqAbs(@as(f64, 256), out.shared[out.shareds - 1].ms, 1e-12);
+    var narrow: serve.costs.Costs = .{};
+    try measureShared(Fake{}, 16, 4, &narrow);
+    try std.testing.expectEqual(@as(u32, 64), narrow.shared[narrow.shareds - 1].width);
 }

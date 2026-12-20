@@ -84,7 +84,7 @@ const nv4_rows = [_]Row{
 // Group 29 (muse_glimmer/text.hip) launches after the pinned TSV, measured the same way: qk_kv, the tails' traps.
 const mg_text_rows = [_]Row{
     .{ .symbol = "tf_mg_qk_kv", .usage = .{ .vgprs = 24, .sgprs = 43, .lds = 528, .private = 0, .wave = 64, .bound = 128 }, .agprs = 0 },
-    affineTrap("tf_mg_nv4_tail_r16", 256),
+    affineTrap("tf_mg_nv4_tail_r16", 128),
     affineTrap("tf_mg_nv4_tail_r32", 256),
 };
 

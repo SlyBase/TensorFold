@@ -179,16 +179,96 @@ struct SandwichTail {
     }
 };
 
-template <int MT>
-__device__ __forceinline__ void project_tail(const tf::rocm::Nv4Wmma& a, const TailArgs& t) {
-    tf::rocm::nv4_wmma_lds<MT, 1, 1, tf::rocm::kNv4LdsWaves, tf::rocm::Nv4Exact, 2, SandwichTail>(a, t);
-}
+// 4-wave deadlock-free tail: only the last arriving workgroup runs post_add_rms (no spin-wait, safe at 104 WGs on
+// 64 CUs), simulating the 8-wave sum order in two halves without holding rows in VGPRs during the NVFP4 matmul.
+struct SandwichTail4 {
+    static constexpr bool on = true;
+    using Args = TailArgs;
+    __device__ static void run(const tf::rocm::Nv4Wmma& a, const Args& t) {
+        __shared__ float red[8];
+        __shared__ int last;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            last = __hip_atomic_fetch_add(t.ticket, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1;
+        }
+        __syncthreads();
+        if (!last) return;
+        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        const int t4 = threadIdx.x, wave = t4 >> 5, lane = t4 & 31;
+        const B* o = static_cast<const B*>(a.mem[0].out);
+        for (int r = 0; r < a.m; ++r) {
+            const long long base = static_cast<long long>(r) * kHidden;
+            float sq0 = 0.f, sq1 = 0.f;
+#pragma unroll 1
+            for (int j = 0; j < kHidden / kThreads; ++j) {
+                const int i0 = t4 + j * kThreads;
+                const float v0 = float(o[base + i0]);
+                const float v1 = float(o[base + i0 + 128]);
+                sq0 += v0 * v0;
+                sq1 += v1 * v1;
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sq0 += __shfl_xor(sq0, off, 32);
+                sq1 += __shfl_xor(sq1, off, 32);
+            }
+            if (lane == 0) {
+                red[wave] = sq0;
+                red[4 + wave] = sq1;
+            }
+            __syncthreads();
+            float tot = 0.f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) tot += red[w];
+            const float inv = rsqrtf(tot / static_cast<float>(kHidden) + t.peps);
+            float sq20 = 0.f, sq21 = 0.f;
+#pragma unroll 1
+            for (int j = 0; j < kHidden / kThreads; ++j) {
+                const int i0 = t4 + j * kThreads;
+                const int i1 = i0 + 128;
+                const float r0 = float(B(float(o[base + i0]) * inv * t.pw[i0]));
+                const float v0 = float(B(float(t.h[base + i0]) + r0));
+                t.h[base + i0] = B(v0);
+                sq20 += v0 * v0;
+                const float r1 = float(B(float(o[base + i1]) * inv * t.pw[i1]));
+                const float v1 = float(B(float(t.h[base + i1]) + r1));
+                t.h[base + i1] = B(v1);
+                sq21 += v1 * v1;
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sq20 += __shfl_xor(sq20, off, 32);
+                sq21 += __shfl_xor(sq21, off, 32);
+            }
+            __syncthreads();
+            if (lane == 0) {
+                red[wave] = sq20;
+                red[4 + wave] = sq21;
+            }
+            __syncthreads();
+            float tot2 = 0.f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) tot2 += red[w];
+            const float inv2 = rsqrtf(tot2 / static_cast<float>(kHidden) + t.neps);
+#pragma unroll 1
+            for (int j = 0; j < kHidden / kThreads; ++j) {
+                const int i0 = t4 + j * kThreads;
+                const int i1 = i0 + 128;
+                t.x[base + i0] = B(float(t.h[base + i0]) * inv2 * t.nw[i0]);
+                t.x[base + i1] = B(float(t.h[base + i1]) * inv2 * t.nw[i1]);
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) __hip_atomic_store(t.ticket, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+};
 
-extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_nv4_tail_r16(tf::rocm::Nv4Wmma a, TailArgs t) {
-    project_tail<1>(a, t);
+extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4R16Waves * 32) tf_mg_nv4_tail_r16(tf::rocm::Nv4Wmma a,
+                                                                                            TailArgs t) {
+    tf::rocm::nv4_wmma_lds<1, 1, 1, tf::rocm::kNv4R16Waves, tf::rocm::Nv4Exact, 2, SandwichTail4>(a, t);
 }
 extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_nv4_tail_r32(tf::rocm::Nv4Wmma a, TailArgs t) {
-    project_tail<2>(a, t);
+    tf::rocm::nv4_wmma_lds<2, 1, 1, tf::rocm::kNv4LdsWaves, tf::rocm::Nv4Exact, 2, SandwichTail>(a, t);
 }
 
 // QK norms (q x qk_scale), RoPE where inv is set, the q and k rows out (k_out may be k); grid (rows, 34).

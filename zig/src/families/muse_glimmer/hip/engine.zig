@@ -13,7 +13,7 @@ const attn = hip.mg_attention;
 const pre = hip.mg_prefill;
 
 /// Rows a decode or verify forward takes at most (all streams' windows together).
-pub const round_rows = 32;
+pub const round_rows = 256;
 /// Default prompt chunk on gfx12 (fills 64 CUs on prefill attention); narrows if VRAM is tight.
 pub const default_chunk: usize = 4096;
 /// Device bytes kept free past the planned buffers.
@@ -249,11 +249,11 @@ pub const Engine = struct {
         try e.pre.gemm(&e.driver, a, e.stream.handle);
     }
 
-    /// o = x . p, then the sublayer tail h += rms(o) * pw, x = rms(h) * nw: one launch for decode and verify rows.
+    /// o = x . p, then h += rms(o) * pw, x = rms(h) * nw: the 4-wave fused tail for 1-2 decode rows, else postAddRms.
     fn projectAdd(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, gemm: bool) !void {
         const d = e.scratch;
         const cfg = &e.w.config;
-        if (!gemm and rows <= round_rows and e.launcher.nvfp4_wmma.wmma12) {
+        if (!gemm and rows <= 2 and e.launcher.nvfp4_wmma.wmma12) {
             const t: ops.TailArgs = .{ .h = d.h, .pw = pw, .nw = nw, .x = d.x, .ticket = d.ticket, .peps = cfg.post_norm_eps, .neps = cfg.rms_norm_eps };
             return e.ops.projectTail(e.stream, x, k, rows, p.part(d.o), t);
         }
