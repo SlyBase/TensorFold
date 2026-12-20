@@ -626,11 +626,14 @@ M = 8192, each against float64 with depth K. `tf_mg_pre_swiglu_bf16` is held to 
 its rounding points (bf16 g and u, fp32 silu, bf16 silu, the bf16 product), and separately bit-equal to
 `tf_mg_pre_gemm_bf16` then `tf_silu_mul`. The opt-in FP8 arm (`tf_mg_pre_quant_rows` with `tf_mg_pre_gemm_fp8` and
 `tf_mg_pre_swiglu_fp8`) is lossy, so its gates hold it to float64 of its own e4m3 operands (the row scale and the
-weights' power-of-two fold replayed on the host), not to the exact arm; its fidelity is the KL gate's. Stress sums
+weights' power-of-two fold replayed on the host), not to the exact arm; its fidelity is the KL gate's. Its default-off
+path is pinned in bytes (CONTRIBUTING's opt-in lossy rule): the launch binding's `gemm` and `swiglu` reach only the
+exact symbols (a host test), and the exact gemm (fp32 and bf16 out) and SwiGLU give the same bytes after
+`tf_mg_pre_quant_rows` and the FP8 kernel run on the same inputs, and the same bytes on both layouts. Stress sums
 mirror K in reverse with one residual term, and SwiGLU's gate falls first, so a bf16 replay overshoots where silu
-cannot hide it. Seven controls (`contract_controls.hip`): no LDS barriers, no last K step (gemm, SwiGLU and FP8),
-bf16 sums between K steps (`sums`), NaN stored as 0 (`nonfinite`), and silu on the unrounded gate (against the
-unfused bytes). Gate 5 holds the five symbols on gfx1201; the other chips keep empty bodies.
+cannot hide it. Nine controls (`contract_controls.hip`): no LDS barriers, no last K step (gemm, SwiGLU and FP8),
+bf16 sums between K steps (`sums`), NaN stored as 0 (`nonfinite`), silu on the unrounded gate (against the
+unfused bytes), bf16 sums in the exact re-run after FP8 and no last K step on records (against the byte checks). Gate 5 holds the five symbols on gfx1201; the other chips keep empty bodies.
 
 HIP also checks EXL3's projections for decode rows (`exl3/exl3.hip`, CUDA's `exl3_block/linear.cu`): `tf_exl3_rot_in`
 (bf16 rows times suh, rotated by 128 and rounded to fp16) and `tf_exl3_linear` at 2, 3, 4, 5, 6 and 8 bits (mul1) on 4

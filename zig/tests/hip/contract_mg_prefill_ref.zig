@@ -73,6 +73,13 @@ fn foldOf(codes: []const u8, scales: []const u8) f32 {
     return @floatCast(std.math.pow(f64, 2, @ceil(std.math.log2(most / 448))));
 }
 
+/// Every column's FP8 fold of a weight built for the exact arm: the opt-in path's on the same inputs.
+pub fn folds(a: std.mem.Allocator, w: Weight, k: usize) ![]f32 {
+    const out = try a.alloc(f32, w.n);
+    for (out, 0..) |*f, col| f.* = foldOf(w.codes[col * k / 2 ..][0 .. k / 2], w.scales[col * k / 16 ..][0 .. k / 16]);
+    return out;
+}
+
 /// Inputs for a gate's fill; stress: integer terms below 2^24, k's second half the first negated in reverse.
 pub fn build(a: std.mem.Allocator, shape: c.Shape, arm: Arm, pair: bool, fill: g.Fill, seed: u64) !Host {
     var prng = std.Random.DefaultPrng.init(seed);

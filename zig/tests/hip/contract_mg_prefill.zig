@@ -12,8 +12,10 @@ const g = core.contract.gates;
 const mg = hip.mg_prefill;
 
 pub const Layout = enum { native, records };
+/// The default-off byte checks: the exact bytes again after an opt-in FP8 run, or from the records layout.
+pub const Check = enum { untouched, layouts };
 
-/// A registration: arm, epilogue, layout, output, bytes vs gemm_bf16 + tf_silu_mul, and a control's symbol and gate.
+/// A registration: arm, epilogue, layout, output, a byte baseline, and a control's symbol and gate.
 pub const Reg = struct {
     name: []const u8,
     arm: ref.Arm = .exact,
@@ -21,6 +23,7 @@ pub const Reg = struct {
     layout: Layout = .native,
     f32_out: bool = false,
     bytes: bool = false,
+    check: ?Check = null,
     control: ?struct { symbol: [:0]const u8, gate: g.Gate } = null,
 };
 
@@ -36,6 +39,12 @@ pub const registrations = [_]Reg{
     .{ .name = base ++ "opt-in FP8 tf_mg_pre_quant_rows + tf_mg_pre_gemm_fp8 (checkpoint layout, fp32 out)", .arm = .fp8, .f32_out = true },
     .{ .name = base ++ "opt-in FP8 tf_mg_pre_quant_rows + tf_mg_pre_gemm_fp8 (records, bf16 out)", .arm = .fp8, .layout = .records },
     .{ .name = base ++ "opt-in FP8 tf_mg_pre_quant_rows + tf_mg_pre_swiglu_fp8", .arm = .fp8, .pair = true },
+    .{ .name = base ++ "default-off FP8: tf_mg_pre_gemm_bf16 (fp32 out) bytes untouched by an FP8 run", .f32_out = true, .check = .untouched },
+    .{ .name = base ++ "default-off FP8: tf_mg_pre_gemm_bf16 (bf16 out) bytes untouched by an FP8 run", .check = .untouched },
+    .{ .name = base ++ "default-off FP8: tf_mg_pre_swiglu_bf16 bytes untouched by an FP8 run", .pair = true, .check = .untouched },
+    .{ .name = base ++ "tf_mg_pre_gemm_bf16 (fp32 out): checkpoint layout == records bytes", .f32_out = true, .check = .layouts },
+    .{ .name = base ++ "tf_mg_pre_gemm_bf16 (bf16 out): checkpoint layout == records bytes", .check = .layouts },
+    .{ .name = base ++ "tf_mg_pre_swiglu_bf16: checkpoint layout == records bytes", .pair = true, .check = .layouts },
     .{ .name = "control: mg_prefill gemm without its LDS barriers", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_unordered", .gate = .shapes } },
     .{ .name = "control: mg_prefill gemm without its last K step", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_short_tail", .gate = .shapes } },
     .{ .name = "control: mg_prefill gemm summed in bf16", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_bf16_sums", .gate = .sums } },
@@ -43,6 +52,8 @@ pub const registrations = [_]Reg{
     .{ .name = "control: mg_prefill swiglu without its last K step", .pair = true, .control = .{ .symbol = "tf_ctl_mg_pre_swiglu_short_tail", .gate = .shapes } },
     .{ .name = "control: mg_prefill swiglu on the unrounded gate product", .pair = true, .bytes = true, .control = .{ .symbol = "tf_ctl_mg_pre_swiglu_unrounded", .gate = .shapes } },
     .{ .name = "control: mg_prefill FP8 gemm without its last K step", .arm = .fp8, .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_fp8_short_tail", .gate = .shapes } },
+    .{ .name = "control: mg_prefill exact gemm summing in bf16 after an FP8 run", .f32_out = true, .check = .untouched, .control = .{ .symbol = "tf_ctl_mg_pre_bf16_sums", .gate = .shapes } },
+    .{ .name = "control: mg_prefill records gemm without its last K step", .check = .layouts, .control = .{ .symbol = "tf_ctl_mg_pre_short_tail", .gate = .shapes } },
 };
 
 /// The `mg_prefill` contract entry (contract_families.zig): every registration, then the controls.
@@ -104,7 +115,7 @@ fn served(reg: Reg, profile: Profile) []const c.Shape {
 }
 
 fn spec(reg: Reg, profile: Profile) c.Spec {
-    const k_tile: c.Tile = switch (reg.layout) {
+    const k_tile: c.Tile = if (reg.check != null) .{ .size = 512, .step = 256, .min = 256 } else switch (reg.layout) {
         .records => .{ .size = 512, .step = 256, .min = 256 },
         .native => if (reg.arm == .fp8) .{ .size = 128, .step = 64, .min = 64 } else .{ .size = 64, .step = 32, .min = 32 },
     };
@@ -116,7 +127,10 @@ fn spec(reg: Reg, profile: Profile) c.Spec {
         // the global scale, and on the FP8 arm the row's scale
         .ops = if (reg.arm == .fp8) 2 else 1,
         .out = if (reg.f32_out) .f32 else .bf16,
-        .replaces = if (reg.bytes) "tf_mg_pre_gemm_bf16 (gate, up) then tf_silu_mul (bf16)" else null,
+        .replaces = if (reg.check) |ch| switch (ch) {
+            .untouched => "its re-run (after tf_mg_pre_quant_rows and the FP8 kernel on the same inputs)",
+            .layouts => "its run (records layout)",
+        } else if (reg.bytes) "tf_mg_pre_gemm_bf16 (gate, up) then tf_silu_mul (bf16)" else null,
         .served = served(reg, profile),
         .tiles = .{ .{ .size = 256 }, .{ .size = n_unit, .step = n_unit, .min = n_unit }, k_tile },
     };
@@ -136,6 +150,7 @@ pub const Case = struct {
     x: u64 = 0,
     q: u64 = 0,
     sc: u64 = 0,
+    rec_w: [4]u64 = @splat(0),
 
     pub fn deinit(t: *Case) void {
         t.arena.deinit();
@@ -153,7 +168,7 @@ pub const Case = struct {
     }
 
     pub fn prepare(t: *Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
-        const step: usize = if (t.reg.layout == .records) 256 else if (t.reg.arm == .fp8) 64 else 32;
+        const step: usize = if (t.reg.layout == .records or t.reg.check != null) 256 else if (t.reg.arm == .fp8) 64 else 32;
         const unit: usize = if (t.reg.bytes) 256 else 128;
         if (shape.rows == 0 or shape.n == 0 or shape.n % unit != 0 or shape.k == 0 or shape.k % step != 0) return false;
         t.rig.reset();
@@ -171,17 +186,23 @@ pub const Case = struct {
             sg.* = .{ .w = try t.rig.input(codes), .s2 = w.s2, .y = 0, .ldy = @intCast(w.n), .n0 = if (t.reg.pair) 0 else @intCast(n0), .n = @intCast(w.n) };
             if (t.reg.layout == .native) sg.s = try t.rig.input(w.scales);
             if (t.reg.arm == .fp8) sg.c = try t.rig.input(std.mem.sliceAsBytes(w.fold));
+            if (t.reg.check == .untouched) sg.c = try t.rig.input(std.mem.sliceAsBytes(try ref.folds(a, w, k)));
             n0 += w.n;
         }
+        if (t.reg.check == .layouts) for (h.w, t.rec_w[0..h.w.len]) |w, *rw| {
+            rw.* = try t.rig.input(try ref.records(a, w, k));
+        };
         const elem: usize = if (t.reg.f32_out) 4 else 2;
         if (t.reg.pair) {
             args.seg[0].y = try t.rig.output(rows * h.w[0].n * 2);
         } else for (h.w, args.seg[0..h.w.len]) |w, *sg| {
             sg.y = try t.rig.output(rows * w.n * elem);
         }
-        if (t.reg.arm == .fp8) {
+        if (t.reg.arm == .fp8 or t.reg.check == .untouched) {
             t.q = try t.rig.scratch(rows * k);
             t.sc = try t.rig.scratch(rows * 4);
+        }
+        if (t.reg.arm == .fp8) {
             args.x = t.q;
             args.xsc = t.sc;
         }
@@ -198,7 +219,9 @@ pub const Case = struct {
             (if (t.reg.arm == .fp8) fns.swiglu_fp8 else fns.swiglu_bf16)
         else
             (if (t.reg.arm == .fp8) fns.gemm_fp8 else fns.gemm_bf16);
-        try fns.with(t.rig.r, t.planted orelse served_f, a, t.mode(), h);
+        // a byte check's control is planted in its baseline run (again)
+        const f = if (t.reg.check != null) served_f else t.planted orelse served_f;
+        try fns.with(t.rig.r, f, a, t.mode(), h);
         try t.rig.s.synchronize();
     }
 
@@ -224,6 +247,7 @@ pub const Case = struct {
 
     /// gemm_bf16 on gate and up, then tf_silu_mul; a control's once the served kernel gives those bytes too.
     pub fn replaced(t: *Case) ![]const u8 {
+        if (t.reg.check) |ch| return t.again(ch);
         const h = t.rig.s.handle;
         const f = t.host.?.w[0].n;
         const rows: usize = @intCast(t.args.m);
@@ -248,5 +272,42 @@ pub const Case = struct {
         try t.fns.swiglu(t.rig.r, plain, h);
         if (!std.mem.eql(u8, want, try t.rig.bytes(plain.seg[0].y, want.len))) return error.ServedDiffersFromBaseline;
         return want;
+    }
+
+    /// The exact kernel's bytes again: after the opt-in FP8 path on the same inputs, or on the records layout.
+    fn again(t: *Case, check: Check) ![]const u8 {
+        const h = t.rig.s.handle;
+        const fns = t.fns;
+        var a = t.args;
+        const nseg: usize = @intCast(a.nseg);
+        switch (check) {
+            .untouched => {
+                try fns.quantRows(t.rig.r, t.x, a.ldx, a.m, a.k, t.q, t.sc, h);
+                var a8 = a;
+                a8.x = t.q;
+                a8.xsc = t.sc;
+                try t.scratchOutputs(&a8);
+                const m8: mg.Mode = .{ .pair = t.reg.pair, .fp8 = true };
+                try fns.with(t.rig.r, fns.function(m8), a8, m8, h);
+            },
+            .layouts => {
+                a.rec = 1;
+                for (a.seg[0..nseg], t.rec_w[0..nseg]) |*sg, w| sg.* = .{ .w = w, .s2 = sg.s2, .y = 0, .ldy = sg.ldy, .n0 = sg.n0, .n = sg.n };
+            },
+        }
+        try t.scratchOutputs(&a);
+        try fns.with(t.rig.r, t.planted orelse fns.function(t.mode()), a, t.mode(), h);
+        var out: std.ArrayList(u8) = .empty;
+        for (a.seg[0..if (t.reg.pair) 1 else nseg]) |sg| try out.appendSlice(t.arena.allocator(), try t.rig.bytes(sg.y, t.outLen(sg)));
+        return out.items;
+    }
+
+    fn outLen(t: *const Case, sg: mg.Seg) usize {
+        const elem: usize = if (t.reg.f32_out) 4 else 2;
+        return @as(usize, @intCast(t.args.m)) * @as(usize, @intCast(sg.n)) * elem;
+    }
+
+    fn scratchOutputs(t: *Case, a: *mg.Args) !void {
+        for (a.seg[0..if (t.reg.pair) 1 else @as(usize, @intCast(a.nseg))]) |*sg| sg.y = try t.rig.scratch(t.outLen(sg.*));
     }
 };
