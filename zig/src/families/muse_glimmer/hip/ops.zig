@@ -14,21 +14,21 @@ pub const kv_heads: usize = 2;
 pub const slot_bytes: usize = 2 * kv_heads * head_dim * 2;
 /// A split's partial: o[128], m, l (f32).
 pub const part_floats: usize = head_dim + 2;
-/// Rows a product kernel takes in one launch.
-pub const most_rows: usize = 8;
-
-/// One NVFP4 projection on the device: codes (n, k / 2), E4M3 scales (n, k / 16), the global scale.
+/// One NVFP4 projection on the device as the WMMA kernels' load-time records (nvfp4_wmma.packBytes), its global scale.
 pub const Proj = struct {
-    codes: u64,
-    scales: u64,
+    pack: u64,
     global: f32,
     n: usize,
     k: usize,
 
-    pub fn groups(p: Proj) usize {
-        return p.n * (p.k / 16);
+    /// This projection writing its (rows, n) output at `out`.
+    pub fn part(p: Proj, out: u64) hip.nvfp4_wmma.Part {
+        return .{ .pack = p.pack, .out = out, .global = p.global, .n = p.n, .ldo = p.n };
     }
 };
+
+/// The embedding as stored, for the row gather: codes (vocab, k / 2), E4M3 scales (vocab, k / 16), the global scale.
+pub const Table = struct { codes: u64, scales: u64, global: f32, k: usize };
 
 /// One attention layer's cache: `cap` positions a stream (a ring when `window` > 0) at `layer` bytes into its buffer.
 pub const Layer = struct { offset: usize, cap: usize, window: usize };
@@ -38,12 +38,9 @@ pub const Ops = struct {
     embed_norm: Function,
     rms_fn: Function,
     post_add: Function,
-    rows: [most_rows]Function,
-    dequant_fn: Function,
     qk_fn: Function,
     attend_fn: Function,
     combine: Function,
-    swiglu_fn: Function,
     softcap_fn: Function,
 
     pub fn load(r: *hip.Runtime, device: c_int) !Ops {
@@ -52,19 +49,14 @@ pub const Ops = struct {
         const arch = full[0 .. std.mem.indexOfScalar(u8, full, ':') orelse full.len];
         var module = try hip.Module.loadForArchitecture(r, &.{.{ .arch = kernels.arch, .bytes = kernels.bytes[0..] }}, arch);
         errdefer module.unload();
-        var rows: [most_rows]Function = undefined;
-        inline for (0..most_rows) |i| rows[i] = try module.function(std.fmt.comptimePrint("tf_mg_nvfp4_rows{d}", .{i + 1}));
         return .{
             .module = module,
             .embed_norm = try module.function("tf_mg_embed_norm"),
             .rms_fn = try module.function("tf_mg_rms"),
             .post_add = try module.function("tf_mg_post_add_rms"),
-            .rows = rows,
-            .dequant_fn = try module.function("tf_mg_nvfp4_dequant"),
             .qk_fn = try module.function("tf_mg_qk"),
             .attend_fn = try module.function("tf_mg_attend"),
             .combine = try module.function("tf_mg_combine_gate"),
-            .swiglu_fn = try module.function("tf_mg_swiglu"),
             .softcap_fn = try module.function("tf_mg_softcap"),
         };
     }
@@ -87,7 +79,7 @@ pub const Ops = struct {
     }
 
     /// h = rmsnorm(embed(ids)) without a weight; the embedding is NVFP4 like the projections.
-    pub fn embedNorm(o: *const Ops, s: Stream, ids: u64, table: Proj, h: u64, rows: usize, eps: f32) !void {
+    pub fn embedNorm(o: *const Ops, s: Stream, ids: u64, table: Table, h: u64, rows: usize, eps: f32) !void {
         try go(o.embed_norm, s, .{ .x = @intCast(rows) }, threads, .{ ids, table.codes, table.scales, table.global, h, @as(c_int, @intCast(table.k)), eps });
     }
 
@@ -99,24 +91,6 @@ pub const Ops = struct {
     /// h += rmsnorm(o) * pw; x = rmsnorm(h) * nw.
     pub fn postAddRms(o: *const Ops, s: Stream, out: u64, h: u64, pw: u64, peps: f32, nw: u64, neps: f32, x: u64, rows: usize, n: usize) !void {
         try go(o.post_add, s, .{ .x = @intCast(rows) }, threads, .{ out, h, pw, peps, nw, neps, x, @as(c_int, @intCast(n)) });
-    }
-
-    /// out (rows, ldo) bf16 = x (rows, k) times the NVFP4 weight, `most_rows` rows a launch.
-    pub fn product(o: *const Ops, s: Stream, x: u64, w: Proj, out: u64, rows: usize, ldo: usize) !void {
-        if (w.k % 16 != 0 or rows == 0) return error.Invalid;
-        const blocks: u32 = @intCast((w.n + 7) / 8);
-        var at: usize = 0;
-        while (at < rows) {
-            const n = @min(most_rows, rows - at);
-            try go(o.rows[n - 1], s, .{ .x = blocks }, threads, .{ x + at * w.k * 2, w.codes, w.scales, w.global, out + at * ldo * 2, @as(c_int, @intCast(w.n)), @as(c_int, @intCast(w.k)), @as(c_int, @intCast(ldo)) });
-            at += n;
-        }
-    }
-
-    /// The weight as BF16 level x scale (n, k) into `out`; the global scale is the product's alpha.
-    pub fn dequant(o: *const Ops, s: Stream, w: Proj, out: u64) !void {
-        const g = w.groups();
-        try go(o.dequant_fn, s, .{ .x = try count(g) }, threads, .{ w.codes, w.scales, out, @as(i64, @intCast(g)) });
     }
 
     /// Per-head QK norms, RoPE where `inv` is set, the K/V slot writes and the normed q into `q_out`.
@@ -132,10 +106,6 @@ pub const Ops = struct {
     /// The partials merged, times sigmoid(gate): o_proj's bf16 input.
     pub fn combineGate(o: *const Ops, s: Stream, part: u64, splits: usize, gate: u64, out: u64, rows: usize) !void {
         try go(o.combine, s, .{ .x = @intCast(rows), .y = q_heads }, head_dim, .{ part, @as(c_int, @intCast(splits)), gate, out });
-    }
-
-    pub fn swiglu(o: *const Ops, s: Stream, gate: u64, up: u64, out: u64, n: usize) !void {
-        try go(o.swiglu_fn, s, .{ .x = try count(n) }, threads, .{ gate, up, out, @as(i64, @intCast(n)) });
     }
 
     pub fn softcap(o: *const Ops, s: Stream, x: u64, n: usize, cap: f32) !void {

@@ -1,4 +1,4 @@
-// Muse Glimmer 1.5's text decoder on HIP: ModelOpt NVFP4 products, sandwich norms, QK norms, ring/linear KV attention.
+// Muse Glimmer 1.5's text decoder on HIP: NVFP4 embedding gather, sandwich norms, QK norms, ring/linear KV attention.
 
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -102,89 +102,6 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms(const 
     }
     const float inv2 = rsqrtf(block_sum(sq2, red) / static_cast<float>(n) + neps);
     for (int i = threadIdx.x; i < n; i += kThreads) x[base + i] = B(float(h[base + i]) * inv2 * nw[i]);
-}
-
-// W4A16 NVFP4 product of R rows: a wave a column, lanes over 16-code groups, scale on each group, folded by shuffle.
-template <int R>
-__device__ __forceinline__ void nvfp4_rows(const B* x, const uint8_t* codes, const uint8_t* scales, float global,
-                                           B* out, int n, int k, int ldo) {
-    const int lane = threadIdx.x & 31;
-    const int col = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
-    if (col >= n) return;
-    const int groups = k >> 4;
-    const uint2* w = reinterpret_cast<const uint2*>(codes + static_cast<long long>(col) * (k >> 1));
-    const uint8_t* s = scales + static_cast<long long>(col) * groups;
-    float acc[R];
-#pragma unroll
-    for (int r = 0; r < R; ++r) acc[r] = 0.f;
-#pragma unroll 2
-    for (int g = lane; g < groups; g += 32) {
-        const uint2 cw = w[g];
-        const float sc = e4m3(s[g]);
-        float lv[16];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            lv[j] = e2m1(cw.x >> (4 * j));
-            lv[8 + j] = e2m1(cw.y >> (4 * j));
-        }
-#pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const uint4* xp = reinterpret_cast<const uint4*>(x + static_cast<long long>(r) * k + g * 16);
-            const uint4 a = xp[0], b = xp[1];
-            const uint32_t xw[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-            float q = 0.f;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                q = fmaf(lv[2 * j], bf(xw[j] & 0xffffu), q);
-                q = fmaf(lv[2 * j + 1], bf(xw[j] >> 16), q);
-            }
-            acc[r] = fmaf(q, sc, acc[r]);
-        }
-    }
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-        float v = acc[r];
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
-        if (lane == 0) out[static_cast<long long>(r) * ldo + col] = B(v * global);
-    }
-}
-
-#define TF_MG_ROWS(R)                                                                                           \
-    extern "C" __global__ void __launch_bounds__(kThreads)                                                      \
-        tf_mg_nvfp4_rows##R(const B* x, const uint8_t* codes, const uint8_t* scales, float global, B* out, int n, \
-                            int k, int ldo) {                                                                   \
-        nvfp4_rows<R>(x, codes, scales, global, out, n, k, ldo);                                                \
-    }
-TF_MG_ROWS(1)
-TF_MG_ROWS(2)
-TF_MG_ROWS(3)
-TF_MG_ROWS(4)
-TF_MG_ROWS(5)
-TF_MG_ROWS(6)
-TF_MG_ROWS(7)
-TF_MG_ROWS(8)
-#undef TF_MG_ROWS
-
-// Each 16-code group as level x E4M3 scale in BF16 (exact: at most five significant bits); the global stays out.
-extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_nvfp4_dequant(const uint8_t* codes, const uint8_t* scales,
-                                                                           B* out, long long groups) {
-    const long long g = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
-    if (g >= groups) return;
-    const uint2 cw = reinterpret_cast<const uint2*>(codes)[g];
-    const float sc = e4m3(scales[g]);
-    uint32_t words[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const uint32_t src = j < 4 ? cw.x : cw.y;
-        const int sh = (j & 3) * 8;
-        const B lo(e2m1(src >> sh) * sc), hi(e2m1(src >> (sh + 4)) * sc);
-        words[j] = static_cast<uint32_t>(__builtin_bit_cast(uint16_t, lo)) |
-                   (static_cast<uint32_t>(__builtin_bit_cast(uint16_t, hi)) << 16);
-    }
-    uint4* o = reinterpret_cast<uint4*>(out + g * 16);
-    o[0] = make_uint4(words[0], words[1], words[2], words[3]);
-    o[1] = make_uint4(words[4], words[5], words[6], words[7]);
 }
 
 // QK norms (q x qk_scale), RoPE where inv is set, K/V into slot base[row] + layer + (pos % cap); grid (rows, 34).
@@ -340,14 +257,6 @@ extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_combine_gate(const 
     const long long i = static_cast<long long>(row) * 32 * kHeadDim + head * kHeadDim + d;
     const float g = float(gate[i]);
     out[i] = B(o / l * (1.f / (1.f + expf(-g))));
-}
-
-// SwiGLU: out = silu(gate) * up in fp32, rounded once.
-extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_swiglu(const B* gate, const B* up, B* out, long long n) {
-    const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
-    if (i >= n) return;
-    const float g = float(gate[i]);
-    out[i] = B(g / (1.f + expf(-g)) * float(up[i]));
 }
 
 // The head's tanh softcap in place: cap * tanh(x / cap).

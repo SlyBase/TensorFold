@@ -11,8 +11,6 @@ const DeviceBuffer = hip.DeviceBuffer;
 
 /// Rows a decode or verify forward takes at most (all streams' windows together).
 pub const round_rows = 32;
-/// Rows at or below which a projection runs the NVFP4 product kernel; above, dequantized BF16 through rocBLAS.
-pub const product_rows = round_rows;
 /// Device bytes kept free past the planned buffers.
 const reserve: usize = 768 << 20;
 /// Partial bytes the attention splits may take.
@@ -82,11 +80,8 @@ const Scratch = struct {
     att: u64,
     k: u64,
     v: u64,
-    mg: u64,
-    mu: u64,
     act: u64,
     part: u64,
-    deq: u64,
     logits: u64,
     ids: u64,
     pos: u64,
@@ -117,10 +112,7 @@ const Scratch = struct {
             Take.f(&at, r * c.kv_width * 2),
             Take.f(&at, r * c.kv_width * 2),
             Take.f(&at, r * c.intermediate * 2),
-            Take.f(&at, r * c.intermediate * 2),
-            Take.f(&at, r * c.intermediate * 2),
             Take.f(&at, part_room),
-            Take.f(&at, if (r > product_rows) c.intermediate * c.hidden * 2 else 256),
             Take.f(&at, round_rows * c.vocab * 2),
             Take.f(&at, r * 4),
             Take.f(&at, r * 4),
@@ -137,15 +129,12 @@ const Scratch = struct {
             s.att = b + offs[6];
             s.k = b + offs[7];
             s.v = b + offs[8];
-            s.mg = b + offs[9];
-            s.mu = b + offs[10];
-            s.act = b + offs[11];
-            s.part = b + offs[12];
-            s.deq = b + offs[13];
-            s.logits = b + offs[14];
-            s.ids = b + offs[15];
-            s.pos = b + offs[16];
-            s.base = b + offs[17];
+            s.act = b + offs[9];
+            s.part = b + offs[10];
+            s.logits = b + offs[11];
+            s.ids = b + offs[12];
+            s.pos = b + offs[13];
+            s.base = b + offs[14];
         }
         return at;
     }
@@ -194,10 +183,11 @@ pub const Engine = struct {
         errdefer e.blas.close();
         e.ops = try ops.Ops.load(&e.driver, dev.index);
         errdefer e.ops.unload();
-        e.w = try wts.load(a, io, &e.driver, dir);
-        errdefer e.w.deinit();
         e.launcher = try hip.Launcher.load(&e.driver, dev.policy.choices(), hip.kernels.images);
         errdefer e.launcher.unload();
+        if (!e.launcher.nvfp4_wmma.wmma12) return error.MuseGlimmerHipNeedsGfx12;
+        e.w = try wts.load(a, io, &e.driver, dir, &e.launcher.nvfp4_wmma, e.stream);
+        errdefer e.w.deinit();
         e.arena = try hip.Arena.init(&e.driver, 8 << 20);
         errdefer e.arena.deinit();
         e.drawer = try serve.draw.Drawer.init(a, &e.driver, .bf16, c.vocab, round_rows);
@@ -246,11 +236,9 @@ pub const Engine = struct {
         return .{ .l = &e.launcher, .bf16 = true, .stream = e.stream.handle, .arena = &e.arena };
     }
 
-    fn project(e: *Engine, x: u64, p: ops.Proj, out: u64, rows: usize, ldo: usize) !void {
-        if (rows <= product_rows) return e.ops.product(e.stream, x, p, out, rows, ldo);
-        if (ldo != p.n) return error.Invalid;
-        try e.ops.dequant(e.stream, p, e.scratch.deq);
-        try e.blas.projectScaled(x, e.scratch.deq, out, rows, p.n, p.k, p.global);
+    /// out = x (rows, k) times each projection's records, one launch for up to four parts; rows never change bits.
+    fn project(e: *Engine, x: u64, parts: []const hip.nvfp4_wmma.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !void {
+        try e.launcher.nvfp4_wmma.go(&e.driver, x, k, rows, k, parts, epi, e.stream.handle);
     }
 
     fn uploadMeta(e: *Engine, segments: []const Segment, rows: usize) !void {
@@ -313,28 +301,23 @@ pub const Engine = struct {
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(ops.head_dim)));
         for (e.w.layers, 0..) |l, li| {
             const lay = e.layout.layers[li];
-            try e.project(d.x, l.q, d.q, rows, c.q_width);
-            try e.project(d.x, l.gate, d.g, rows, c.q_width);
-            try e.project(d.x, l.k, d.k, rows, c.kv_width);
-            try e.project(d.x, l.v, d.v, rows, c.kv_width);
+            try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16);
             try e.ops.qk(s, d.q, d.k, d.v, d.pos, d.base, lay, if (l.sliding) e.w.inv else 0, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, rows);
             const span = if (lay.window > 0) @min(longest, lay.window) else longest;
             const sp = ops.splitPlan(span, rows, part_room);
             try e.ops.attend(s, d.qn, d.pos, d.base, lay, sp.splits, sp.keys, scale, d.part, rows);
             try e.ops.combineGate(s, d.part, sp.splits, d.g, d.att, rows);
-            try e.project(d.att, l.o, d.o, rows, hidden);
+            try e.project(d.att, &.{l.o.part(d.o)}, c.q_width, rows, .bf16);
             try e.ops.postAddRms(s, d.o, d.h, l.post_attn_norm, cfg.post_norm_eps, l.pre_ffn_norm, cfg.rms_norm_eps, d.x, rows, hidden);
-            try e.project(d.x, l.mlp_gate, d.mg, rows, c.intermediate);
-            try e.project(d.x, l.mlp_up, d.mu, rows, c.intermediate);
-            try e.ops.swiglu(s, d.mg, d.mu, d.act, rows * c.intermediate);
-            try e.project(d.act, l.mlp_down, d.o, rows, hidden);
+            try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu);
+            try e.project(d.act, &.{l.mlp_down.part(d.o)}, c.intermediate, rows, .bf16);
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
             try e.ops.postAddRms(s, d.o, d.h, l.post_ffn_norm, cfg.post_norm_eps, next, cfg.rms_norm_eps, d.x, rows, hidden);
             if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) try t.take(t.ctx, @intCast(li), d.h, segments, s);
         }
         if (heads == 0) return null;
         const hx = d.x + (rows - heads) * hidden * 2;
-        try e.ops.product(s, hx, e.w.head, d.logits, heads, c.vocab);
+        try e.project(hx, &.{e.w.head.part(d.logits)}, hidden, heads, .bf16);
         try e.ops.softcap(s, d.logits, heads * c.vocab, cfg.final_logit_softcapping);
         return d.logits;
     }

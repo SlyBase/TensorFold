@@ -125,7 +125,7 @@ test "muse_glimmer HIP parity: teacher-forced prompt logits match the PyTorch re
     const seg = [_]family.engine.Segment{.{ .slot = 0, .tokens = ids, .p0 = 0, .splice = null }};
     const logits = (try e.forward(&seg, true, heads)).?;
     try compare(e, logits, heads, ref, ids.len - heads, &whole);
-    whole.report("one chunk (dequant + rocBLAS when > 32 rows)");
+    whole.report("one chunk (every prompt row in one forward)");
     try rounds.check();
     try whole.check();
 }

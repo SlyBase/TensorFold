@@ -1,4 +1,4 @@
-//! Muse Glimmer 1.5's ModelOpt NVFP4 text checkpoint on one HIP device: codes and E4M3 scales as stored, f32 norms.
+//! Muse Glimmer 1.5's ModelOpt NVFP4 text checkpoint on one HIP device: projections as WMMA records, f32 norms.
 const std = @import("std");
 const hip = @import("hip");
 const core = @import("core");
@@ -6,6 +6,7 @@ const c = @import("muse_glimmer_config");
 const ops = @import("ops.zig");
 
 const Proj = ops.Proj;
+const wmma = hip.nvfp4_wmma;
 const bfr = core.bf16_round;
 
 pub const Layer = struct {
@@ -29,7 +30,8 @@ pub const Weights = struct {
     config: c.Config,
     buffers: std.ArrayList(hip.DeviceBuffer) = .empty,
     bytes: usize = 0,
-    embed: Proj = undefined,
+    /// The embedding stays as stored: the gather reads one row's codes and scales.
+    embed: ops.Table = undefined,
     head: Proj = undefined,
     /// f32 [hidden] = norm.weight * output_multiplier: the final RMSNorm with the head's multiplier folded in.
     final_norm: u64 = 0,
@@ -49,6 +51,12 @@ pub const Weights = struct {
         errdefer b.free();
         try w.buffers.append(w.gpa, b);
         w.bytes += bytes.len;
+        return b.base();
+    }
+
+    fn keep(w: *Weights, b: hip.DeviceBuffer) !u64 {
+        try w.buffers.append(w.gpa, b);
+        w.bytes += b.len;
         return b.base();
     }
 };
@@ -74,14 +82,38 @@ const Loader = struct {
     w: *Weights,
     r: *const hip.Runtime,
     ck: *core.checkpoint.Checkpoint,
+    kernels: *const wmma.Kernels,
+    stream: hip.Stream,
 
-    fn proj(x: Loader, name: []const u8, n: usize, k: usize) !Proj {
+    const Stored = struct { codes: []const u8, scales: []const u8, global: f32 };
+
+    fn stored(x: Loader, name: []const u8, n: usize, k: usize) !Stored {
         var buf: [192]u8 = undefined;
         const codes = try x.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight", .{name}), .u8, &.{ n, k / 2 });
         const scales = try x.ck.expect(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{name}), .f8_e4m3, &.{ n, k / 16 });
         const global = try scalar(x.ck, try std.fmt.bufPrint(&buf, "{s}.weight_scale_2", .{name}));
         if (!std.math.isFinite(global) or global <= 0) return error.UnexpectedMuseGlimmerTensor;
-        return .{ .codes = try x.w.upload(x.r, codes.bytes), .scales = try x.w.upload(x.r, scales.bytes), .global = global, .n = n, .k = k };
+        return .{ .codes = codes.bytes, .scales = scales.bytes, .global = global };
+    }
+
+    /// The projection repacked into records on the device; the stored copy lives only while one projection packs.
+    fn proj(x: Loader, name: []const u8, n: usize, k: usize) !Proj {
+        if (!wmma.fits(n, k)) return error.UnexpectedMuseGlimmerShape;
+        const t = try x.stored(name, n, k);
+        var codes = try hip.DeviceBuffer.fromHost(x.r, t.codes);
+        defer codes.free();
+        var scales = try hip.DeviceBuffer.fromHost(x.r, t.scales);
+        defer scales.free();
+        var pack = try hip.DeviceBuffer.alloc(x.r, wmma.packBytes(n, k));
+        errdefer pack.free();
+        try x.kernels.pack(x.r, codes.base(), scales.base(), pack.base(), n, k, x.stream.handle);
+        try x.stream.synchronize();
+        return .{ .pack = try x.w.keep(pack), .global = t.global, .n = n, .k = k };
+    }
+
+    fn table(x: Loader, name: []const u8, n: usize, k: usize) !ops.Table {
+        const t = try x.stored(name, n, k);
+        return .{ .codes = try x.w.upload(x.r, t.codes), .scales = try x.w.upload(x.r, t.scales), .global = t.global, .k = k };
     }
 
     fn norm(x: Loader, name: []const u8, add_one: bool, mult: f32) !u64 {
@@ -96,18 +128,18 @@ const Loader = struct {
 };
 
 /// The NVFP4 text decoder and head; a BF16 checkpoint is refused (this family serves the ModelOpt one on HIP).
-pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *const hip.Runtime, dir: []const u8) !Weights {
+pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *const hip.Runtime, dir: []const u8, kernels: *const wmma.Kernels, stream: hip.Stream) !Weights {
     const cfg = try c.Config.read(gpa, io, dir);
     if (cfg.scheme != .nvfp4) return error.MuseGlimmerHipNeedsNvfp4;
     var w: Weights = .{ .gpa = gpa, .config = cfg };
     errdefer w.deinit();
     var ck = try core.checkpoint.Checkpoint.openModel(gpa, io, dir);
     defer ck.close();
-    const x: Loader = .{ .w = &w, .r = r, .ck = &ck };
+    const x: Loader = .{ .w = &w, .r = r, .ck = &ck, .kernels = kernels, .stream = stream };
     const pre = if (cfg.text_prefix) "model.language_model." else "model.";
     var b1: [192]u8 = undefined;
     var b2: [192]u8 = undefined;
-    w.embed = try x.proj(try std.fmt.bufPrint(&b1, "{s}embed_tokens", .{pre}), c.vocab, c.hidden);
+    w.embed = try x.table(try std.fmt.bufPrint(&b1, "{s}embed_tokens", .{pre}), c.vocab, c.hidden);
     w.head = try x.proj("lm_head", c.vocab, c.hidden);
     w.final_norm = try x.norm(try std.fmt.bufPrint(&b1, "{s}norm.weight", .{pre}), false, cfg.output_multiplier);
     const inv = inverseFrequencies(cfg.rope_theta);
