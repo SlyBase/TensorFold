@@ -33,7 +33,7 @@ pub const Target = struct {
     prior: []const f64 = &default_prior,
     /// Maximum tree draft nodes the target verifies in one window (0: chains only).
     tree_nodes: usize = 0,
-    /// Every hold runs the config's whole block (the noise rows the drafter was trained on); depth only caps held drafts.
+    /// Every hold runs the whole block (the noise rows the drafter was trained on); depth only caps held drafts.
     full_block: bool = false,
 
     pub fn ops(t: Target, arena: *hip.Arena) hip.ops.Ops {
