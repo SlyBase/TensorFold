@@ -1,8 +1,9 @@
 #pragma once
 
 // Muse Glimmer prompt products on ModelOpt NVFP4 weights, gfx12 WMMA: y = x . W^T * weight_scale_2 for 512-8192 rows.
-// Exact arm: each code becomes the exact BF16 of e2m1 * e4m3 (at most 6 significant bits) once a block, in LDS; BF16
-// activations; v_wmma_f32_16x16x16_bf16 sums every output's K in order into one fp32 accumulator; the global scale last.
+// Exact arm: each code becomes the exact BF16 of e2m1 * e4m3 (at most 6 significant bits) once a block, in fragment-order
+// LDS (32 KiB BF16 / 16 KiB FP8, zero bank conflicts); BF16 activations; v_wmma_f32_16x16x16_bf16 sums every output's K
+// in order into one fp32 accumulator; the global scale last.
 // FP8 arm (opt-in, lossy, needs the KL gate): e2m1 * e4m3 / c rounded to e4m3 with c a column's power of two, per-row
 // e4m3 activations, v_wmma_f32_16x16x16_fp8_fp8; the row and column scales last.
 // Weights are read in place, in the checkpoint's layout or in the decode lane's 2304-byte records (Args::rec).
@@ -41,13 +42,11 @@ struct Args {
 };
 static_assert(sizeof(Seg) == 48 && sizeof(Args) == 240, "launches/mg_prefill.zig mirrors this ABI");
 
-// 256 x 128 outputs a block of 8 waves, each 32 rows x all 128 columns. Weights: K steps of 64 (128 staged bytes BF16,
-// 64 FP8), dequantised once a block into double-buffered LDS rows padded by 16 bytes, global reads two steps ahead.
-// Activations go global -> registers in WMMA operand order, each K slice re-read for the next step once consumed.
-constexpr int BM = 256, BN = 128, NW = 8, THREADS = 32 * NW, PGR = 2;
-constexpr int TM = BM / NW / 16, TN = BN / 16;
-constexpr int RSMAX = 128 + 16;  // the widest staged row
-constexpr int BAND = 4;          // row blocks a band of the launch order walks the column blocks with
+// 256 x 128 outputs a block of 8 waves, <=192 VGPRs and <=32 KiB LDS so 2 blocks fit per gfx12 CU (16 waves/CU).
+// Weights: K steps of 64; each thread reads 16 code bytes (u32x4) + 2 scale bytes (u16) and dequantises 4 words into
+// conflict-free fragment-order LDS ws[2][4][8][32] (BF16: 32 KiB, FP8: 16 KiB), interleaved with WMMA compute.
+constexpr int BM = 256, BN = 128, NW = 8, THREADS = 32 * NW;
+constexpr int KS = 64, NK = 4, BAND = 4;
 
 __device__ __forceinline__ float e4m3f(uint32_t b) { return __builtin_amdgcn_cvt_f32_fp8(b, 0); }
 
@@ -123,32 +122,40 @@ __device__ __forceinline__ void band(int& bx, int& by) {
 
 template <bool F8>
 struct Operand {
-    using type = u32x4;
+    using x_t = u32x4;
+    using b_t = bf16x8;
+    using s_t = u32x4;
 };
 template <>
 struct Operand<true> {
-    using type = i32x2;
+    using x_t = i32x2;
+    using b_t = i32x2;
+    using s_t = u32x2;
 };
 
+// 8x1 waves (TM=2, TN=8): BF16 double-buffers X, FP8 single-buffers X; all 4 GEMMs <=192 VGPRs, 0 spills, 2 WG/CU.
 // PAIR: seg[0] gate and seg[1] up of BN / 2 features a block, out = bf16(bf16(silu(g)) * u) with g and u the bf16
 // products (ops/elementwise.hpp's tf_silu_mul on bf16 operands). F8: the FP8 arm.
 template <bool PAIR, bool F8, bool REC, class Fault>
-__device__ __forceinline__ void gemm_body(const Args& a, uint8_t (*ws)[BN * RSMAX]) {
-    constexpr int E = F8 ? 1 : 2;           // operand bytes
-    constexpr int RB = F8 ? 64 : 128;       // staged bytes a row a step
-    constexpr int RS = RB + 16;             // a staged row's LDS stride
-    constexpr int KS = RB / E;              // K a step
-    constexpr int WPC = KS / 8;             // code words a column a step
-    constexpr int BU = BN * WPC / THREADS;  // code words a thread a step
-    constexpr int KK = 16 * E;              // bytes of a WMMA's K
-    constexpr int NK = RB / KK;             // WMMA K slices a step
-    using XV = typename Operand<F8>::type;  // a lane's operand of one WMMA
-    static_assert(BU >= 1 && TM >= 1, "staging divides the block");
+__device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s_t (*ws)[NK * 8 * 32]) {
+    constexpr int WN = 1;
+    constexpr bool DBLX = !F8;
+    constexpr int WM = NW / WN;
+    constexpr int TM = BM / WM / 16;
+    constexpr int TN = BN / WN / 16;
+    constexpr int E = F8 ? 1 : 2;
+    constexpr int RB = F8 ? 64 : 128;
+    constexpr int KK = 16 * E;
+    using XV = typename Operand<F8>::x_t;
+    using BV = typename Operand<F8>::b_t;
+
     int bx, by;
     band(bx, by);
     const int m0 = by * BM, n0 = bx * BN;
     const int tid = threadIdx.x, lane = tid & 31;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+    const int wm = (WN == 1) ? wave : (wave >> 1);
+    const int wn = (WN == 1) ? 0 : (wave & 1);
     const int K = a.k;
 
     // constant-index selection keeps the descriptors out of scratch
@@ -160,69 +167,59 @@ __device__ __forceinline__ void gemm_body(const Args& a, uint8_t (*ws)[BN * RSMA
     }
     const Seg sg = (si == 0) ? a.seg[0] : (si == 1) ? a.seg[1] : (si == 2) ? a.seg[2] : a.seg[3];
 
-    // Word u of a step: column u / WPC, its word u % WPC. Record (t, b) sits at (t * K/256 + b) * 2304: four 512-byte
-    // code pieces (lane l: column 16t + l%16, K 256b + 128(l/16) + 32q, 16 bytes) then 256 bytes of scales (lane l:
-    // groups 16b + 8(l/16) on); the offsets here are step 0's, fetch adds the step's.
-    const uint8_t* wrow[BU];
-    const uint8_t* srow[BU];
-    float cfold[BU];
-#pragma unroll
-    for (int q = 0; q < BU; ++q) {
-        const int u = tid + q * THREADS, c = u / WPC, w = u % WPC;
-        const Seg* p = &sg;
-        int col = n0 - sg.n0 + c;
-        if constexpr (PAIR) {
-            p = c < BN / 2 ? &a.seg[0] : &a.seg[1];
-            col = n0 / 2 + (c & (BN / 2 - 1));
-        }
-        if constexpr (REC) {
-            const long long rec = static_cast<long long>(col >> 4) * (K / 256) * 2304;
-            wrow[q] = p->w + rec + (col & 15) * 16 + 4 * (w & 3) + 512 * (w >> 2);
-            srow[q] = p->w + rec + 2048 + (col & 15) * 8 + (w >> 1);
-        } else {
-            wrow[q] = p->w + static_cast<long long>(col) * (K / 2) + 4 * w;
-            srow[q] = p->s + static_cast<long long>(col) * (K / 16) + (w >> 1);
-        }
-        cfold[q] = F8 ? 1.0f / p->c[col] : 1.0f;
+    // BU = 1: thread tid reads 16 code bytes (32 nibbles = 4 words) + 2 scale bytes for column c = tid & 127,
+    // half_k = tid >> 7 (0: k 0..31, 1: k 32..63). In REC mode sptr = wptr + sdelta avoids a second 64-bit pointer.
+    const int c = tid & 127;
+    const int hk = tid >> 7;
+    const Seg* wp = &sg;
+    int wcol = n0 - sg.n0 + c;
+    if constexpr (PAIR) {
+        wp = c < 64 ? &a.seg[0] : &a.seg[1];
+        wcol = n0 / 2 + (c & 63);
     }
-    // gfx12 wave32 operands: A lane l holds row l%16 at k 8(l/16)..+8 (FP8: 8 bytes, BF16: 16), B column l%16 alike;
-    // D lane l element e is row 8(l/16) + e, column l%16.
+    const uint8_t* wptr;
+    const uint8_t* sptr = nullptr;
+    const int sdelta = 2048 - (wcol & 15) * 8 - hk * 510;
+    if constexpr (REC) {
+        const long long rec = static_cast<long long>(wcol >> 4) * (K / 256) * 2304;
+        wptr = wp->w + rec + (wcol & 15) * 16 + hk * 512;
+    } else {
+        wptr = wp->w + static_cast<long long>(wcol) * (K / 2) + hk * 16;
+        sptr = wp->s + static_cast<long long>(wcol) * (K / 16) + hk * 2;
+    }
+    const float cfold = F8 ? (1.0f / wp->c[wcol]) : 1.0f;
+    // Fragment-order LDS index for word 0: (kk=2*hk)*256 + (nb=c>>4)*32 + (cn=c&15); zero bank conflicts on store & load.
+    const int w_lds0 = (2 * hk) * 256 + ((c >> 4) * 32) + (c & 15);
+    auto nb_of = [&](int j) -> int {
+        if constexpr (PAIR && WN == 2) return (j & 1) + wn * 2 + (j >= 2 ? 4 : 0);
+        else return wn * TN + j;
+    };
+
     const uint8_t* xrow[TM];
 #pragma unroll
     for (int i = 0; i < TM; ++i) {
-        const int r = m0 + wave * (BM / NW) + 16 * i + (lane & 15);
+        const int r = m0 + wm * (TM * 16) + 16 * i + (lane & 15);
         xrow[i] = a.x + static_cast<long long>(r < a.m ? r : a.m - 1) * a.ldx * E + (KK / 2) * (lane >> 4);
     }
-    XV rx[TM][NK];
-    unsigned rw[PGR][BU], rs[PGR][BU];
-    auto xfetch = [&](int s) {
-#pragma unroll
-        for (int i = 0; i < TM; ++i)
-#pragma unroll
-            for (int kk = 0; kk < NK; ++kk) rx[i][kk] = *reinterpret_cast<const XV*>(xrow[i] + s * RB + kk * KK);
-    };
-    auto wfetch = [&](int s, int sl) {
-#pragma unroll
-        for (int q = 0; q < BU; ++q) {
-            if constexpr (REC) {
-                const int kb = s * KS, p32 = (kb & 255) >> 5;  // the step's 32-K piece in its block
-                const long long rb = static_cast<long long>(kb >> 8) * 2304;
-                rw[sl][q] = *reinterpret_cast<const unsigned*>(wrow[q] + rb + 256 * (p32 >> 2) + 512 * (p32 & 3));
-                rs[sl][q] = srow[q][rb + 128 * (p32 >> 2) + 2 * (p32 & 3)];
-            } else {
-                rw[sl][q] = *reinterpret_cast<const unsigned*>(wrow[q] + s * (KS / 2));
-                rs[sl][q] = srow[q][s * (KS / 16)];
-            }
+
+    u32x4 rw;
+    uint32_t rs;
+    auto wfetch_rel = [&](int rel) {
+        if constexpr (REC) {
+            const long long rb = static_cast<long long>(rel >> 2) * 2304;
+            const int sub = rel & 3;
+            const int wo = (sub == 0) ? 0 : (sub == 1) ? 1024 : (sub == 2) ? 256 : 1280;
+            const int so = (sub == 0) ? 0 : (sub == 1) ? 4 : (sub == 2) ? 128 : 132;
+            rw = *reinterpret_cast<const u32x4*>(wptr + rb + wo);
+            rs = *reinterpret_cast<const uint16_t*>(wptr + rb + sdelta + so);
+        } else {
+            rw = *reinterpret_cast<const u32x4*>(wptr + static_cast<long long>(rel) * 32);
+            rs = *reinterpret_cast<const uint16_t*>(sptr + static_cast<long long>(rel) * 4);
         }
     };
-    auto stash = [&](int buf, int sl) {
-#pragma unroll
-        for (int q = 0; q < BU; ++q) {
-            const int u = tid + q * THREADS, c = u / WPC, w = u % WPC;
-            const float s = e4m3f(rs[sl][q]) * cfold[q];
-            if constexpr (F8) *reinterpret_cast<u32x2*>(&ws[buf][c * RS + 8 * w]) = dq8_fp8(rw[sl][q], s);
-            else *reinterpret_cast<u32x4*>(&ws[buf][c * RS + 16 * w]) = dq8_bf16(rw[sl][q], s);
-        }
+    auto stash_w = [&](int buf, int idx, unsigned word, float sc) {
+        if constexpr (F8) ws[buf][idx] = dq8_fp8(word, sc);
+        else ws[buf][idx] = dq8_bf16(word, sc);
     };
 
     f32x8 acc[TM][TN];
@@ -230,50 +227,30 @@ __device__ __forceinline__ void gemm_body(const Args& a, uint8_t (*ws)[BN * RSMA
     for (int i = 0; i < TM; ++i)
 #pragma unroll
         for (int j = 0; j < TN; ++j) acc[i][j] = f32x8{};
+
     const int steps = Fault::full_tail ? K / KS : K / KS - 1;
-    const int koff = (KK / 2) * (lane >> 4);
-    int brow[TN];
+    if (steps > 0) {
+        wfetch_rel(0);
+        {
+            const float s0 = e4m3f(rs & 0xffu) * cfold;
+            const float s1 = e4m3f(rs >> 8) * cfold;
+            stash_w(0, w_lds0, rw[0], s0);
+            stash_w(0, w_lds0 + 16, rw[1], s0);
+            stash_w(0, w_lds0 + 256, rw[2], s1);
+            stash_w(0, w_lds0 + 272, rw[3], s1);
+        }
+        lds_sync<Fault>();
+        if (1 < steps) wfetch_rel(1);
+
+        XV rx[DBLX ? 2 : 1][TM];
+        auto xload_rel = [&](int slot, int byte_off) {
 #pragma unroll
-    for (int j = 0; j < TN; ++j) brow[j] = (16 * j + (lane & 15)) * RS + koff;
-#pragma unroll
-    for (int d = 0; d < PGR; ++d)
-        if (d < steps) wfetch(d, d);
-    xfetch(0);
-    stash(0, 0);
-    lds_sync<Fault>();
-    for (int s0 = 0; s0 < steps; s0 += PGR) {
-#pragma unroll
-        for (int d = 0; d < PGR; ++d) {
-            const int s = s0 + d;
-            if (s >= steps) break;
-            const int buf = s & 1;
-            if (s + PGR < steps) wfetch(s + PGR, d);
-#pragma unroll
-            for (int kk = 0; kk < NK; ++kk) {
-                if constexpr (F8) {
-                    i32x2 bv[TN];
-#pragma unroll
-                    for (int j = 0; j < TN; ++j) bv[j] = *reinterpret_cast<const i32x2*>(&ws[buf][brow[j] + kk * KK]);
-#pragma unroll
-                    for (int i = 0; i < TM; ++i)
-#pragma unroll
-                        for (int j = 0; j < TN; ++j) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[i][kk], bv[j], acc[i][j]);
-                } else {
-                    bf16x8 bv[TN];
-#pragma unroll
-                    for (int j = 0; j < TN; ++j) bv[j] = *reinterpret_cast<const bf16x8*>(&ws[buf][brow[j] + kk * KK]);
-#pragma unroll
-                    for (int i = 0; i < TM; ++i) {
-                        const bf16x8 av = __builtin_bit_cast(bf16x8, rx[i][kk]);
-#pragma unroll
-                        for (int j = 0; j < TN; ++j) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv[j], acc[i][j]);
-                    }
-                }
-                if (s + 1 < steps) {
-#pragma unroll
-                    for (int i = 0; i < TM; ++i) rx[i][kk] = *reinterpret_cast<const XV*>(xrow[i] + (s + 1) * RB + kk * KK);
-                }
-            }
+            for (int i = 0; i < TM; ++i) rx[slot][i] = *reinterpret_cast<const XV*>(xrow[i] + byte_off);
+        };
+        xload_rel(0, 0);
+        if constexpr (DBLX) xload_rel(1, KK);
+
+        auto round_acc = [&]() {
             if constexpr (!Fault::fp32_sums) {
 #pragma unroll
                 for (int i = 0; i < TM; ++i)
@@ -282,54 +259,173 @@ __device__ __forceinline__ void gemm_body(const Args& a, uint8_t (*ws)[BN * RSMA
 #pragma unroll
                         for (int e = 0; e < 8; ++e) acc[i][j][e] = bf2f(f2bf(acc[i][j][e]));
             }
-            if (s + 1 < steps) stash(buf ^ 1, (d + 1) % PGR);
-            lds_sync<Fault>();
+        };
+
+        auto run_step = [&](int rel, int buf, bool has_next, bool has_w2) {
+            float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+            for (int kk = 0; kk < NK; ++kk) {
+                const int cur = DBLX ? (kk & 1) : 0;
+                if (kk == 1 && has_next) {
+                    s0 = e4m3f(rs & 0xffu) * cfold;
+                    s1 = e4m3f(rs >> 8) * cfold;
+                }
+                BV bv[2];
+#pragma unroll
+                for (int jb = 0; jb < TN; jb += 2) {
+                    bv[0] = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb) * 32 + lane]);
+                    bv[1] = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb + 1) * 32 + lane]);
+                    if (jb == 0 && has_next) {
+                        if (kk == 1) stash_w(buf ^ 1, w_lds0, rw[0], s0);
+                        else if (kk == 2) stash_w(buf ^ 1, w_lds0 + 256, rw[2], s1);
+                    } else if (jb == 2 && has_next) {
+                        if (kk == 1) stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
+                        else if (kk == 2) stash_w(buf ^ 1, w_lds0 + 272, rw[3], s1);
+                    }
+#pragma unroll
+                    for (int i = 0; i < TM; ++i) {
+                        if constexpr (F8) {
+                            acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], bv[0], acc[i][jb]);
+                            acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], bv[1], acc[i][jb + 1]);
+                        } else {
+                            const bf16x8 av = __builtin_bit_cast(bf16x8, rx[cur][i]);
+                            acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv[0], acc[i][jb]);
+                            acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv[1], acc[i][jb + 1]);
+                        }
+                    }
+                }
+                if constexpr (DBLX) {
+                    if (kk + 2 < NK) xload_rel(cur, rel * RB + (kk + 2) * KK);
+                    else if (has_next) xload_rel(cur, (rel + 1) * RB + (kk - 2) * KK);
+                } else {
+                    if (kk + 1 < NK) xload_rel(0, rel * RB + (kk + 1) * KK);
+                    else if (has_next) xload_rel(0, (rel + 1) * RB);
+                }
+                if (kk == 2 && has_w2) wfetch_rel(rel + 2);
+            }
+            round_acc();
+            if (has_next) lds_sync<Fault>();
+        };
+
+        int s = 0;
+        for (; s + 4 <= steps - 2; s += 4) {
+            run_step(0, 0, true, true);
+            run_step(1, 1, true, true);
+            run_step(2, 0, true, true);
+            run_step(3, 1, true, true);
+#pragma unroll
+            for (int i = 0; i < TM; ++i) xrow[i] += 4 * RB;
+            if constexpr (REC) {
+                wptr += 2304;
+            } else {
+                wptr += 128;
+                sptr += 16;
+            }
+        }
+#pragma nounroll
+        for (int t = 0; s + t < steps; ++t) {
+            const int buf = (s + t) & 1;
+            const bool hn = (s + t + 1 < steps);
+            const bool hw2 = (s + t + 2 < steps);
+            float s0 = 0.f, s1 = 0.f;
+            if (hn) {
+                s0 = e4m3f(rs & 0xffu) * cfold;
+                s1 = e4m3f(rs >> 8) * cfold;
+            }
+            for (int kk = 0; kk < NK; ++kk) {
+                const int cur = DBLX ? (kk & 1) : 0;
+                for (int jb = 0; jb < TN; jb += 2) {
+                    const BV b0 = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb) * 32 + lane]);
+                    const BV b1 = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb + 1) * 32 + lane]);
+#pragma unroll
+                    for (int i = 0; i < TM; ++i) {
+                        if constexpr (F8) {
+                            acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], b0, acc[i][jb]);
+                            acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], b1, acc[i][jb + 1]);
+                        } else {
+                            const bf16x8 av = __builtin_bit_cast(bf16x8, rx[cur][i]);
+                            acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, b0, acc[i][jb]);
+                            acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, b1, acc[i][jb + 1]);
+                        }
+                    }
+                }
+                if constexpr (DBLX) {
+                    if (kk + 2 < NK) xload_rel(cur, t * RB + (kk + 2) * KK);
+                    else if (hn) xload_rel(cur, (t + 1) * RB + (kk - 2) * KK);
+                } else {
+                    if (kk + 1 < NK) xload_rel(0, t * RB + (kk + 1) * KK);
+                    else if (hn) xload_rel(0, (t + 1) * RB);
+                }
+            }
+            round_acc();
+            if (hn) {
+                stash_w(buf ^ 1, w_lds0, rw[0], s0);
+                stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
+                stash_w(buf ^ 1, w_lds0 + 256, rw[2], s1);
+                stash_w(buf ^ 1, w_lds0 + 272, rw[3], s1);
+                if (hw2) wfetch_rel(t + 2);
+                lds_sync<Fault>();
+            }
         }
     }
-    const int rbase = m0 + wave * (BM / NW) + 8 * (lane >> 4);
+
+    const int rbase = m0 + wm * (TM * 16) + 8 * (lane >> 4);
     if constexpr (PAIR) {
         uint16_t* y = static_cast<uint16_t*>(a.seg[0].y);
+        constexpr int HTN = TN / 2;
+        float fg[HTN], fu[HTN];
 #pragma unroll
-        for (int j = 0; j < TN / 2; ++j) {
-            const int f = n0 / 2 + 16 * j + (lane & 15);
-            const float fg = a.seg[0].s2 * (F8 ? a.seg[0].c[f] : 1.0f), fu = a.seg[1].s2 * (F8 ? a.seg[1].c[f] : 1.0f);
+        for (int j = 0; j < HTN; ++j) {
+            const int f = n0 / 2 + wn * (HTN * 16) + 16 * j + (lane & 15);
+            fg[j] = a.seg[0].s2 * (F8 ? a.seg[0].c[f] : 1.0f);
+            fu[j] = a.seg[1].s2 * (F8 ? a.seg[1].c[f] : 1.0f);
+        }
 #pragma unroll
-            for (int i = 0; i < TM; ++i)
+        for (int i = 0; i < TM; ++i)
 #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const int row = rbase + 16 * i + e;
-                    if (row >= a.m) continue;
-                    const float xr = F8 ? a.xsc[row] : 1.0f;
-                    float g = acc[i][j][e] * fg * xr, u = acc[i][j + TN / 2][e] * fu * xr;
+            for (int e = 0; e < 8; ++e) {
+                const int row = rbase + 16 * i + e;
+                if (row >= a.m) continue;
+                const float xr = F8 ? a.xsc[row] : 1.0f;
+#pragma unroll
+                for (int j = 0; j < HTN; ++j) {
+                    const int f = n0 / 2 + wn * (HTN * 16) + 16 * j + (lane & 15);
+                    float g = acc[i][j][e] * fg[j] * xr, u = acc[i][j + HTN][e] * fu[j] * xr;
                     if constexpr (Fault::round_gu) g = bf2f(f2bf(g)), u = bf2f(f2bf(u));
                     y[static_cast<long long>(row) * a.seg[0].ldy + f] = f2bf(bf2f(f2bf(silu(g))) * u);
                 }
-        }
+            }
     } else {
+        float fc[TN];
 #pragma unroll
         for (int j = 0; j < TN; ++j) {
-            const int col = n0 - sg.n0 + 16 * j + (lane & 15);
-            const float fc = sg.s2 * (F8 ? sg.c[col] : 1.0f);
+            const int col = n0 - sg.n0 + wn * (TN * 16) + 16 * j + (lane & 15);
+            fc[j] = sg.s2 * (F8 ? sg.c[col] : 1.0f);
+        }
 #pragma unroll
-            for (int i = 0; i < TM; ++i)
+        for (int i = 0; i < TM; ++i)
 #pragma unroll
-                for (int e = 0; e < 8; ++e) {
-                    const int row = rbase + 16 * i + e;
-                    if (row >= a.m) continue;
-                    float v = acc[i][j][e] * fc * (F8 ? a.xsc[row] : 1.0f);
+            for (int e = 0; e < 8; ++e) {
+                const int row = rbase + 16 * i + e;
+                if (row >= a.m) continue;
+                const float xr = F8 ? a.xsc[row] : 1.0f;
+#pragma unroll
+                for (int j = 0; j < TN; ++j) {
+                    const int col = n0 - sg.n0 + wn * (TN * 16) + 16 * j + (lane & 15);
+                    float v = acc[i][j][e] * fc[j] * xr;
                     if constexpr (!Fault::keep_nan) v = v == v ? v : 0.0f;
                     const long long at = static_cast<long long>(row) * sg.ldy + col;
                     if (a.y_f32) static_cast<float*>(sg.y)[at] = v;
                     else static_cast<uint16_t*>(sg.y)[at] = f2bf(v);
                 }
-        }
+            }
     }
 }
 
 // The layout is a launch argument; each layout gets its own loop, both on the same LDS.
 template <bool PAIR, bool F8, class Fault = Exact>
 __device__ __forceinline__ void gemm(const Args& a) {
-    __shared__ __attribute__((aligned(16))) uint8_t ws[2][BN * RSMAX];
+    __shared__ __attribute__((aligned(16))) typename Operand<F8>::s_t ws[2][NK * 8 * 32];
     if (a.rec) gemm_body<PAIR, F8, true, Fault>(a, ws);
     else gemm_body<PAIR, F8, false, Fault>(a, ws);
 }

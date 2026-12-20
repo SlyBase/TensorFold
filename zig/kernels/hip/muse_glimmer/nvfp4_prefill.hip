@@ -4,25 +4,31 @@
 
 using namespace mg_pre;
 
-extern "C" __global__ __launch_bounds__(THREADS) void tf_mg_pre_gemm_bf16(Args a) {
+#if TF_DEVICE_WMMA_GFX12
+#define TF_MG_PRE_WAVES __attribute__((amdgpu_waves_per_eu(8, 8)))
+#else
+#define TF_MG_PRE_WAVES
+#endif
+
+extern "C" __global__ __launch_bounds__(THREADS) TF_MG_PRE_WAVES void tf_mg_pre_gemm_bf16(Args a) {
 #if TF_DEVICE_WMMA_GFX12
     gemm<false, false>(a);
 #endif
 }
 
-extern "C" __global__ __launch_bounds__(THREADS) void tf_mg_pre_swiglu_bf16(Args a) {
+extern "C" __global__ __launch_bounds__(THREADS) TF_MG_PRE_WAVES void tf_mg_pre_swiglu_bf16(Args a) {
 #if TF_DEVICE_WMMA_GFX12
     gemm<true, false>(a);
 #endif
 }
 
-extern "C" __global__ __launch_bounds__(THREADS) void tf_mg_pre_gemm_fp8(Args a) {
+extern "C" __global__ __launch_bounds__(THREADS) TF_MG_PRE_WAVES void tf_mg_pre_gemm_fp8(Args a) {
 #if TF_DEVICE_WMMA_GFX12
     gemm<false, true>(a);
 #endif
 }
 
-extern "C" __global__ __launch_bounds__(THREADS) void tf_mg_pre_swiglu_fp8(Args a) {
+extern "C" __global__ __launch_bounds__(THREADS) TF_MG_PRE_WAVES void tf_mg_pre_swiglu_fp8(Args a) {
 #if TF_DEVICE_WMMA_GFX12
     gemm<true, true>(a);
 #endif
