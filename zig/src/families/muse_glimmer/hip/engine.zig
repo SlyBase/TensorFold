@@ -16,8 +16,6 @@ const pre = hip.mg_prefill;
 pub const round_rows = 32;
 /// Device bytes kept free past the planned buffers.
 const reserve: usize = 768 << 20;
-/// Rows past which a projection runs as the prompt GEMM on the same records; at or below, the WMMA GEMV.
-pub const gemm_rows = 128;
 
 /// Rows of one stream in a forward: its page table row, its tokens and the position of the first.
 pub const Segment = struct {
@@ -233,9 +231,9 @@ pub const Engine = struct {
         return .{ .l = &e.launcher, .bf16 = true, .stream = e.stream.handle, .arena = &e.arena };
     }
 
-    /// out = x (rows, k) times each projection's records in one launch; past `gemm_rows` the prompt GEMM reads them.
-    fn project(e: *Engine, x: u64, parts: []const hip.nvfp4_wmma.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !void {
-        if (rows <= gemm_rows) return e.launcher.nvfp4_wmma.go(&e.driver, x, k, rows, k, parts, epi, e.stream.handle);
+    /// out = x times the records in one launch: prompt rows by the GEMM at any count (cuts keep bits), others the GEMV.
+    fn project(e: *Engine, x: u64, parts: []const hip.nvfp4_wmma.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi, gemm: bool) !void {
+        if (!gemm) return e.launcher.nvfp4_wmma.go(&e.driver, x, k, rows, k, parts, epi, e.stream.handle);
         const a = try gemmArgs(x, parts, k, rows, epi);
         if (epi == .swiglu) return e.pre.swiglu(&e.driver, a, e.stream.handle);
         try e.pre.gemm(&e.driver, a, e.stream.handle);
@@ -332,20 +330,20 @@ pub const Engine = struct {
         }
         try e.ops.rms(s, d.h, e.w.layers[0].input_norm, d.x, rows, hidden, cfg.rms_norm_eps);
         for (e.w.layers, 0..) |l, li| {
-            try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16);
+            try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16, prompt);
             try e.ops.qk(s, d.q, d.k, d.pos, if (l.sliding) e.w.inv else 0, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, d.k, rows);
             try e.attend(li, segments, rows, prompt);
-            try e.project(d.att, &.{l.o.part(d.o)}, c.q_width, rows, .bf16);
+            try e.project(d.att, &.{l.o.part(d.o)}, c.q_width, rows, .bf16, prompt);
             try e.ops.postAddRms(s, d.o, d.h, l.post_attn_norm, cfg.post_norm_eps, l.pre_ffn_norm, cfg.rms_norm_eps, d.x, rows, hidden);
-            try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu);
-            try e.project(d.act, &.{l.mlp_down.part(d.o)}, c.intermediate, rows, .bf16);
+            try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, prompt);
+            try e.project(d.act, &.{l.mlp_down.part(d.o)}, c.intermediate, rows, .bf16, prompt);
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
             try e.ops.postAddRms(s, d.o, d.h, l.post_ffn_norm, cfg.post_norm_eps, next, cfg.rms_norm_eps, d.x, rows, hidden);
             if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) try t.take(t.ctx, @intCast(li), d.h, segments, s);
         }
         if (heads == 0) return null;
         const hx = d.x + (rows - heads) * hidden * 2;
-        try e.project(hx, &.{e.w.head.part(d.logits)}, hidden, heads, .bf16);
+        try e.project(hx, &.{e.w.head.part(d.logits)}, hidden, heads, .bf16, false);
         try e.ops.softcap(s, d.logits, heads * c.vocab, cfg.final_logit_softcapping);
         return d.logits;
     }
