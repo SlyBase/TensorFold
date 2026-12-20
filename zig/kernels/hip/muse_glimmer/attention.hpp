@@ -168,21 +168,31 @@ __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8], 
         } else {
             pf = pack8(s[b]);
         }
-        decltype(vf(0, 0)) vn[8];
-        if (b < 3) {
+        if constexpr (KM == kDs) {
 #pragma unroll
-            for (int j = 0; j < 8; ++j) vn[j] = vf(b + 1, j);
-        }
-        __builtin_amdgcn_sched_barrier(0);
+            for (int j = 0; j < 8; ++j) {
+                bf16x8 v = as_bf16(vc[j]);
+                if constexpr (PART) v = keep_keys<F>(v, k0 + 16 * b + 8 * hi, lo, P);
+                o[j] = mma(v, pf, o[j]);
+                if (b < 3) vc[j] = vf(b + 1, j);
+            }
+        } else {
+            decltype(vf(0, 0)) vn[8];
+            if (b < 3) {
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            bf16x8 v = as_bf16(vc[j]);
-            if constexpr (PART) v = keep_keys<F>(v, k0 + 16 * b + 8 * hi, lo, P);
-            o[j] = mma(v, pf, o[j]);
-        }
-        if (b < 3) {
+                for (int j = 0; j < 8; ++j) vn[j] = vf(b + 1, j);
+            }
+            __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) vc[j] = vn[j];
+            for (int j = 0; j < 8; ++j) {
+                bf16x8 v = as_bf16(vc[j]);
+                if constexpr (PART) v = keep_keys<F>(v, k0 + 16 * b + 8 * hi, lo, P);
+                o[j] = mma(v, pf, o[j]);
+            }
+            if (b < 3) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) vc[j] = vn[j];
+            }
         }
     }
 }
@@ -329,8 +339,8 @@ __device__ __forceinline__ void store_row(__bf16* out, int o_ld, const __bf16* g
 // grid (ceil(rows / 8), 2), 256 threads: a wave a row's 16 heads, each K page staged once for the block's 8 rows.
 template <class F, bool Q8>
 __device__ __forceinline__ void prefill(const PrefillArgs& a) {
-    __shared__ u32x4 sK[1024];
-    __shared__ u32x4 sS[Q8 ? 32 : 1];
+    __shared__ u32x4 sK[2][1024];
+    __shared__ u32x4 sS[2][Q8 ? 32 : 1];
     constexpr int W = kPrefillWaves;
     const int kvh = blockIdx.y;
     const int r0 = (gridDim.x - 1 - blockIdx.x) * W;  // longest rows first
@@ -350,18 +360,23 @@ __device__ __forceinline__ void prefill(const PrefillArgs& a) {
     typename StageOf<Q8, W * 32>::type st;
     long long base = page_base(page_of(a.table, a.wrap, t0 * 64), a.count, kvh);
     fetch_tile<Q8>(st, a, base);
+    stash_tile<Q8>(st, sK[0], sS[0]);
+    __syncthreads();
+    int buf = 0;
     for (int t = t0; t <= t1; ++t) {
-        __syncthreads();
-        stash_tile<Q8>(st, sK, sS);
-        __syncthreads();
         const long long vbase = base;
-        if (t < t1) {
+        const bool has_next = t < t1;
+        if (has_next) {
             base = page_base(page_of(a.table, a.wrap, (t + 1) * 64), a.count, kvh);
             fetch_tile<Q8>(st, a, base);
         }
         const int k0 = t * 64;
-        if (!live || k0 + 63 < lo || t > tl) continue;
-        lds_tile<Q8, F>(a, qf, o, m, l, k0, lo, P, sK, vbase, sS);
+        if (live && k0 + 63 >= lo && t <= tl) lds_tile<Q8, F>(a, qf, o, m, l, k0, lo, P, sK[buf], vbase, sS[buf]);
+        if (has_next) {
+            stash_tile<Q8>(st, sK[buf ^ 1], sS[buf ^ 1]);
+            __syncthreads();
+        }
+        buf ^= 1;
     }
     if (live) store_row(a.out, a.o_ld, a.gate, a.g_ld, row, kvh, o, l);
 }

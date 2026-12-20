@@ -94,10 +94,6 @@ __device__ __forceinline__ void tile8_step(const uint2 (&qf)[8], f32x8 (&o)[8], 
                                            int P, float sl, const float* ss, KF kf, VF vf) {
     const int hi = (threadIdx.x & 31) >> 4;
     const auto vsc = [&](int b) { return *reinterpret_cast<const f32x8*>(ss + 64 + 16 * b + 8 * hi); };
-    uint2 vc[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) vc[j] = vf(0, j);
-    __builtin_amdgcn_sched_barrier(0);
     f32x8 s[4];
 #pragma unroll
     for (int b = 0; b < 4; ++b) s[b] = f32x8{};
@@ -121,12 +117,17 @@ __device__ __forceinline__ void tile8_step(const uint2 (&qf)[8], f32x8 (&o)[8], 
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int key = k0 + 16 * b + 8 * hi + i;
-                if (key < lo || key > P) s[b][i] = -INFINITY;
-                else vmax = fmaxf(vmax, vs[i]);
+                const bool ok = key >= lo && key <= P;
+                s[b][i] = ok ? s[b][i] : -INFINITY;
+                vmax = fmaxf(vmax, ok ? vs[i] : 0.f);
             }
         }
         if constexpr (!F::drop_p_scale) lct = p_log2(fmaxf(vmax, swap16(vmax)));
     }
+    uint2 vc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) vc[j] = vf(0, j);
+    __builtin_amdgcn_sched_barrier(0);
     float tm = -INFINITY;
 #pragma unroll
     for (int b = 0; b < 4; ++b)
@@ -160,28 +161,22 @@ __device__ __forceinline__ void tile8_step(const uint2 (&qf)[8], f32x8 (&o)[8], 
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int key = k0 + 16 * b + 8 * hi + i;
-                if (key < lo || key > P) {
-                    pv[i] = 0.f;  // an unwritten key's scale may be NaN
-                    if constexpr (!F::keep_masked_v) (i < 4 ? mlo : mhi) &= ~(0xffu << (8 * (i & 3)));
+                const bool ok = key >= lo && key <= P;
+                pv[i] = ok ? pv[i] : 0.f;  // an unwritten key's scale may be NaN
+                if constexpr (!F::keep_masked_v) {
+                    const unsigned clr = ok ? 0u : (0xffu << (8 * (i & 3)));
+                    if (i < 4) mlo &= ~clr;
+                    else mhi &= ~clr;
                 }
             }
         }
         const uint2 pf = to_fp8(pv);
-        uint2 vn[8];
-        if (b < 3) {
-#pragma unroll
-            for (int j = 0; j < 8; ++j) vn[j] = vf(b + 1, j);
-        }
-        __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             uint2 v = vc[j];
             if constexpr (PART) v = uint2{v.x & mlo, v.y & mhi};
             o[j] = mma8(v, pf, o[j]);
-        }
-        if (b < 3) {
-#pragma unroll
-            for (int j = 0; j < 8; ++j) vc[j] = vn[j];
+            if (b < 3) vc[j] = vf(b + 1, j);
         }
     }
 }
@@ -189,8 +184,8 @@ __device__ __forceinline__ void tile8_step(const uint2 (&qf)[8], f32x8 (&o)[8], 
 // grid (ceil(rows / 8), 2), 256 threads over an FP8 cache: prefill's block shape, K bytes staged once for 8 rows.
 template <class F>
 __device__ __forceinline__ void prefill_f8mm(const PrefillArgs& a) {
-    __shared__ u32x4 sK[512];
-    __shared__ __attribute__((aligned(32))) float sS[132];
+    __shared__ u32x4 sK[2][512];
+    __shared__ __attribute__((aligned(32))) float sS[2][132];
     constexpr int W = kPrefillWaves;
     const int kvh = blockIdx.y;
     const int r0 = (gridDim.x - 1 - blockIdx.x) * W;
@@ -210,22 +205,29 @@ __device__ __forceinline__ void prefill_f8mm(const PrefillArgs& a) {
     StageF8<W * 32> st;
     long long base = page_base(page_of(a.table, a.wrap, t0 * 64), a.count, kvh);
     st.fetch(a.kpool, a.kscale, a.vscale, base);
-    const uint2* k2 = reinterpret_cast<const uint2*>(sK);
+    st.stash(sK[0], sS[0]);
+    __syncthreads();
+    int buf = 0;
     for (int t = t0; t <= t1; ++t) {
-        __syncthreads();
-        st.stash(sK, sS);
-        __syncthreads();
         const long long vbase = base;
-        if (t < t1) {
+        const bool has_next = t < t1;
+        if (has_next) {
             base = page_base(page_of(a.table, a.wrap, (t + 1) * 64), a.count, kvh);
             st.fetch(a.kpool, a.kscale, a.vscale, base);
         }
         const int k0 = t * 64;
-        if (!live || k0 + 63 < lo || t > tl) continue;
-        const auto kf = [&](int b, int s) { return k2[(8 * b + s) * 32 + lane]; };
-        const auto vf = [&](int b, int j) { return page_frag<true>(a.vpool, vbase, 4 * j + b); };
-        if (k0 >= lo && k0 + 63 <= P) tile8_step<false, F>(qf, o, m, l, lc, k0, lo, P, sl, sS, kf, vf);
-        else tile8_step<true, F>(qf, o, m, l, lc, k0, lo, P, sl, sS, kf, vf);
+        if (live && k0 + 63 >= lo && t <= tl) {
+            const uint2* k2 = reinterpret_cast<const uint2*>(sK[buf]);
+            const auto kf = [&](int b, int s) { return k2[(8 * b + s) * 32 + lane]; };
+            const auto vf = [&](int b, int j) { return page_frag<true>(a.vpool, vbase, 4 * j + b); };
+            if (k0 >= lo && k0 + 63 <= P) tile8_step<false, F>(qf, o, m, l, lc, k0, lo, P, sl, sS[buf], kf, vf);
+            else tile8_step<true, F>(qf, o, m, l, lc, k0, lo, P, sl, sS[buf], kf, vf);
+        }
+        if (has_next) {
+            st.stash(sK[buf ^ 1], sS[buf ^ 1]);
+            __syncthreads();
+        }
+        buf ^= 1;
     }
     if (live) store_row(a.out, a.o_ld, a.gate, a.g_ld, row, kvh, o, l);
 }
