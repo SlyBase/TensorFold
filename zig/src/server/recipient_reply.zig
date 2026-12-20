@@ -72,6 +72,13 @@ fn offered(a: Allocator, name: []const u8, tools: []const Value) Allocator.Error
     return null;
 }
 
+/// `name` as offered, else its function after the template's `tool.function` form (`read.read` for `read`).
+fn resolved(a: Allocator, name: []const u8, tools: []const Value) Allocator.Error!?[]const u8 {
+    if (try offered(a, name, tools)) |n| return n;
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
+    return offered(a, name[dot + 1 ..], tools);
+}
+
 /// A call message as the `<tool_call>` markup tool_parse reads, a cut one left open; null: keep the model's text.
 pub fn calls(a: Allocator, body: []const u8, recipient: []const u8, tools: []const Value, end: End) Allocator.Error!?[]const u8 {
     if (tools.len == 0 or end == .stopped) return null; // no tools offered, or a stop string inside the call
@@ -82,7 +89,7 @@ pub fn calls(a: Allocator, body: []const u8, recipient: []const u8, tools: []con
     var pos: usize = 0;
     while (findTag(body, pos, invoke)) |s| {
         const q = std.mem.indexOfPos(u8, body, s + invoke.len, "\">") orelse break; // its name is still being written
-        const name = (try offered(a, try unescape(a, body[s + invoke.len .. q]), tools)) orelse return null;
+        const name = (try resolved(a, try unescape(a, body[s + invoke.len .. q]), tools)) orelse return null;
         const close = std.mem.indexOfPos(u8, body, q, invoke_close);
         const stop = close orelse body.len;
         if (out.items.len > 0) try out.append(a, '\n');
@@ -104,7 +111,7 @@ pub fn calls(a: Allocator, body: []const u8, recipient: []const u8, tools: []con
         try out.appendSlice(a, "</tool_call>");
     }
     if (out.items.len == 0 and cut and findTag(body, 0, block_close) == null) { // cut before its invoke names it
-        const name = (try offered(a, recipient, tools)) orelse return null;
+        const name = (try resolved(a, recipient, tools)) orelse return null;
         return try std.fmt.allocPrint(a, "<tool_call>\n<function={s}>\n", .{name});
     }
     return if (out.items.len > 0) out.items else null;

@@ -471,3 +471,34 @@ test "recipient replies: usage counts the self messages' tokens as reasoning, sh
     }
     try std.testing.expect(self_tokens > 0 and self_tokens < all);
 }
+
+test "recipient replies: a call named in the template's tool.function form reaches its offered function" {
+    const invoke = "<atem:function_calls>\n<atem:invoke name=\"{s}\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n" ++
+        "<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+    const cases = [_]struct { header: []const u8, name: []const u8, calls: usize }{
+        .{ .header = "get_weather", .name = "get_weather.get_weather", .calls = 1 },
+        .{ .header = "get_weather.get_weather", .name = "get_weather.get_weather", .calls = 1 },
+        .{ .header = "functions.get_weather", .name = "functions.get_weather", .calls = 1 },
+        .{ .header = "get_weather", .name = "get_weather", .calls = 1 },
+        .{ .header = "weather.lookup", .name = "weather.lookup", .calls = 0 }, // no offered function: the model's text
+    };
+    for (cases) |c| {
+        const call = try std.fmt.allocPrint(std.testing.allocator, invoke, .{c.name});
+        defer std.testing.allocator.free(call);
+        const reply = try std.mem.concat(std.testing.allocator, u8, &.{ " to=self<|message|>Need the forecast.<|eom|><|start|>assistant to=", c.header, "<|message|>", call, "<|eot|>" });
+        defer std.testing.allocator.free(reply);
+        for ([_][]const u8{ "}", ",\"stream\":true}" }) |tail| {
+            for ([_]usize{ 1, 7, 4096 }) |stride| {
+                const body = try std.mem.concat(std.testing.allocator, u8, &.{ ask, weather, tail });
+                defer std.testing.allocator.free(body);
+                var s = try send(.{}, reply, stride, body);
+                defer s.deinit();
+                try std.testing.expectEqual(c.calls, s.calls);
+                if (c.calls == 1) {
+                    try std.testing.expectEqualStrings("{\"city\":\"Paris\",\"days\":3}", s.arguments.items);
+                    try std.testing.expect(std.mem.indexOf(u8, s.content.items, "atem") == null);
+                } else try std.testing.expect(std.mem.indexOf(u8, s.content.items, "weather.lookup") != null);
+            }
+        }
+    }
+}
