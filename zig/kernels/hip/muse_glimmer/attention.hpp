@@ -1,14 +1,25 @@
 // Muse Glimmer attention on gfx12: 32 query heads over 2 KV heads (GQA-16), head dim 128, BF16 KV in 64-key pages.
 // S^T = K Q^T with a row's 16 heads as the WMMA columns, so P^T stays in registers as the B operand of O^T = V^T P^T.
-// K pages are [64 keys][128 d] and V pages d-major [128 d][64 keys], so every fragment is one 16-byte read.
-// Prefill: a block's 8 waves are 8 rows of one KV head over LDS-staged tiles. Decode and verify split each row at
-// fixed chunks of absolute positions and merge them in order, so a row's bits never depend on the rows beside it.
+// Pages store K and V^T fragments in WMMA order, so every fragment is one contiguous wave read.
+// Prefill: a block's 8 waves are 8 rows of one KV head sharing an LDS-staged K page; V^T fragments come straight from
+// the V page. Decode and verify split each row at fixed chunks of absolute positions and merge them in order, so a
+// row's bits never depend on the rows beside it.
 // The _fp8 entries read an e4m3 cache (same page geometry, one byte an element) with a per-key scale for K and V.
 #pragma once
 
 #include "muse_glimmer/attention_abi.hpp"
 
 namespace mg_attn {
+
+// Pages hold WMMA fragments in order, lane l's 8 elements at (fragment * 32 + l) * 8. K fragment (key block b, dims
+// 16 st) is 8 b + st with lane (key & 15) + 16 (dim bit 3); V^T fragment (dims 16 j, key block b) is 4 j + b with
+// lane (dim & 15) + 16 (key bit 3).
+__host__ __device__ __forceinline__ int k_at(int key, int d) {
+    return (((key >> 4) * 8 + (d >> 4)) * 32 + ((d >> 3) & 1) * 16 + (key & 15)) * 8 + (d & 7);
+}
+__host__ __device__ __forceinline__ int v_at(int key, int d) {
+    return (((d >> 4) * 4 + (key >> 4)) * 32 + ((key >> 3) & 1) * 16 + (d & 15)) * 8 + (key & 7);
+}
 
 #if TF_DEVICE_WMMA_GFX12
 
@@ -65,13 +76,33 @@ struct NoScale {
     static constexpr bool on = false;
 };
 
+// Eight e4m3 bytes as bf16, exactly (3 mantissa bits fit in 7).
+template <bool HI>
+__device__ __forceinline__ unsigned fp8_pair(unsigned x) {
+    const auto f = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(x), HI);
+    return __builtin_amdgcn_perm(__float_as_uint(f[1]), __float_as_uint(f[0]), 0x07060302u);
+}
+__device__ __forceinline__ u32x4 fp8x8(unsigned x, unsigned y) {
+    return u32x4{fp8_pair<false>(x), fp8_pair<true>(x), fp8_pair<false>(y), fp8_pair<true>(y)};
+}
+// A fragment as read from a page: BF16 as is, FP8 as its 8 bytes.
+__device__ __forceinline__ bf16x8 as_bf16(bf16x8 f) { return f; }
+__device__ __forceinline__ bf16x8 as_bf16(uint2 w) { return __builtin_bit_cast(bf16x8, fp8x8(w.x, w.y)); }
+
+// Scheduling masks of K fragment reads: LDS or global.
+constexpr int kDs = 0x100, kVm = 0x020;
+
 // One 64-key tile at k0 for a wave's 16 heads of one row at position P seeing keys [lo, P]: scores, online softmax,
-// P^T V. kf(b, st): K fragment of key block b, dims 16 st; vf(b, j): V^T fragment of dims 16 j, key block b.
-// A tile the row sees none of leaves m, l and o unchanged bit for bit.
-template <bool PART, class F, class KF, class VF, class SF>
+// P^T V. kf(b, st): K fragment of key block b, dims 16 st; vf(b, j): V^T fragment of dims 16 j, key block b, a global
+// read issued one key block ahead. A tile the row sees none of leaves m, l and o unchanged bit for bit.
+template <bool PART, class F, int KM, class KF, class VF, class SF>
 __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8], float& m, float& l, int k0, int lo, int P,
                                           float sl, KF kf, VF vf, SF sf) {
     const int hi = (threadIdx.x & 31) >> 4;
+    decltype(vf(0, 0)) vc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) vc[j] = vf(0, j);
+    __builtin_amdgcn_sched_barrier(0);
     f32x8 s[4];
 #pragma unroll
     for (int b = 0; b < 4; ++b) s[b] = f32x8{};
@@ -81,7 +112,7 @@ __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8], 
         for (int b = 0; b < 4; ++b) s[b] = mma(kf(b, st), qf[st], s[b]);
 #pragma unroll
     for (int st = 0; st < 8; ++st) {
-        __builtin_amdgcn_sched_group_barrier(0x100, 4, 0);
+        __builtin_amdgcn_sched_group_barrier(KM, 4, 0);
         __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
     }
     if constexpr (SF::on) {
@@ -137,27 +168,30 @@ __device__ __forceinline__ void tile_step(const bf16x8 (&qf)[8], f32x8 (&o)[8], 
         } else {
             pf = pack8(s[b]);
         }
+        decltype(vf(0, 0)) vn[8];
+        if (b < 3) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) vn[j] = vf(b + 1, j);
+        }
+        __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            bf16x8 v = vf(b, j);
+            bf16x8 v = as_bf16(vc[j]);
             if constexpr (PART) v = keep_keys<F>(v, k0 + 16 * b + 8 * hi, lo, P);
             o[j] = mma(v, pf, o[j]);
         }
-    }
-    if constexpr (!PART) {
+        if (b < 3) {
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            __builtin_amdgcn_sched_group_barrier(0x100, 2, 1);
-            __builtin_amdgcn_sched_group_barrier(0x008, 2, 1);
+            for (int j = 0; j < 8; ++j) vc[j] = vn[j];
         }
     }
 }
 
-template <class F, class KF, class VF, class SF = NoScale>
+template <class F, int KM, class KF, class VF, class SF = NoScale>
 __device__ __forceinline__ void tile(const bf16x8 (&qf)[8], f32x8 (&o)[8], float& m, float& l, int k0, int lo, int P, float sl,
                                      KF kf, VF vf, SF sf = {}) {
-    if (k0 >= lo && k0 + 63 <= P) tile_step<false, F>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
-    else tile_step<true, F>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
+    if (k0 >= lo && k0 + 63 <= P) tile_step<false, F, KM>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
+    else tile_step<true, F, KM>(qf, o, m, l, k0, lo, P, sl, kf, vf, sf);
 }
 
 // The last tile a row at P reads; Exact reads through P, the drop control stops a tile short.
@@ -166,62 +200,42 @@ __device__ __forceinline__ int last_tile(int P) {
     return (P >> 6) - (F::drop_last_tile ? 1 : 0);
 }
 
-// 1024 16-byte pieces of a page pair staged by T threads into the swizzled LDS tiles.
+// A K page's 1024 16-byte pieces staged by T threads into LDS, in fragment order.
 template <int T>
 struct Stage {
     static constexpr int KC = 1024 / T;
-    u32x4 rk[KC], rv[KC];
-    __device__ __forceinline__ void fetch(const __bf16* kpool, const __bf16* vpool, long long base) {
+    u32x4 rk[KC];
+    __device__ __forceinline__ void fetch(const __bf16* kpool, long long base) {
         const u32x4* kp = reinterpret_cast<const u32x4*>(kpool + base);
-        const u32x4* vp = reinterpret_cast<const u32x4*>(vpool + base);
 #pragma unroll
-        for (int i = 0; i < KC; ++i) rk[i] = kp[threadIdx.x + i * T], rv[i] = vp[threadIdx.x + i * T];
+        for (int i = 0; i < KC; ++i) rk[i] = kp[threadIdx.x + i * T];
     }
-    __device__ __forceinline__ void stash(u32x4* sK, u32x4* sV) const {
+    __device__ __forceinline__ void stash(u32x4* sK) const {
 #pragma unroll
-        for (int i = 0; i < KC; ++i) {
-            const int e = threadIdx.x + i * T;
-            const int key = e >> 4, ck = e & 15;
-            sK[key * 16 + (ck ^ (key & 15))] = rk[i];
-            const int dr = e >> 3, cv = e & 7;
-            sV[dr * 8 + (cv ^ ((dr >> 1) & 7))] = rv[i];
-        }
+        for (int i = 0; i < KC; ++i) sK[threadIdx.x + i * T] = rk[i];
     }
 };
 
-// Eight e4m3 bytes as bf16, exactly (3 mantissa bits fit in 7).
-template <bool HI>
-__device__ __forceinline__ unsigned fp8_pair(unsigned x) {
-    const auto f = __builtin_amdgcn_cvt_pk_f32_fp8(static_cast<int>(x), HI);
-    return __builtin_amdgcn_perm(__float_as_uint(f[1]), __float_as_uint(f[0]), 0x07060302u);
-}
-__device__ __forceinline__ u32x4 fp8x8(unsigned x, unsigned y) {
-    return u32x4{fp8_pair<false>(x), fp8_pair<true>(x), fp8_pair<false>(y), fp8_pair<true>(y)};
-}
-
-// An FP8 page pair (512 16-byte pieces each) and its 128 key scales, staged as the BF16 tiles plus sS[k 64 | v 64].
+// An FP8 K page (512 16-byte pieces, two lanes each) staged as the BF16 tile, and the page's 128 key scales as sS[k 64 | v 64].
 template <int T>
 struct Stage8 {
-    static constexpr int KC = 512 / T;
-    u32x4 rk[KC], rv[KC], rs;
-    __device__ __forceinline__ void fetch(const __bf16* kpool, const __bf16* vpool, const float* ks, const float* vs, long long base) {
+    static constexpr int KC = (512 + T - 1) / T;
+    u32x4 rk[KC], rs;
+    __device__ __forceinline__ void fetch(const __bf16* kpool, const float* ks, const float* vs, long long base) {
         const u32x4* kp = reinterpret_cast<const u32x4*>(reinterpret_cast<const uint8_t*>(kpool) + base);
-        const u32x4* vp = reinterpret_cast<const u32x4*>(reinterpret_cast<const uint8_t*>(vpool) + base);
 #pragma unroll
-        for (int i = 0; i < KC; ++i) rk[i] = kp[threadIdx.x + i * T], rv[i] = vp[threadIdx.x + i * T];
+        for (int i = 0; i < KC; ++i)
+            if (KC * T == 512 || threadIdx.x + i * T < 512) rk[i] = kp[threadIdx.x + i * T];
         const int e = threadIdx.x & 31;
         if (threadIdx.x < 32) rs = reinterpret_cast<const u32x4*>((e < 16 ? ks : vs) + base / kD)[e & 15];
     }
-    __device__ __forceinline__ void stash(u32x4* sK, u32x4* sV, u32x4* sS) const {
+    __device__ __forceinline__ void stash(u32x4* sK, u32x4* sS) const {
 #pragma unroll
         for (int i = 0; i < KC; ++i) {
             const int e = threadIdx.x + i * T;
-            const int key = e >> 3, ck = 2 * (e & 7);
-            sK[key * 16 + (ck ^ (key & 15))] = fp8x8(rk[i].x, rk[i].y);
-            sK[key * 16 + ((ck + 1) ^ (key & 15))] = fp8x8(rk[i].z, rk[i].w);
-            const int dr = e >> 2, cv = 2 * (e & 3);
-            sV[dr * 8 + (cv ^ ((dr >> 1) & 7))] = fp8x8(rv[i].x, rv[i].y);
-            sV[dr * 8 + ((cv + 1) ^ ((dr >> 1) & 7))] = fp8x8(rv[i].z, rv[i].w);
+            if (KC * T != 512 && e >= 512) continue;
+            sK[2 * e] = fp8x8(rk[i].x, rk[i].y);
+            sK[2 * e + 1] = fp8x8(rk[i].z, rk[i].w);
         }
         if (threadIdx.x < 32) sS[threadIdx.x] = rs;
     }
@@ -251,33 +265,35 @@ struct StageOf<true, T> {
     using type = Stage8<T>;
 };
 
-// Fetch / stash the page pair at base for either cache; FP8 also stages the scales.
+// Fetch / stash the K page at base for either cache; FP8 also stages the scales.
 template <bool Q8, class St, class A>
 __device__ __forceinline__ void fetch_tile(St& st, const A& a, long long base) {
-    if constexpr (Q8) st.fetch(a.kpool, a.vpool, a.kscale, a.vscale, base);
-    else st.fetch(a.kpool, a.vpool, base);
+    if constexpr (Q8) st.fetch(a.kpool, a.kscale, a.vscale, base);
+    else st.fetch(a.kpool, base);
 }
 template <bool Q8, class St>
-__device__ __forceinline__ void stash_tile(const St& st, u32x4* sK, u32x4* sV, u32x4* sS) {
-    if constexpr (Q8) st.stash(sK, sV, sS);
-    else st.stash(sK, sV);
-}
-template <bool Q8, class F, class KF, class VF>
-__device__ __forceinline__ void lds_tile(const bf16x8 (&qf)[8], f32x8 (&o)[8], float& m, float& l, int k0, int lo, int P, float sl,
-                                         KF kf, VF vf, const u32x4* sS) {
-    if constexpr (Q8) tile<F>(qf, o, m, l, k0, lo, P, sl, kf, vf, LdsScale{reinterpret_cast<const float*>(sS)});
-    else tile<F>(qf, o, m, l, k0, lo, P, sl, kf, vf);
+__device__ __forceinline__ void stash_tile(const St& st, u32x4* sK, u32x4* sS) {
+    if constexpr (Q8) st.stash(sK, sS);
+    else st.stash(sK);
 }
 
-// K fragment (key block b, dims 16 st) and V^T fragment (dims 16 j, key block b) of the staged tile.
-__device__ __forceinline__ bf16x8 lds_k(const u32x4* sK, int b, int st) {
-    const int lane = threadIdx.x & 31, c16 = lane & 15, hi = lane >> 4;
-    return __builtin_bit_cast(bf16x8, sK[(16 * b + c16) * 16 + ((2 * st + hi) ^ c16)]);
+// Fragment f of the page at base, straight from the pool, as read (see as_bf16).
+template <bool Q8>
+__device__ __forceinline__ auto page_frag(const __bf16* pool, long long base, int f) {
+    const int lane = threadIdx.x & 31;
+    if constexpr (Q8) return *reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(pool) + base + (f * 32 + lane) * 8);
+    else return *reinterpret_cast<const bf16x8*>(pool + base + (f * 32 + lane) * 8);
 }
-__device__ __forceinline__ bf16x8 lds_v(const u32x4* sV, int b, int j) {
-    const int lane = threadIdx.x & 31, c16 = lane & 15, hi = lane >> 4;
-    const int dr = 16 * j + c16;
-    return __builtin_bit_cast(bf16x8, sV[dr * 8 + ((2 * b + hi) ^ ((dr >> 1) & 7))]);
+
+// A tile with K from the staged LDS page and V^T straight from the V page at vbase.
+template <bool Q8, class F, class A>
+__device__ __forceinline__ void lds_tile(const A& a, const bf16x8 (&qf)[8], f32x8 (&o)[8], float& m, float& l, int k0, int lo, int P,
+                                         const u32x4* sK, long long vbase, const u32x4* sS) {
+    const int lane = threadIdx.x & 31;
+    const auto kf = [&](int b, int st) { return __builtin_bit_cast(bf16x8, sK[(8 * b + st) * 32 + lane]); };
+    const auto vf = [&](int b, int j) { return page_frag<Q8>(a.vpool, vbase, 4 * j + b); };
+    if constexpr (Q8) tile<F, kDs>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, LdsScale{reinterpret_cast<const float*>(sS)});
+    else tile<F, kDs>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
 }
 
 __device__ __forceinline__ void load_q(const __bf16* q, int q_ld, int row, int kvh, bf16x8 (&qf)[8]) {
@@ -310,11 +326,10 @@ __device__ __forceinline__ void store_row(__bf16* out, int o_ld, const __bf16* g
     }
 }
 
-// grid (ceil(rows / 8), 2), 256 threads: a wave a row's 16 heads, 64-key tiles staged once for the block's 8 rows.
+// grid (ceil(rows / 8), 2), 256 threads: a wave a row's 16 heads, each K page staged once for the block's 8 rows.
 template <class F, bool Q8>
 __device__ __forceinline__ void prefill(const PrefillArgs& a) {
-    __shared__ u32x4 sK[64 * 16];
-    __shared__ u32x4 sV[128 * 8];
+    __shared__ u32x4 sK[1024];
     __shared__ u32x4 sS[Q8 ? 32 : 1];
     constexpr int W = kPrefillWaves;
     const int kvh = blockIdx.y;
@@ -333,17 +348,20 @@ __device__ __forceinline__ void prefill(const PrefillArgs& a) {
     for (int j = 0; j < 8; ++j) o[j] = f32x8{};
     float m = -INFINITY, l = 0.f;
     typename StageOf<Q8, W * 32>::type st;
-    fetch_tile<Q8>(st, a, page_base(page_of(a.table, a.wrap, t0 * 64), a.count, kvh));
-    const auto kf = [&](int b, int s) { return lds_k(sK, b, s); };
-    const auto vf = [&](int b, int j) { return lds_v(sV, b, j); };
+    long long base = page_base(page_of(a.table, a.wrap, t0 * 64), a.count, kvh);
+    fetch_tile<Q8>(st, a, base);
     for (int t = t0; t <= t1; ++t) {
         __syncthreads();
-        stash_tile<Q8>(st, sK, sV, sS);
+        stash_tile<Q8>(st, sK, sS);
         __syncthreads();
-        if (t < t1) fetch_tile<Q8>(st, a, page_base(page_of(a.table, a.wrap, (t + 1) * 64), a.count, kvh));
+        const long long vbase = base;
+        if (t < t1) {
+            base = page_base(page_of(a.table, a.wrap, (t + 1) * 64), a.count, kvh);
+            fetch_tile<Q8>(st, a, base);
+        }
         const int k0 = t * 64;
         if (!live || k0 + 63 < lo || t > tl) continue;
-        lds_tile<Q8, F>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, sS);
+        lds_tile<Q8, F>(a, qf, o, m, l, k0, lo, P, sK, vbase, sS);
     }
     if (live) store_row(a.out, a.o_ld, a.gate, a.g_ld, row, kvh, o, l);
 }
@@ -365,13 +383,12 @@ __device__ __forceinline__ void store_partial(const DecodeArgs& a, int row, int 
 // grid (ceil(max_chunks / 4), 2, rows), 128 threads: a wave one chunk of one row, fragments straight from the pages.
 template <class F, bool Q8>
 __device__ __forceinline__ void decode(const DecodeArgs& a) {
-    const int row = blockIdx.z, kvh = blockIdx.y, wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.z, kvh = blockIdx.y, wave = threadIdx.x >> 5;
     const RowMeta mt = a.meta[row];
     const int P = mt.pos, lo = row_lo(P, a.window), C = chunk_keys(P, a.window);
     const int j = blockIdx.x * 4 + wave;
     const int c = lo / C + j;
     if (c > P / C) return;
-    const int c16 = lane & 15, hi = lane >> 4;
     const unsigned* table = a.tables + static_cast<long long>(mt.seq) * a.table_ld;
     bf16x8 qf[8];
     load_q(a.q, a.q_ld, row, kvh, qf);
@@ -384,35 +401,19 @@ __device__ __forceinline__ void decode(const DecodeArgs& a) {
     for (int t = t0; t <= t1; ++t) {
         const int k0 = t * 64;
         const long long base = page_base(page_of(table, a.wrap, k0), a.count, kvh);
-        if constexpr (Q8) {
-            const uint8_t* kp = reinterpret_cast<const uint8_t*>(a.kpool) + base + c16 * kD + 8 * hi;
-            const uint8_t* vp = reinterpret_cast<const uint8_t*>(a.vpool) + base + c16 * kPage + 8 * hi;
-            const auto kf = [&](int b, int s) {
-                const uint2 w = *reinterpret_cast<const uint2*>(kp + (16 * b) * kD + 16 * s);
-                return __builtin_bit_cast(bf16x8, fp8x8(w.x, w.y));
-            };
-            const auto vf = [&](int b, int jj) {
-                const uint2 w = *reinterpret_cast<const uint2*>(vp + (16 * jj) * kPage + 16 * b);
-                return __builtin_bit_cast(bf16x8, fp8x8(w.x, w.y));
-            };
-            tile<F>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, PoolScale{a.kscale + base / kD, a.vscale + base / kD});
-        } else {
-            const __bf16* kp = a.kpool + base + c16 * kD + 8 * hi;
-            const __bf16* vp = a.vpool + base + c16 * kPage + 8 * hi;
-            const auto kf = [&](int b, int s) { return *reinterpret_cast<const bf16x8*>(kp + (16 * b) * kD + 16 * s); };
-            const auto vf = [&](int b, int jj) { return *reinterpret_cast<const bf16x8*>(vp + (16 * jj) * kPage + 16 * b); };
-            tile<F>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
-        }
+        const auto kf = [&](int b, int s) { return as_bf16(page_frag<Q8>(a.kpool, base, 8 * b + s)); };
+        const auto vf = [&](int b, int jj) { return page_frag<Q8>(a.vpool, base, 4 * jj + b); };
+        if constexpr (Q8) tile<F, kVm>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, PoolScale{a.kscale + base / kD, a.vscale + base / kD});
+        else tile<F, kVm>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf);
     }
     store_partial(a, row, kvh, j, m, l, o);
 }
 
-// grid (super-chunks from each group's first row on, 2, groups), 512 threads: a wave a row of the group, each tile staged
+// grid (super-chunks from each group's first row on, 2, groups), 512 threads: a wave a row of the group, each K page staged
 // once for all of them; a row flushes a partial at each of its chunk boundaries, so its bits equal decode's.
 template <class F, bool Q8>
 __device__ __forceinline__ void verify(const DecodeArgs& a) {
-    __shared__ u32x4 sK[64 * 16];
-    __shared__ u32x4 sV[128 * 8];
+    __shared__ u32x4 sK[1024];
     __shared__ u32x4 sS[Q8 ? 32 : 1];
     constexpr int W = kVerifyWaves;
     const int kvh = blockIdx.y, wave = threadIdx.x >> 5;
@@ -435,14 +436,17 @@ __device__ __forceinline__ void verify(const DecodeArgs& a) {
     int cur = -1;
     const int t0 = max(sc * S, glo) >> 6, t1 = min(sc * S + S - 1, plast) >> 6;
     typename StageOf<Q8, W * 32>::type st;
-    fetch_tile<Q8>(st, a, page_base(page_of(table, a.wrap, t0 * 64), a.count, kvh));
-    const auto kf = [&](int b, int s) { return lds_k(sK, b, s); };
-    const auto vf = [&](int b, int jj) { return lds_v(sV, b, jj); };
+    long long base = page_base(page_of(table, a.wrap, t0 * 64), a.count, kvh);
+    fetch_tile<Q8>(st, a, base);
     for (int t = t0; t <= t1; ++t) {
         __syncthreads();
-        stash_tile<Q8>(st, sK, sV, sS);
+        stash_tile<Q8>(st, sK, sS);
         __syncthreads();
-        if (t < t1) fetch_tile<Q8>(st, a, page_base(page_of(table, a.wrap, (t + 1) * 64), a.count, kvh));
+        const long long vbase = base;
+        if (t < t1) {
+            base = page_base(page_of(table, a.wrap, (t + 1) * 64), a.count, kvh);
+            fetch_tile<Q8>(st, a, base);
+        }
         const int k0 = t * 64;
         if (!live || k0 + 63 < lo || k0 > P) continue;
         if (k0 / C != cur) {
@@ -455,7 +459,7 @@ __device__ __forceinline__ void verify(const DecodeArgs& a) {
             }
             cur = k0 / C;
         }
-        if (t <= tl) lds_tile<Q8, F>(qf, o, m, l, k0, lo, P, a.scale_log2, kf, vf, sS);
+        if (t <= tl) lds_tile<Q8, F>(a, qf, o, m, l, k0, lo, P, sK, vbase, sS);
     }
     if (cur >= 0) store_partial(a, row, kvh, cur - lo / C, m, l, o);
 }
@@ -493,7 +497,7 @@ __device__ __forceinline__ void merge(const MergeArgs& a) {
     a.out[static_cast<long long>(row) * a.o_ld + h * kD + d] = static_cast<__bf16>(v);
 }
 
-// grid ceil(rows * 32 / 256), 256 threads: a thread a (row, KV head, 8-dim piece); V lands d-major in its page.
+// grid ceil(rows * 32 / 256), 256 threads: a thread a (row, KV head, 8-dim piece) into its pages' fragment order.
 template <class F>
 __device__ __forceinline__ void kv_write(const KvWriteArgs& a) {
     const int e = blockIdx.x * 256 + threadIdx.x;
@@ -506,12 +510,12 @@ __device__ __forceinline__ void kv_write(const KvWriteArgs& a) {
     const long long base = (static_cast<long long>(kvh) * a.count + table[t]) * (kPage * kD);
     const int slot = mt.pos & 63;
     const long long src = static_cast<long long>(row) * a.ld + kvh * kD + 8 * ch;
-    *reinterpret_cast<uint4*>(a.kpool + base + slot * kD + 8 * ch) = *reinterpret_cast<const uint4*>(a.k + src);
+    *reinterpret_cast<uint4*>(a.kpool + base + k_at(slot, 8 * ch)) = *reinterpret_cast<const uint4*>(a.k + src);
     const uint4 w = *reinterpret_cast<const uint4*>(a.v + src);
     const unsigned short* vv = reinterpret_cast<const unsigned short*>(&w);
     unsigned short* vp = reinterpret_cast<unsigned short*>(a.vpool + base);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) vp[F::kv_plain_v ? slot * kD + 8 * ch + i : (8 * ch + i) * kPage + slot] = vv[i];
+    for (int i = 0; i < 8; ++i) vp[F::kv_plain_v ? k_at(slot, 8 * ch + i) : v_at(slot, 8 * ch + i)] = vv[i];
 }
 
 // kv_write for an FP8 cache: each (row, KV head) of K and of V as e4m3 at scale absmax / 448, kept in kscale / vscale
@@ -550,10 +554,10 @@ __device__ __forceinline__ void kv_write_fp8(const KvWriteArgs& a) {
         }
         if (ch == 0) (w ? a.vscale : a.kscale)[base / kD + slot] = amax / 448.f;
         if (w == 0) {
-            *reinterpret_cast<uint2*>(kp + slot * kD + 8 * ch) = uint2{static_cast<unsigned>(q[0]), static_cast<unsigned>(q[1])};
+            *reinterpret_cast<uint2*>(kp + k_at(slot, 8 * ch)) = uint2{static_cast<unsigned>(q[0]), static_cast<unsigned>(q[1])};
         } else {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) vp[(8 * ch + i) * kPage + slot] = static_cast<uint8_t>(static_cast<unsigned>(q[i / 4]) >> (8 * (i & 3)));
+            for (int i = 0; i < 8; ++i) vp[v_at(slot, 8 * ch + i)] = static_cast<uint8_t>(static_cast<unsigned>(q[i / 4]) >> (8 * (i & 3)));
         }
     }
 }

@@ -206,8 +206,8 @@ pub fn build(a: std.mem.Allocator, meta: []mg.RowMeta, window: u32, cache: mg.Ca
         for (0..mg.kv_heads) |h| {
             const base = (h * f.count + pg) * mg.page_elems;
             for (0..d) |e| {
-                const kd = base + (p % page) * d + e;
-                const vd = base + e * page + p % page;
+                const kd = base + mg.kAt(p % page, e);
+                const vd = base + mg.vAt(p % page, e);
                 if (cache == .bf16) {
                     f.kpool[kd] = f.k[s][f.at(s, p, h) + e];
                     f.vpool[vd] = f.v[s][f.at(s, p, h) + e];

@@ -260,7 +260,7 @@ pub fn kvSpec(cache: mg.Cache, planted: bool) c.Spec {
     };
 }
 
-/// Rows of K and V [rows][256] bf16 into poisoned pools at their slots (V d-major), with fp8 scales; nothing else.
+/// Rows of K and V [rows][256] bf16 into poisoned pools at their slots (fragment order), with fp8 scales; nothing else.
 pub const KvWrite = struct {
     rig: rig_.Rig,
     l: *const hip.Launcher,
@@ -324,8 +324,8 @@ pub const KvWrite = struct {
                 const pg = f.pageOf(@intCast(m.seq), p);
                 for (0..mg.kv_heads) |h| for (0..mg.d) |e| {
                     const base = (h * f.count + pg) * mg.page_elems;
-                    want[base + (p % mg.page) * mg.d + e] = k[r * mg.kv_width + h * mg.d + e];
-                    want[elems + base + e * mg.page + p % mg.page] = v[r * mg.kv_width + h * mg.d + e];
+                    want[base + mg.kAt(p % mg.page, e)] = k[r * mg.kv_width + h * mg.d + e];
+                    want[elems + base + mg.vAt(p % mg.page, e)] = v[r * mg.kv_width + h * mg.d + e];
                 };
             }
             self.want = std.mem.sliceAsBytes(want);
@@ -345,7 +345,7 @@ pub const KvWrite = struct {
                 for (&x, src[r * mg.kv_width + h * mg.d ..][0..mg.d]) |*y, b| y.* = @floatCast(c.fromBf16(b));
                 const base = (h * f.count + pg) * mg.page_elems;
                 sc[which * scales + base / mg.d + p % mg.page] = fp8.quantize(&x, &q);
-                for (q, 0..) |b, e| self.want[which * elems + base + if (which == 0) (p % mg.page) * mg.d + e else e * mg.page + p % mg.page] = b;
+                for (q, 0..) |b, e| self.want[which * elems + base + if (which == 0) mg.kAt(p % mg.page, e) else mg.vAt(p % mg.page, e)] = b;
             };
         }
         self.pool = .{

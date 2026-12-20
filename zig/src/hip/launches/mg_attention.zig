@@ -16,10 +16,20 @@ const invalid = util.invalid;
 pub const heads = 32;
 pub const kv_heads = 2;
 pub const d = 128;
-/// Keys a page: a K page is [64 keys][128 d] bf16, a V page d-major [128 d][64 keys] bf16.
+/// Keys a page. Pages hold WMMA fragments in order (attention.hpp's k_at / v_at): see kAt and vAt.
 pub const page = 64;
 /// Bf16 elements of one page of one KV head, K or V.
 pub const page_elems = page * d;
+
+/// Element of a K page at key `key` (0..63), dim `e`: fragment 8 (key / 16) + e / 16, lane key % 16 + 16 (e bit 3).
+pub fn kAt(key: usize, e: usize) usize {
+    return (((key >> 4) * 8 + (e >> 4)) * 32 + ((e >> 3) & 1) * 16 + (key & 15)) * 8 + (e & 7);
+}
+
+/// Element of a V page holding key `key`, dim `e`: fragment 4 (e / 16) + key / 16, lane e % 16 + 16 (key bit 3).
+pub fn vAt(key: usize, e: usize) usize {
+    return (((e >> 4) * 4 + (key >> 4)) * 32 + ((key >> 3) & 1) * 16 + (e & 15)) * 8 + (key & 7);
+}
 /// A q, gate or out row's least stride: head h at h * 128 bf16 (k and v rows: KV head h at h * 128).
 pub const q_width = heads * d;
 pub const kv_width = kv_heads * d;
@@ -90,7 +100,7 @@ pub const MergeArgs = extern struct {
     max_chunks: c_int,
 };
 
-/// attention_abi.hpp's KvWriteArgs: row r's K and V at meta[r].pos into its sequence's page, V d-major.
+/// attention_abi.hpp's KvWriteArgs: row r's K and V at meta[r].pos into its sequence's pages (kAt, vAt).
 pub const KvWriteArgs = extern struct {
     k: u64,
     v: u64,

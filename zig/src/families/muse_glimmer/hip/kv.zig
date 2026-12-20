@@ -81,7 +81,7 @@ pub fn mostChunks(window: usize, kind: Kind) u32 {
 
 pub const Kv = struct {
     plan: Plan,
-    /// One buffer a layer: its K pool [2][count][page] then its V pool, d-major pages.
+    /// One buffer a layer: its K pool [2][count][page] then its V pool, pages in WMMA fragment order.
     pools: [c.layers]DeviceBuffer,
     /// The tables on the device, laid out as `Plan.rowAt`.
     tables: DeviceBuffer,

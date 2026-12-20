@@ -18,7 +18,7 @@ struct Exact {
     static constexpr bool keep_masked_v = false;  // a masked key's V reaches the product (0 x NaN leaks)
     static constexpr bool drop_last_tile = false;  // a row skips its last visible tile
     static constexpr bool merge_drop_last = false; // the merge skips a row's last chunk
-    static constexpr bool kv_plain_v = false;      // kv_write stores V key-major
+    static constexpr bool kv_plain_v = false;      // kv_write stores V in K's order
 };
 
 struct PrefillArgs {
