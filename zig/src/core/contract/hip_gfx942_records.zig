@@ -36,10 +36,10 @@ const affine_traps = [_]Row{
 
 // Group 29 (muse_glimmer/nvfp4_prefill.hip) keeps empty bodies off gfx12, with the same wave64 resources.
 const mg_prefill_traps = [_]Row{
-    affineTrap("tf_mg_pre_gemm_bf16", 512),
-    affineTrap("tf_mg_pre_swiglu_bf16", 512),
-    affineTrap("tf_mg_pre_gemm_fp8", 512),
-    affineTrap("tf_mg_pre_swiglu_fp8", 512),
+    affineTrap("tf_mg_pre_gemm_bf16", 256),
+    affineTrap("tf_mg_pre_swiglu_bf16", 256),
+    affineTrap("tf_mg_pre_gemm_fp8", 256),
+    affineTrap("tf_mg_pre_swiglu_fp8", 256),
     affineTrap("tf_mg_pre_quant_rows", 256),
 };
 

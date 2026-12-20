@@ -52,12 +52,11 @@ comptime {
 /// Output columns and rows a block, and its threads.
 pub const block_n: c_int = 128;
 pub const block_m: c_int = 256;
-pub const threads: c_int = 512;
+pub const threads: c_int = 256;
 /// Threads a row of `quantRows`.
 pub const quant_threads: c_int = 256;
-/// K a staged step: 32 BF16 (exact) or 64 FP8; the decode lane's records hold 256 K a column tile.
-pub const k_step: c_int = 32;
-pub const k_step_fp8: c_int = 64;
+/// K a staged step, both arms; the decode lane's records hold 256 K a column tile.
+pub const k_step: c_int = 64;
 pub const k_record: c_int = 256;
 
 /// Which arm and epilogue a launch runs; the default is the exact arm, and FP8 is reached only by asking for it.
@@ -95,8 +94,7 @@ pub const Refusal = error{
 pub fn validate(a: Args, mode: Mode) Refusal!void {
     if (a.m < 1) return error.RowsBelowOne;
     if (a.n < block_n or @rem(a.n, block_n) != 0) return error.ColumnsNotTiles;
-    const step = if (mode.fp8) k_step_fp8 else k_step;
-    if (a.k < step or @rem(a.k, step) != 0) return error.KNotSteps;
+    if (a.k < k_step or @rem(a.k, k_step) != 0) return error.KNotSteps;
     if (a.rec != 0 and @rem(a.k, k_record) != 0) return error.RecordsKNot256;
     if (a.nseg < 1 or a.nseg > 4) return error.SegmentCount;
     const unit: c_int = if (mode.fp8) 16 else 8; // 16-byte activation loads
@@ -221,7 +219,7 @@ test "mg_prefill refuses each invalid shape by name" {
     const v = validate;
     try v(testArgs(&.{ 4096, 256, 256, 4096 }, 8192, 6656), .{});
     try v(testArgs(&.{19968}, 1, 19968), .{});
-    var a = testArgs(&.{ 128, 256 }, 300, 480);
+    var a = testArgs(&.{ 128, 256 }, 300, 320);
     a.rec = 1;
     try std.testing.expectError(error.RecordsKNot256, v(a, .{}));
     a.k = 768;

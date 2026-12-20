@@ -12,11 +12,11 @@ fn launch(comptime symbol: []const u8, threads: u32, u: [4]u32) Record {
 }
 
 pub const records = [_]Record{
-    // 256 x 128 outputs a 512-thread block, two LDS buffers of 256 + 128 rows of 80 bytes
-    launch("tf_mg_pre_gemm_bf16", 512, .{ 150, 50, 61440, 512 }),
-    launch("tf_mg_pre_swiglu_bf16", 512, .{ 151, 38, 61440, 512 }),
-    launch("tf_mg_pre_gemm_fp8", 512, .{ 164, 54, 61440, 512 }),
-    launch("tf_mg_pre_swiglu_fp8", 512, .{ 164, 46, 61440, 512 }),
+    // 256 x 128 outputs a 256-thread block, two LDS buffers of 128 weight rows of 144 bytes
+    launch("tf_mg_pre_gemm_bf16", 256, .{ 249, 36, 36864, 256 }),
+    launch("tf_mg_pre_swiglu_bf16", 256, .{ 249, 40, 36864, 256 }),
+    launch("tf_mg_pre_gemm_fp8", 256, .{ 243, 44, 36864, 256 }),
+    launch("tf_mg_pre_swiglu_fp8", 256, .{ 222, 46, 36864, 256 }),
     // the FP8 arm's activations: a 256-thread block a row, eight wave maxima in LDS
     launch("tf_mg_pre_quant_rows", 256, .{ 10, 16, 32, 256 }),
 };

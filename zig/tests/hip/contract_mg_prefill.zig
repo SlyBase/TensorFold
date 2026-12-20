@@ -117,7 +117,7 @@ fn served(reg: Reg, profile: Profile) []const c.Shape {
 fn spec(reg: Reg, profile: Profile) c.Spec {
     const k_tile: c.Tile = if (reg.check != null) .{ .size = 512, .step = 256, .min = 256 } else switch (reg.layout) {
         .records => .{ .size = 512, .step = 256, .min = 256 },
-        .native => if (reg.arm == .fp8) .{ .size = 128, .step = 64, .min = 64 } else .{ .size = 64, .step = 32, .min = 32 },
+        .native => .{ .size = 128, .step = 64, .min = 64 },
     };
     const n_unit: usize = if (reg.bytes) 256 else 128;
     return .{
