@@ -17,6 +17,15 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     const check = tool(b, b.graph.host, .Debug, host);
     b.step("check-muse-glimmer-vision-hip-host", "Compile tf-muse-glimmer-vision-hip with inert kernels, without GPU execution").dependOn(&check.step);
     test_step.dependOn(&check.step);
+    const contract = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/hip/contract_muse_glimmer_vision.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "hip", .module = host_hip }, .{ .name = "core", .module = host_hip.import_table.get("core").? }, .{ .name = "muse_glimmer_hip_vision", .module = host } },
+    }) }));
+    b.step("test-muse-glimmer-vision-contract-host", "Muse Glimmer HIP vision contract references, allowances and launch guards without a device").dependOn(&contract.step);
+    test_step.dependOn(&contract.step);
     const exe = b.addInstallArtifact(tool(b, target, optimize, module(b, target, optimize, gpu_hip)), .{});
     b.step("muse-glimmer-vision-hip", "tf-muse-glimmer-vision-hip: Muse Glimmer 1.5's HIP image tower rows and encode time on one image (-Dhip-arch)").dependOn(&exe.step);
 }

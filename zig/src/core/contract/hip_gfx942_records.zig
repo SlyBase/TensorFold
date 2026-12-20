@@ -42,9 +42,27 @@ fn affineTrap(symbol: []const u8, bound: u32) Row {
     };
 }
 
+// Group 29 (muse_glimmer/vision.hip) postdates the pinned TSV: the same compiler's notes, read as the TSV's were.
+const muse_glimmer_vision = [_]Row{
+    .{ .symbol = "tf_mgv_cast", .usage = .{ .vgprs = 18, .sgprs = 24, .lds = 0, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+    .{ .symbol = "tf_mgv_pos_add", .usage = .{ .vgprs = 16, .sgprs = 26, .lds = 0, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+    .{ .symbol = "tf_mgv_layer_norm_f32", .usage = .{ .vgprs = 34, .sgprs = 38, .lds = 32, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+    .{ .symbol = "tf_mgv_layer_norm_to_f32", .usage = .{ .vgprs = 36, .sgprs = 38, .lds = 32, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+    .{ .symbol = "tf_mgv_qkv_rope", .usage = .{ .vgprs = 22, .sgprs = 46, .lds = 0, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+    .{ .symbol = "tf_mgv_residual", .usage = .{ .vgprs = 9, .sgprs = 18, .lds = 0, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+    .{ .symbol = "tf_mgv_bias_gelu", .usage = .{ .vgprs = 8, .sgprs = 18, .lds = 0, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+    .{ .symbol = "tf_mgv_gelu", .usage = .{ .vgprs = 40, .sgprs = 48, .lds = 0, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+    .{ .symbol = "tf_mgv_merge", .usage = .{ .vgprs = 26, .sgprs = 21, .lds = 0, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+    .{ .symbol = "tf_mgv_rms", .usage = .{ .vgprs = 34, .sgprs = 24, .lds = 32, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+    .{ .symbol = "tf_mgv_mxfp8", .usage = .{ .vgprs = 56, .sgprs = 50, .lds = 0, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+    .{ .symbol = "tf_mgv_nvfp4", .usage = .{ .vgprs = 42, .sgprs = 47, .lds = 0, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+    .{ .symbol = "tf_mgv_attention96", .usage = .{ .vgprs = 120, .sgprs = 30, .lds = 0, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
+};
+
 pub fn find(symbol: []const u8) ?*const Row {
     for (&rows) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     for (&affine_traps) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
+    for (&muse_glimmer_vision) |*row| if (std.mem.eql(u8, symbol, row.symbol)) return row;
     return null;
 }
 

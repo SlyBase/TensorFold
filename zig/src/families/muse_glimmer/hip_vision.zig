@@ -4,6 +4,8 @@ const hip = @import("hip");
 const core = @import("core");
 const VisionConfig = @import("vision_config.zig").VisionConfig;
 const vplan = @import("vision_plan.zig");
+/// The host plan and decoders the contract checks the device decoders against.
+pub const vision_plan = vplan;
 pub const splice = @import("vision_splice.zig");
 pub const media = @import("media.zig");
 pub const Config = VisionConfig;

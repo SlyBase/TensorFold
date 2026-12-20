@@ -386,6 +386,7 @@ fn runner(
             .{ .name = "inkling2_logits_hip", .module = inkling2Logits(b, target, optimize, hip_mod, dense_mod) },
             .{ .name = "inkling2_conv_hip", .module = inkling2Conv(b, target, optimize, hip_mod, fam) },
             .{ .name = "inkling2_norms_hip", .module = inkling2Norms(b, target, optimize, hip_mod, fam) },
+            .{ .name = "muse_glimmer_hip_vision", .module = @import("muse_glimmer_vision_hip.zig").module(b, target, optimize, hip_mod) },
             .{ .name = "qwen_hip_vision", .module = @import("lighton_hip.zig").vision(b, target, optimize, hip_mod, core_mod, lighton_mod.import_table.get("lanes").?, lighton_mod.import_table.get("hip_serve").?) },
         },
     }) });
