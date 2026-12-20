@@ -123,16 +123,14 @@ __device__ __forceinline__ void band(int& bx, int& by) {
 
 // PAIR: seg[0] gate and seg[1] up of BN / 2 features a block, out = bf16(bf16(silu(g)) * u) with g and u the bf16
 // products (ops/elementwise.hpp's tf_silu_mul on bf16 operands). F8: the FP8 arm.
-template <bool PAIR, bool F8, class Fault = Exact>
-__device__ __forceinline__ void gemm(const Args& a) {
+template <bool PAIR, bool F8, bool REC, class Fault>
+__device__ __forceinline__ void gemm_body(const Args& a, uint8_t (*xs)[BM * RS], uint8_t (*ws)[BN * RS]) {
     constexpr int E = F8 ? 1 : 2;           // operand bytes
     constexpr int KS = RB / E;              // K a step
     constexpr int WPC = KS / 8;             // code words a column a step
     constexpr int BU = BN * WPC / THREADS;  // code words a thread a step
     constexpr int KK = 16 * E;              // bytes of a WMMA's K
     static_assert(ACH >= 1 && BU >= 1, "staging divides the block");
-    __shared__ __attribute__((aligned(16))) uint8_t xs[2][BM * RS];
-    __shared__ __attribute__((aligned(16))) uint8_t ws[2][BN * RS];
     int bx, by;
     band(bx, by);
     const int m0 = by * BM, n0 = bx * BN;
@@ -165,7 +163,7 @@ __device__ __forceinline__ void gemm(const Args& a) {
             p = c < BN / 2 ? &a.seg[0] : &a.seg[1];
             col = n0 / 2 + (c & (BN / 2 - 1));
         }
-        if (a.rec) {
+        if constexpr (REC) {
             const long long rec = static_cast<long long>(col >> 4) * (K / 256) * 2304;
             wrow[q] = p->w + rec + (col & 15) * 16 + 4 * (w & 3) + 512 * (w >> 2);
             srow[q] = p->w + rec + 2048 + (col & 15) * 8 + (w >> 1);
@@ -189,7 +187,7 @@ __device__ __forceinline__ void gemm(const Args& a) {
         for (int q = 0; q < ACH; ++q) rx[sl][q] = xsrc[q][s * 4];
 #pragma unroll
         for (int q = 0; q < BU; ++q) {
-            if (a.rec) {
+            if constexpr (REC) {
                 const int kb = s * KS, p32 = (kb & 255) >> 5;  // the step's 32-K piece in its block
                 const long long rb = static_cast<long long>(kb >> 8) * 2304;
                 rw[sl][q] = *reinterpret_cast<const unsigned*>(wrow[q] + rb + 256 * (p32 >> 2) + 512 * (p32 & 3));
@@ -317,6 +315,15 @@ __device__ __forceinline__ void gemm(const Args& a) {
                 }
         }
     }
+}
+
+// The layout is a launch argument; each layout gets its own loop, both on the same LDS.
+template <bool PAIR, bool F8, class Fault = Exact>
+__device__ __forceinline__ void gemm(const Args& a) {
+    __shared__ __attribute__((aligned(16))) uint8_t xs[2][BM * RS];
+    __shared__ __attribute__((aligned(16))) uint8_t ws[2][BN * RS];
+    if (a.rec) gemm_body<PAIR, F8, true, Fault>(a, xs, ws);
+    else gemm_body<PAIR, F8, false, Fault>(a, xs, ws);
 }
 
 // The FP8 arm's activations: row r's e4m3 codes q = rne(x / sc[r]) with sc[r] = amax / 448 (1 for a zero row).
