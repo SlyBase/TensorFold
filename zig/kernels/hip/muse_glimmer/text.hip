@@ -15,6 +15,8 @@ namespace {
 constexpr int kThreads = 256;
 constexpr int kHeadDim = 128;
 constexpr int kKvHeads = 2;
+constexpr int kHidden = 6656;  // the decoder's width, kept in registers by the norm tails
+static_assert(kHidden % kThreads == 0);
 
 // An e2m1 nibble's exact value: 0, 0.5, 1, 1.5, 2, 3, 4, 6 and the sign in bit 3.
 __device__ __forceinline__ float e2m1(uint32_t nib) {
@@ -78,11 +80,44 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_rms(const B* x, con
     for (int i = threadIdx.x; i < n; i += kThreads) yr[i] = B(float(xr[i]) * inv * (w ? w[i] : 1.f));
 }
 
+// The tail below for rows of kThreads * P: the row stays in registers, one round of loads, the looped sums' order.
+template <int P>
+__device__ __forceinline__ void post_add_held(const B* o, B* h, const float* pw, float peps, const float* nw,
+                                              float neps, B* x, long long base, float* red) {
+    constexpr int n = kThreads * P;
+    float ov[P], hv[P], pv[P], nv[P];
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+        const int i = threadIdx.x + j * kThreads;
+        ov[j] = float(o[base + i]);
+        hv[j] = float(h[base + i]);
+        pv[j] = pw[i];
+        nv[j] = nw[i];
+    }
+    float sq = 0.f;
+#pragma unroll
+    for (int j = 0; j < P; ++j) sq += ov[j] * ov[j];
+    const float inv = rsqrtf(block_sum(sq, red) / static_cast<float>(n) + peps);
+    float sq2 = 0.f;
+#pragma unroll
+    for (int j = 0; j < P; ++j) {
+        const float r = float(B(ov[j] * inv * pv[j]));
+        const float v = float(B(hv[j] + r));
+        h[base + threadIdx.x + j * kThreads] = B(v);
+        hv[j] = v;
+        sq2 += v * v;
+    }
+    const float inv2 = rsqrtf(block_sum(sq2, red) / static_cast<float>(n) + neps);
+#pragma unroll
+    for (int j = 0; j < P; ++j) x[base + threadIdx.x + j * kThreads] = B(hv[j] * inv2 * nv[j]);
+}
+
 // A sublayer's tail: r = rms(o) * pw (peps), h += r rounded, x = rms(h) * nw (neps) for the next sublayer or the head.
 extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms(const B* o, B* h, const float* pw, float peps,
                                                                           const float* nw, float neps, B* x, int n) {
     __shared__ float red[kThreads / 32];
     const long long base = static_cast<long long>(blockIdx.x) * n;
+    if (n == kHidden) return post_add_held<kHidden / kThreads>(o, h, pw, peps, nw, neps, x, base, red);
     float sq = 0.f;
     for (int i = threadIdx.x; i < n; i += kThreads) {
         const float v = float(o[base + i]);
