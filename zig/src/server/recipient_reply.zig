@@ -179,6 +179,27 @@ pub const Reading = struct {
         return r;
     }
 
+    /// The reply tokens of its `self` messages, header to closer, whether thinking shows them or not.
+    pub fn reasoningTokens(r: *const Reading, a: Allocator, text: anytype, ids: []const u32) !usize {
+        const start_id = text.tokenId(start) orelse return 0;
+        const message_id = text.tokenId(message) orelse return 0;
+        var n: usize = 0;
+        var s0: usize = 0;
+        while (s0 < ids.len) {
+            const s1 = std.mem.indexOfScalarPos(u32, ids, s0 + 1, start_id) orelse ids.len;
+            const seg = ids[s0..s1];
+            const lead = if (s0 == 0) r.lead else "";
+            const header: ?[]const u8 = if (std.mem.indexOfScalar(u32, seg, message_id)) |m|
+                try std.mem.concat(a, u8, &.{ lead, try text.decode(a, seg[0..m]) })
+            else if (findTag(lead, 0, message)) |m| lead[0..m] else null;
+            if (header) |h| if (kindOf(h) == .reasoning) {
+                n += seg.len;
+            };
+            s0 = s1;
+        }
+        return n;
+    }
+
     /// A fresh read: new lists (an earlier split's text stays as it was), the lead's open message if it has one.
     fn restart(r: *Reading, a: Allocator) Allocator.Error!void {
         r.st = .{ .ready = true };

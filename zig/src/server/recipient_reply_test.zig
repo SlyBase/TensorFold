@@ -148,6 +148,8 @@ pub const Shown = struct {
     length: bool = false, // finish_reason "length"
     effort: [8]u8 = undefined,
     effort_len: usize = 0,
+    reasoning_tokens: ?i64 = null, // usage.completion_tokens_details, from the reply or the stream's last chunk
+    completion_tokens: ?i64 = null,
 
     fn out(s: *Shown) openai.Out {
         return .{ .ctx = s, .vt = &.{ .open = open, .event = event, .reply = reply } };
@@ -173,11 +175,20 @@ pub const Shown = struct {
         }
     }
 
+    fn usage(s: *Shown, payload: json.Value) void {
+        const u = payload.get("usage") orelse return;
+        if (u != .object) return;
+        if (u.get("completion_tokens")) |v| s.completion_tokens = v.int64();
+        const d = u.get("completion_tokens_details") orelse return;
+        if (d.get("reasoning_tokens")) |v| s.reasoning_tokens = v.int64();
+    }
+
     fn open(_: *anyopaque, _: usize) error{Closed}!void {}
 
     fn event(ctx: *anyopaque, payload: ?json.Value) error{Closed}!void {
         const s: *Shown = @ptrCast(@alignCast(ctx));
         const p = payload orelse return;
+        s.usage(p);
         const choices = p.get("choices") orelse return;
         if (choices != .array or choices.array.len == 0) return;
         s.take(choices.array[0], "delta") catch return error.Closed;
@@ -186,6 +197,7 @@ pub const Shown = struct {
     fn reply(ctx: *anyopaque, status: u16, payload: json.Value) void {
         const s: *Shown = @ptrCast(@alignCast(ctx));
         s.status = status;
+        s.usage(payload);
         const choices = payload.get("choices") orelse return;
         if (choices != .array or choices.array.len == 0) return;
         s.take(choices.array[0], "message") catch return;
@@ -428,4 +440,34 @@ test "recipient replies: a reply with no markup streams as it comes; one that ma
     var h: recipient_reply.Reading = .{ .lead = "assistant" };
     for ([_][]const u8{ " t", " to", " to=se", " <" }) |p| try std.testing.expectEqualStrings("", (try h.split(a, p, .streaming)).answer);
     try std.testing.expectEqualStrings("hi", (try h.split(a, " to=user<|message|>hi", .streaming)).answer);
+}
+
+test "recipient replies: usage counts the self messages' tokens as reasoning, shown or hidden, whole and streamed" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var settings: Text = .{};
+    const self_tokens: i64 = @intCast((try settings.tokens(a, " to=self<|message|>The sky question is simple.<|eom|>")).len);
+    const all: i64 = @intCast((try settings.tokens(a, chat_reply)).len);
+    const call_self: i64 = @intCast((try settings.tokens(a, " to=self<|message|>Two forecasts are needed.<|eom|>")).len);
+    const cases = [_]struct { reply: []const u8, extra: []const u8, want: i64 }{
+        .{ .reply = chat_reply, .extra = "", .want = self_tokens },
+        .{ .reply = chat_reply, .extra = no_thinking, .want = self_tokens },
+        .{ .reply = call_reply, .extra = weather, .want = call_self },
+        .{ .reply = " to=user<|message|>Blue sky.<|eot|>", .extra = "", .want = 0 },
+        // cut inside the reasoning: every token is reasoning
+        .{ .reply = " to=self<|message|>The sky question", .extra = "", .want = @intCast((try settings.tokens(a, " to=self<|message|>The sky question")).len) },
+    };
+    for (cases) |c| {
+        for ([_][]const u8{ "}", ",\"stream\":true,\"stream_options\":{\"include_usage\":true}}" }) |tail| {
+            for ([_]usize{ 1, 7, 4096 }) |stride| {
+                const body = try std.mem.concat(a, u8, &.{ ask, c.extra, tail });
+                var s = try send(.{}, c.reply, stride, body);
+                defer s.deinit();
+                try std.testing.expectEqual(@as(?i64, c.want), s.reasoning_tokens);
+                try std.testing.expect(s.completion_tokens.? >= c.want);
+            }
+        }
+    }
+    try std.testing.expect(self_tokens > 0 and self_tokens < all);
 }
