@@ -225,7 +225,7 @@ pub fn build(a: std.mem.Allocator, meta: []mg.RowMeta, window: u32, cache: mg.Ca
     return f;
 }
 
-/// Each key's K and V as kv_write_fp8 stores them; a stress key is +-1 at scale |v|, and masked keys read NaN bytes.
+/// Each key's K and V as kv_write_fp8 stores them; stress keys +-1 at scale |v|; masked keys' bytes and scales bad.
 fn quantizeAll(a: std.mem.Allocator, f: *Fixture, fill: g.Fill) !void {
     const n = f.seqs();
     f.k8 = try a.alloc([]u8, n);
@@ -239,7 +239,7 @@ fn quantizeAll(a: std.mem.Allocator, f: *Fixture, fill: g.Fill) !void {
         f.ks[s] = try a.alloc(f32, f.held[s] * mg.kv_heads);
         f.vs[s] = try a.alloc(f32, f.held[s] * mg.kv_heads);
         for (0..f.held[s] * mg.kv_heads) |j| {
-            for ([2][]u16{ f.k[s], f.v[s] }, [2][]u8{ f.k8[s], f.v8[s] }, [2][]f32{ f.ks[s], f.vs[s] }) |src, dst, sc| {
+            for ([2][]u16{ f.k[s], f.v[s] }, [2][]u8{ f.k8[s], f.v8[s] }, [2][]f32{ f.ks[s], f.vs[s] }, 0..) |src, dst, sc, w| {
                 const x = src[j * d ..][0..d];
                 const out = dst[j * d ..][0..d];
                 if (fill == .stress) {
@@ -254,7 +254,7 @@ fn quantizeAll(a: std.mem.Allocator, f: *Fixture, fill: g.Fill) !void {
                     r.* = c.fromBf16(b);
                     bad = bad or !std.math.isFinite(r.*);
                 }
-                sc[j] = if (bad) 1 else fp8.quantize(&row, out);
+                sc[j] = if (bad) @floatCast(odd(j + w)) else fp8.quantize(&row, out);
                 if (bad) for (out, 0..) |*o, e| {
                     o.* = if (e % 2 == 0) 0x7f else 0xff;
                 };
