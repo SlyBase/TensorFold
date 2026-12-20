@@ -1,7 +1,6 @@
 //! Muse Glimmer's HIP contract pieces in float64: e2m1 and E4M3 from their bits, bf16 rounding, the served geometry.
 const std = @import("std");
 const core = @import("core");
-const Rig = @import("contract_rig.zig").Rig;
 const Profile = @import("contract_entry.zig").Profile;
 
 const c = core.contract.spec;
@@ -15,9 +14,6 @@ pub const kv_heads: usize = 2;
 pub const window: usize = 2048;
 /// A sliding layer's ring: the window and one 2048-row prompt chunk.
 pub const ring: usize = window + 2048;
-/// A global layer's cap: the engine's window option at its tested 32768.
-pub const global_cap: usize = 32768;
-pub const slot_bytes: usize = 2 * kv_heads * head * 2;
 pub const rms_eps: f32 = 1e-5;
 pub const post_eps: f32 = 1e-8;
 pub const qk_scale: f32 = 3.87;
@@ -100,16 +96,6 @@ pub fn inverse() [64]f32 {
 /// Allowance of a bf16 output: its half ulp and the bf16 floor on top of a derived working error.
 pub fn store(want: f64, work: f64) f64 {
     return work + 0x1p-8 * (@abs(want) + work) + 0x1p-133;
-}
-
-/// `len` bytes of device output, every bf16 pair set to one finite pattern so an unwritten slot reads as itself.
-pub fn patterned(rig: *Rig, len: usize, pattern: u16) !u64 {
-    const ptr = try rig.output(len);
-    const host = try rig.a.alloc(u16, len / 2);
-    defer rig.a.free(host);
-    @memset(host, pattern);
-    try rig.put(ptr, std.mem.sliceAsBytes(host));
-    return ptr;
 }
 
 test "e2m1 and E4M3 decode their tables" {

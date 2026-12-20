@@ -20,22 +20,10 @@ pub const records = [_]Record{
         .{ .vgprs = 19, .sgprs = 20, .lds = 32, .private = 0, .bound = 256, .wave = 32 },
     } },
     .{ .launch = .{ .name = "Muse Glimmer tf_mg_qk", .symbol = "tf_mg_qk", .image = "muse_glimmer", .threads = 128 }, .usage = .{
-        .{ .vgprs = 19, .sgprs = 26, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
-        .{ .vgprs = 27, .sgprs = 28, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
-        .{ .vgprs = 19, .sgprs = 26, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
-        .{ .vgprs = 19, .sgprs = 27, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
-    } },
-    .{ .launch = .{ .name = "Muse Glimmer tf_mg_attend", .symbol = "tf_mg_attend", .image = "muse_glimmer", .threads = 256 }, .usage = .{
-        .{ .vgprs = 53, .sgprs = 24, .lds = 45056, .private = 0, .bound = 256, .wave = 32 },
-        .{ .vgprs = 53, .sgprs = 26, .lds = 45056, .private = 0, .bound = 256, .wave = 32 },
-        .{ .vgprs = 52, .sgprs = 26, .lds = 45056, .private = 0, .bound = 256, .wave = 32 },
-        .{ .vgprs = 52, .sgprs = 20, .lds = 45056, .private = 0, .bound = 256, .wave = 32 },
-    } },
-    .{ .launch = .{ .name = "Muse Glimmer tf_mg_combine_gate", .symbol = "tf_mg_combine_gate", .image = "muse_glimmer", .threads = 128 }, .usage = .{
-        .{ .vgprs = 11, .sgprs = 18, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
-        .{ .vgprs = 11, .sgprs = 18, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
-        .{ .vgprs = 9, .sgprs = 19, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
-        .{ .vgprs = 9, .sgprs = 16, .lds = 0, .private = 0, .bound = 128, .wave = 32 },
+        .{ .vgprs = 20, .sgprs = 21, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
+        .{ .vgprs = 28, .sgprs = 21, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
+        .{ .vgprs = 20, .sgprs = 21, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
+        .{ .vgprs = 20, .sgprs = 21, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
     } },
     .{ .launch = .{ .name = "Muse Glimmer tf_mg_softcap", .symbol = "tf_mg_softcap", .image = "muse_glimmer", .threads = 256 }, .usage = .{
         .{ .vgprs = 8, .sgprs = 10, .lds = 0, .private = 0, .bound = 256, .wave = 32 },

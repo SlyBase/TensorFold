@@ -17,9 +17,14 @@ pub fn ops(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
 }
 
+const kernel_paths = [_][]const u8{ "muse_glimmer/text.hip", "muse_glimmer/vision.hip", "muse_glimmer/attention.hip" };
+const kernel_strict = [_]bool{ true, true, false };
+
 /// The family's kernel groups after the shared ones, in zig/src/hip/kernels.zig's Group order.
-pub fn groups(comptime Source: type) [3]Source {
-    return .{ .{ .path = "muse_glimmer/text.hip", .strict = true }, .{ .path = "muse_glimmer/vision.hip", .strict = true }, .{ .path = "muse_glimmer/attention.hip" } };
+pub fn groups(comptime Source: type) [kernel_paths.len]Source {
+    var out: [kernel_paths.len]Source = undefined;
+    for (&out, kernel_paths, kernel_strict) |*g, path, strict| g.* = .{ .path = path, .strict = strict };
+    return out;
 }
 
 /// The family module, its kernels the `muse_glimmer` group of `hip.kernels` and its config shared with CUDA.

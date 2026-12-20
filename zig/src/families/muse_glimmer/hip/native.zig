@@ -87,15 +87,15 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
         hip.kernels.arch,
         dev.index,
         @as(f64, @floatFromInt(e.w.bytes)) / (1 << 30),
-        e.caches.len,
+        e.streams(),
         e.window,
-        @as(f64, @floatFromInt(e.layout.bytes)) / (1 << 30),
+        @as(f64, @floatFromInt(e.kv.plan.streamBytes())) / (1 << 30),
         chunk,
         if (own.tower != null) "; image tower (packed MXFP8/NVFP4)" else "",
     });
     own.startup = startup;
     const offered: ?api.Vision = if (own.tower != null) visionOf(&own.offer, o.vision.?) else null;
-    return .{ .backend = h.backend(), .facts = h.facts(), .ctx = own, .deinit = release, .streams = e.caches.len, .startup = startup, .offer = .{ .vision = offered } };
+    return .{ .backend = h.backend(), .facts = h.facts(), .ctx = own, .deinit = release, .streams = e.streams(), .startup = startup, .offer = .{ .vision = offered } };
 }
 
 /// The server's view of the tower: the image token run wrapped in <|image_start|> and <|image_end|>, as on CUDA.

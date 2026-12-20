@@ -1,51 +1,22 @@
-//! Muse Glimmer 1.5 on one HIP device: weights, per-stream caches, scratch, and the forward over row segments.
+//! Muse Glimmer 1.5 on one HIP device: weights, the paged KV, scratch, and the forward over row segments.
 const std = @import("std");
 const hip = @import("hip");
 const serve = @import("hip_serve");
 const c = @import("muse_glimmer_config");
 const ops = @import("ops.zig");
 const wts = @import("weights.zig");
+pub const kv = @import("kv.zig");
 
 const Allocator = std.mem.Allocator;
 const DeviceBuffer = hip.DeviceBuffer;
+const attn = hip.mg_attention;
 
 /// Rows a decode or verify forward takes at most (all streams' windows together).
 pub const round_rows = 32;
 /// Device bytes kept free past the planned buffers.
 const reserve: usize = 768 << 20;
-/// Partial bytes the attention splits may take.
-const part_room: usize = 256 << 20;
 
-/// A stream's cache layout: the 39 sliding layers' rings first, then the 13 global layers' `window` positions each.
-pub const Layout = struct {
-    ring: usize,
-    window: usize,
-    layers: [c.layers]ops.Layer,
-    bytes: usize,
-
-    pub fn of(window: usize, chunk: usize) Layout {
-        // a chunk's rows land in the ring before its attention reads 2047 older positions: the ring holds both
-        const ring = c.sliding_window + chunk;
-        var l: Layout = .{ .ring = ring, .window = window, .layers = undefined, .bytes = 0 };
-        var sliding: usize = 0;
-        var full: usize = 0;
-        const ring_bytes = ring * ops.slot_bytes;
-        const sliding_total = c.slidingLayers() * ring_bytes;
-        for (&l.layers, 0..) |*layer, i| {
-            if (c.isFull(i)) {
-                layer.* = .{ .offset = sliding_total + full * window * ops.slot_bytes, .cap = window, .window = 0 };
-                full += 1;
-            } else {
-                layer.* = .{ .offset = sliding * ring_bytes, .cap = ring, .window = c.sliding_window };
-                sliding += 1;
-            }
-        }
-        l.bytes = sliding_total + c.fullLayers() * window * ops.slot_bytes;
-        return l;
-    }
-};
-
-/// Rows of one stream in a forward: its cache slot, its tokens and the position of the first.
+/// Rows of one stream in a forward: its page table row, its tokens and the position of the first.
 pub const Segment = struct {
     slot: usize,
     tokens: []const u32,
@@ -68,7 +39,7 @@ pub const TapSink = struct {
     take: *const fn (ctx: *anyopaque, layer: u32, h: u64, segments: []const Segment, stream: hip.Stream) anyerror!void,
 };
 
-/// Scratch buffers, one allocation, sized to `chunk` rows.
+/// Scratch buffers, one allocation, sized to `chunk` rows and the attention partials of a round at `window`.
 const Scratch = struct {
     buffer: DeviceBuffer,
     h: u64,
@@ -81,17 +52,24 @@ const Scratch = struct {
     k: u64,
     v: u64,
     act: u64,
-    part: u64,
+    part_o: u64,
+    part_ml: u64,
     logits: u64,
     ids: u64,
     pos: u64,
-    base: u64,
+    meta: u64,
+    groups: u64,
 
-    fn bytes(chunk: usize) usize {
-        return plan(chunk, null) catch unreachable;
+    fn bytes(chunk: usize, window: usize) usize {
+        return plan(chunk, window, null) catch unreachable;
     }
 
-    fn plan(chunk: usize, out: ?*Scratch) !usize {
+    /// The chunk stride of the partials: the most chunks a row splits into on either layer kind.
+    fn chunks(window: usize) usize {
+        return @max(kv.mostChunks(window, .ring), kv.mostChunks(window, .full));
+    }
+
+    fn plan(chunk: usize, window: usize, out: ?*Scratch) !usize {
         var at: usize = 0;
         const Take = struct {
             fn f(cursor: *usize, n: usize) usize {
@@ -112,11 +90,13 @@ const Scratch = struct {
             Take.f(&at, r * c.kv_width * 2),
             Take.f(&at, r * c.kv_width * 2),
             Take.f(&at, r * c.intermediate * 2),
-            Take.f(&at, part_room),
+            Take.f(&at, attn.partOBytes(round_rows, chunks(window))),
+            Take.f(&at, attn.partMlBytes(round_rows, chunks(window))),
             Take.f(&at, round_rows * c.vocab * 2),
             Take.f(&at, r * 4),
             Take.f(&at, r * 4),
-            Take.f(&at, r * 8),
+            Take.f(&at, r * @sizeOf(attn.RowMeta)),
+            Take.f(&at, round_rows * @sizeOf(attn.Group)),
         };
         if (out) |s| {
             const b = s.buffer.base();
@@ -130,11 +110,13 @@ const Scratch = struct {
             s.k = b + offs[7];
             s.v = b + offs[8];
             s.act = b + offs[9];
-            s.part = b + offs[10];
-            s.logits = b + offs[11];
-            s.ids = b + offs[12];
-            s.pos = b + offs[13];
-            s.base = b + offs[14];
+            s.part_o = b + offs[10];
+            s.part_ml = b + offs[11];
+            s.logits = b + offs[12];
+            s.ids = b + offs[13];
+            s.pos = b + offs[14];
+            s.meta = b + offs[15];
+            s.groups = b + offs[16];
         }
         return at;
     }
@@ -154,9 +136,9 @@ pub const Engine = struct {
     drawer: serve.draw.Drawer,
     scratch: Scratch,
     meta: hip.HostBuffer,
-    layout: Layout,
-    /// One cache per stream, `layout.bytes` each.
-    caches: []DeviceBuffer,
+    kv: kv.Kv,
+    /// The round's verify groups and, per layer kind, its partials' chunk stride and verify blocks.
+    round: Round = .{},
     chunk: usize,
     window: usize,
     taps: ?TapSink = null,
@@ -192,32 +174,24 @@ pub const Engine = struct {
         errdefer e.arena.deinit();
         e.drawer = try serve.draw.Drawer.init(a, &e.driver, .bf16, c.vocab, round_rows);
         errdefer e.drawer.deinit();
-        e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(o.chunk));
+        e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(o.chunk, o.window));
         errdefer e.scratch.buffer.free();
-        _ = try Scratch.plan(o.chunk, &e.scratch);
-        e.meta = try hip.HostBuffer.alloc(&e.driver, o.chunk * 16);
+        _ = try Scratch.plan(o.chunk, o.window, &e.scratch);
+        e.meta = try hip.HostBuffer.alloc(&e.driver, metaBytes(o.chunk));
         errdefer e.meta.free();
-        e.layout = Layout.of(o.window, o.chunk);
+        const one = kv.Plan.of(o.window, o.chunk, 1);
         const free = (try e.ctx.memInfo()).free -| reserve;
-        const fit = free / e.layout.bytes;
-        const streams = @min(o.streams, fit);
-        if (streams == 0 or (o.fixed and streams != o.streams)) return error.MuseGlimmerCachesDoNotFit;
-        e.caches = try a.alloc(DeviceBuffer, streams);
-        errdefer a.free(e.caches);
-        var made: usize = 0;
-        errdefer for (e.caches[0..made]) |*b| b.free();
-        for (e.caches) |*b| {
-            b.* = try DeviceBuffer.alloc(&e.driver, e.layout.bytes);
-            made += 1;
-        }
+        const fit = @min(o.streams, free / one.streamBytes());
+        if (fit == 0 or (o.fixed and fit != o.streams)) return error.MuseGlimmerCachesDoNotFit;
+        e.kv = try kv.Kv.init(a, &e.driver, kv.Plan.of(o.window, o.chunk, fit));
+        e.round = .{};
         return e;
     }
 
     pub fn deinit(e: *Engine) void {
         e.ctx.makeCurrent() catch {};
         e.stream.synchronize() catch {};
-        for (e.caches) |*b| b.free();
-        e.gpa.free(e.caches);
+        e.kv.deinit(e.gpa);
         e.meta.free();
         e.scratch.buffer.free();
         e.drawer.deinit();
@@ -232,6 +206,11 @@ pub const Engine = struct {
         e.gpa.destroy(e);
     }
 
+    /// Streams the pages were planned for: one page table row each.
+    pub fn streams(e: *const Engine) usize {
+        return e.kv.plan.streams;
+    }
+
     pub fn drawOps(e: *Engine) hip.ops.Ops {
         return .{ .l = &e.launcher, .bf16 = true, .stream = e.stream.handle, .arena = &e.arena };
     }
@@ -241,25 +220,60 @@ pub const Engine = struct {
         try e.launcher.nvfp4_wmma.go(&e.driver, x, k, rows, k, parts, epi, e.stream.handle);
     }
 
-    fn uploadMeta(e: *Engine, segments: []const Segment, rows: usize) !void {
+    /// The rows' ids, positions, table rows and verify groups to the device; the round's plan per layer kind.
+    fn uploadMeta(e: *Engine, segments: []const Segment, rows: usize, prompt: bool) !void {
+        // the previous forward's copies read this host buffer: they finish before it is rewritten
+        try e.stream.synchronize();
         const host = e.meta.slice(u8);
-        const ids = std.mem.bytesAsSlice(i32, host[0 .. rows * 4]);
-        const pos = std.mem.bytesAsSlice(i32, host[e.chunk * 4 ..][0 .. rows * 4]);
-        const base = std.mem.bytesAsSlice(u64, host[e.chunk * 8 ..][0 .. rows * 8]);
+        const m = metaViews(host, e.chunk);
         var at: usize = 0;
         for (segments) |s| {
-            const cache = e.caches[s.slot].base();
             for (s.tokens, 0..) |t, i| {
-                ids[at + i] = @intCast(t);
-                pos[at + i] = @intCast(s.p0 + i);
-                base[at + i] = cache;
+                m.ids[at + i] = @intCast(t);
+                m.pos[at + i] = @intCast(s.p0 + i);
+                m.rows[at + i] = .{ .pos = @intCast(s.p0 + i), .seq = @intCast(s.slot) };
             }
             at += s.tokens.len;
         }
         const d = e.scratch;
-        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.ids), host.ptr, rows * 4, e.stream.handle));
-        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.pos), host[e.chunk * 4 ..].ptr, rows * 4, e.stream.handle));
-        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.base), host[e.chunk * 8 ..].ptr, rows * 8, e.stream.handle));
+        const h = host.ptr;
+        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.ids), h, rows * 4, e.stream.handle));
+        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.pos), h + e.chunk * 4, rows * 4, e.stream.handle));
+        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.meta), h + e.chunk * 8, rows * 8, e.stream.handle));
+        if (prompt) return;
+        const n = try attn.buildGroups(m.rows[0..rows], m.groups);
+        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.groups), h + e.chunk * 16, n * 8, e.stream.handle));
+        e.round.groups = @intCast(n);
+        e.round.verify = n < rows;
+        inline for (.{ kv.Kind.ring, kv.Kind.full }, 0..) |kind, i| {
+            e.round.chunks[i] = attn.maxChunks(m.rows[0..rows], kv.windowOf(kind));
+            e.round.supers[i] = attn.verifySupers(m.rows[0..rows], kv.windowOf(kind));
+        }
+    }
+
+    /// K/V into the pages, then prefill (a prompt chunk) or decode/verify and merge, times sigmoid(gate) into `att`.
+    fn attend(e: *Engine, li: usize, segments: []const Segment, rows: usize, prompt: bool) !void {
+        const d = e.scratch;
+        const s = e.stream.handle;
+        const kind = kv.kindOf(li);
+        const pool = e.kv.pool(li);
+        const table = e.kv.table(kind);
+        const ld = e.kv.plan.ld(kind);
+        const window = kv.windowOf(kind);
+        const rows32: u32 = @intCast(rows);
+        try attn.kvWrite(&e.launcher, pool, .{ .k = d.k, .v = d.v, .meta = d.meta, .tables = table, .table_ld = ld, .rows = rows32 }, s);
+        if (prompt) {
+            const seg = segments[0];
+            const row = table + seg.slot * ld * 4;
+            const chunk: attn.Chunk = .{ .q = d.qn, .gate = d.g, .out = d.att, .table = row, .rows = rows32, .p0 = @intCast(seg.p0), .window = window };
+            return attn.prefill(&e.launcher, pool, chunk, softmax_scale, s);
+        }
+        const k = @backingInt(kind);
+        const r: attn.Rows = .{ .q = d.qn, .meta = d.meta, .tables = table, .table_ld = ld, .rows = rows32, .window = window, .max_chunks = e.round.chunks[k], .part_o = d.part_o, .part_ml = d.part_ml };
+        if (e.round.verify) {
+            try attn.verify(&e.launcher, pool, r, d.groups, e.round.groups, e.round.supers[k], softmax_scale, s);
+        } else try attn.decode(&e.launcher, pool, r, softmax_scale, s);
+        try attn.merge(&e.launcher, r, .{ .gate = d.g, .out = d.att }, s);
     }
 
     /// Checks the segments: distinct slots, positions inside the window, tokens in the vocabulary, rows in range.
@@ -267,7 +281,7 @@ pub const Engine = struct {
         if (segments.len == 0) return error.Invalid;
         var rows: usize = 0;
         for (segments, 0..) |s, i| {
-            if (s.tokens.len == 0 or s.slot >= e.caches.len or s.p0 + s.tokens.len > e.window) return error.Invalid;
+            if (s.tokens.len == 0 or s.slot >= e.streams() or s.p0 + s.tokens.len > e.window) return error.Invalid;
             for (segments[0..i]) |prev| if (prev.slot == s.slot) return error.Invalid;
             for (s.tokens) |t| if (t >= c.vocab) return error.InvalidMuseGlimmerToken;
             rows += s.tokens.len;
@@ -281,7 +295,7 @@ pub const Engine = struct {
     pub fn forward(e: *Engine, segments: []const Segment, prompt: bool, heads: usize) !?u64 {
         const rows = try e.validate(segments, prompt);
         if (heads > rows or heads > round_rows) return error.Invalid;
-        try e.uploadMeta(segments, rows);
+        try e.uploadMeta(segments, rows, prompt);
         const d = e.scratch;
         const s = e.stream;
         const cfg = &e.w.config;
@@ -296,17 +310,10 @@ pub const Engine = struct {
             at += seg.tokens.len;
         }
         try e.ops.rms(s, d.h, e.w.layers[0].input_norm, d.x, rows, hidden, cfg.rms_norm_eps);
-        var longest: usize = 0;
-        for (segments) |seg| longest = @max(longest, seg.p0 + seg.tokens.len);
-        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(ops.head_dim)));
         for (e.w.layers, 0..) |l, li| {
-            const lay = e.layout.layers[li];
             try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16);
-            try e.ops.qk(s, d.q, d.k, d.v, d.pos, d.base, lay, if (l.sliding) e.w.inv else 0, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, rows);
-            const span = if (lay.window > 0) @min(longest, lay.window) else longest;
-            const sp = ops.splitPlan(span, rows, part_room);
-            try e.ops.attend(s, d.qn, d.pos, d.base, lay, sp.splits, sp.keys, scale, d.part, rows);
-            try e.ops.combineGate(s, d.part, sp.splits, d.g, d.att, rows);
+            try e.ops.qk(s, d.q, d.k, d.pos, if (l.sliding) e.w.inv else 0, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, d.k, rows);
+            try e.attend(li, segments, rows, prompt);
             try e.project(d.att, &.{l.o.part(d.o)}, c.q_width, rows, .bf16);
             try e.ops.postAddRms(s, d.o, d.h, l.post_attn_norm, cfg.post_norm_eps, l.pre_ffn_norm, cfg.rms_norm_eps, d.x, rows, hidden);
             try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu);
@@ -323,6 +330,27 @@ pub const Engine = struct {
     }
 };
 
+/// A verify or decode round's plan: its verify groups and, per layer kind (ring, full), the chunk stride and blocks.
+const Round = struct { groups: u32 = 0, verify: bool = false, chunks: [2]u32 = .{ 1, 1 }, supers: [2]u32 = .{ 2, 2 } };
+
+const softmax_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(ops.head_dim)));
+
+/// Host bytes of a forward's metadata: ids and positions [chunk] i32, row metas [chunk], groups [round_rows].
+fn metaBytes(chunk: usize) usize {
+    return chunk * 16 + round_rows * @sizeOf(attn.Group);
+}
+
+const Meta = struct { ids: []i32, pos: []i32, rows: []attn.RowMeta, groups: []attn.Group };
+
+fn metaViews(host: []u8, chunk: usize) Meta {
+    return .{
+        .ids = @alignCast(std.mem.bytesAsSlice(i32, host[0 .. chunk * 4])),
+        .pos = @alignCast(std.mem.bytesAsSlice(i32, host[chunk * 4 ..][0 .. chunk * 4])),
+        .rows = @alignCast(std.mem.bytesAsSlice(attn.RowMeta, host[chunk * 8 ..][0 .. chunk * 8])),
+        .groups = @alignCast(std.mem.bytesAsSlice(attn.Group, host[chunk * 16 ..][0 .. round_rows * 8])),
+    };
+}
+
 fn check(r: *const hip.Runtime, res: hip.abi.Result) !void {
     if (res != 0) {
         std.log.err("muse_glimmer hip: {s}", .{r.errorName(res)});
@@ -330,19 +358,8 @@ fn check(r: *const hip.Runtime, res: hip.abi.Result) !void {
     }
 }
 
-test "muse_glimmer hip: cache layout puts the rings first and fits a chunk past the window" {
-    const l = Layout.of(32768, 2048);
-    try std.testing.expectEqual(@as(usize, 4096), l.ring);
-    try std.testing.expectEqual(@as(usize, 0), l.layers[0].offset);
-    try std.testing.expectEqual(@as(usize, 32768), l.layers[3].cap);
-    try std.testing.expectEqual(@as(usize, 0), l.layers[3].window);
-    try std.testing.expectEqual(@as(usize, 39 * 4096 * ops.slot_bytes), l.layers[3].offset);
-    try std.testing.expectEqual(@as(usize, 39 * 4096 * ops.slot_bytes + 32768 * ops.slot_bytes), l.layers[7].offset);
-    try std.testing.expectEqual(@as(usize, 4096 * ops.slot_bytes), l.layers[1].offset);
-    try std.testing.expectEqual(l.layers[51].offset + 32768 * ops.slot_bytes, l.bytes);
-}
-
 test "muse_glimmer hip: scratch planning grows with the chunk" {
-    try std.testing.expect(Scratch.bytes(4096) > Scratch.bytes(2048));
-    try std.testing.expect(Scratch.bytes(32) < Scratch.bytes(2048));
+    try std.testing.expect(Scratch.bytes(4096, 32768) > Scratch.bytes(2048, 32768));
+    try std.testing.expect(Scratch.bytes(32, 32768) < Scratch.bytes(2048, 32768));
+    try std.testing.expect(Scratch.bytes(2048, 1 << 20) > Scratch.bytes(2048, 32768));
 }

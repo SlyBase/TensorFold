@@ -6,8 +6,6 @@ const Profile = @import("contract_entry.zig").Profile;
 const Ops = @import("muse_glimmer_ops").Ops;
 const norm = @import("contract_muse_glimmer_norm.zig");
 const qk = @import("contract_muse_glimmer_qk.zig");
-const attn = @import("contract_muse_glimmer_attn.zig");
-const combine = @import("contract_muse_glimmer_combine.zig");
 const point = @import("contract_muse_glimmer_point.zig");
 
 const g = core.contract.gates;
@@ -16,46 +14,33 @@ const g = core.contract.gates;
 const Set = struct {
     norms: [std.enums.values(norm.Which).len]norm.Norm = undefined,
     qks: [2]qk.Qk = undefined,
-    attention: [2]attn.Attention = undefined,
-    short: attn.Attention = undefined,
-    merge: combine.Combine = undefined,
-    drop: combine.Combine = undefined,
+    short: qk.Qk = undefined,
     softcap: point.Softcap = undefined,
 
     fn init(t: *Set, a: std.mem.Allocator, r: *const hip.Runtime, s: hip.Stream, ops: *const Ops, profile: Profile) void {
         for (&t.norms, std.enums.values(norm.Which)) |*x, w| x.* = .init(a, r, s, ops, w, profile);
         for (&t.qks, [_]bool{ true, false }) |*x, rope| x.* = .init(a, r, s, ops, rope, profile);
-        for (&t.attention, [_]bool{ false, true }) |*x, global| x.* = .init(a, r, s, ops, global, profile);
-        t.short = .init(a, r, s, ops, false, profile);
+        t.short = .init(a, r, s, ops, true, profile);
         t.short.short = true;
-        t.merge = .init(a, r, s, ops, profile);
-        t.drop = .init(a, r, s, ops, profile);
-        t.drop.drop = true;
         t.softcap = .init(a, r, s, ops, profile);
     }
 
     fn deinit(t: *Set) void {
         for (&t.norms) |*x| x.deinit();
         for (&t.qks) |*x| x.deinit();
-        for (&t.attention) |*x| x.deinit();
         t.short.deinit();
-        t.merge.deinit();
-        t.drop.deinit();
         t.softcap.deinit();
     }
 
     fn list(t: *Set, a: std.mem.Allocator, out: *std.ArrayList(g.Kernel)) !void {
         for (&t.norms) |*x| try out.append(a, x.kernel());
         for (&t.qks) |*x| try out.append(a, x.kernel());
-        for (&t.attention) |*x| try out.append(a, x.kernel());
-        try out.append(a, t.merge.kernel());
         try out.append(a, t.softcap.kernel());
         try out.append(a, t.short.kernel());
-        try out.append(a, t.drop.kernel());
     }
 };
 
-/// Every Muse Glimmer text kernel at the served shapes (smoke: the decode ones), then the two planted controls.
+/// Every Muse Glimmer text kernel at the served shapes (smoke: the decode ones), then the planted control.
 pub fn run(a: std.mem.Allocator, _: std.Io, profile: Profile) anyerror!g.Tally {
     var r = try hip.Runtime.open();
     defer r.close();

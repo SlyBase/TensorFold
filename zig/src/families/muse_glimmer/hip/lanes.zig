@@ -32,7 +32,7 @@ pub const Hip = struct {
     e: *Engine,
     streams: glue.Streams(Lane),
     tp: serve.protocol.Sender,
-    /// Which cache slots a stream holds.
+    /// Which page table rows (slots) a stream holds.
     taken: []bool,
     max_shared: usize = 0,
     /// The image tower when served with --vision; a request with images is refused without it.
@@ -43,7 +43,7 @@ pub const Hip = struct {
     pub fn init(a: std.mem.Allocator, e: *Engine) !*Hip {
         const h = try a.create(Hip);
         errdefer a.destroy(h);
-        const taken = try a.alloc(bool, e.caches.len);
+        const taken = try a.alloc(bool, e.streams());
         @memset(taken, false);
         h.* = .{ .gpa = a, .e = e, .streams = .init(a), .tp = .{ .gpa = a }, .taken = taken };
         return h;
@@ -59,7 +59,7 @@ pub const Hip = struct {
     }
 
     pub fn facts(h: *const Hip) lanes.Model {
-        return .{ .exact_width = eng.round_rows, .hidden_rows = true, .batch_rows = eng.round_rows, .max_streams = @intCast(h.e.caches.len), .mtp = false, .speculate = false, .drafts = 0 };
+        return .{ .exact_width = eng.round_rows, .hidden_rows = true, .batch_rows = eng.round_rows, .max_streams = @intCast(h.e.streams()), .mtp = false, .speculate = false, .drafts = 0 };
     }
 
     pub fn drawer(h: *Hip) *serve.draw.Drawer {
@@ -196,7 +196,7 @@ pub const Hip = struct {
 
     pub fn verify(h: *Hip, windows: []const be.Window, out: []be.Verified) !void {
         const most = eng.round_rows;
-        if (windows.len == 0 or windows.len > h.e.caches.len or windows.len != out.len) return error.WindowTooWide;
+        if (windows.len == 0 or windows.len > h.e.streams() or windows.len != out.len) return error.WindowTooWide;
         var segments: [most]eng.Segment = undefined;
         var tokens: [most][most]u32 = undefined;
         var reqs: [most]serve.draw.Request = undefined;

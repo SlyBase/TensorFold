@@ -90,7 +90,7 @@ test "muse_glimmer HIP parity: the bf16 step doubles with each binade" {
     try std.testing.expectEqual(@as(f32, 0.0625), ulp(-9.5));
 }
 
-test "muse_glimmer HIP parity: teacher-forced prompt logits match the PyTorch reference in 32-row rounds and one chunk" {
+test "muse_glimmer HIP parity: teacher-forced logits match the PyTorch reference in prompt, verify and decode rows" {
     const dir = platform.getenv("TF_MG_DIR") orelse return error.MissingCheckpointPath;
     const ids_path = platform.getenv("TF_MG_IDS") orelse return error.MissingReferenceIds;
     const rows_path = platform.getenv("TF_MG_ROWS") orelse return error.MissingReferenceRows;
@@ -119,7 +119,23 @@ test "muse_glimmer HIP parity: teacher-forced prompt logits match the PyTorch re
         const logits = (try e.forward(&seg, true, n)).?;
         try compare(e, logits, n, ref, at, &rounds);
     }
-    rounds.report("32-row rounds (GEMV)");
+    rounds.report("32-row prompt rounds (GEMV, prefill attention)");
+    var verified: Tally = .{};
+    at = 0;
+    while (at < ids.len) : (at += family.engine.round_rows) {
+        const n = @min(family.engine.round_rows, ids.len - at);
+        const seg = [_]family.engine.Segment{.{ .slot = 0, .tokens = ids[at..][0..n], .p0 = at, .splice = null }};
+        const logits = (try e.forward(&seg, false, n)).?;
+        try compare(e, logits, n, ref, at, &verified);
+    }
+    verified.report("32-row verify rounds (16-row groups)");
+    var decoded: Tally = .{};
+    for (0..ids.len) |i| {
+        const seg = [_]family.engine.Segment{.{ .slot = 0, .tokens = ids[i..][0..1], .p0 = i, .splice = null }};
+        const logits = (try e.forward(&seg, false, 1)).?;
+        try compare(e, logits, 1, ref, i, &decoded);
+    }
+    decoded.report("one-row decode");
     var whole: Tally = .{};
     const heads = @min(family.engine.round_rows, ids.len);
     const seg = [_]family.engine.Segment{.{ .slot = 0, .tokens = ids, .p0 = 0, .splice = null }};
@@ -127,5 +143,7 @@ test "muse_glimmer HIP parity: teacher-forced prompt logits match the PyTorch re
     try compare(e, logits, heads, ref, ids.len - heads, &whole);
     whole.report("one chunk (every prompt row in one forward)");
     try rounds.check();
+    try verified.check();
+    try decoded.check();
     try whole.check();
 }
