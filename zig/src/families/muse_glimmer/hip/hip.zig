@@ -17,6 +17,7 @@ test {
     _ = disk;
     _ = weights;
     _ = engine;
+    _ = @import("plan.zig");
     _ = native;
     _ = draft;
     @import("std").testing.refAllDecls(lanes.Hip);

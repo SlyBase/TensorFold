@@ -111,6 +111,7 @@ test "muse_glimmer HIP parity: teacher-forced logits match the PyTorch reference
     const dev: hip.Device = .{ .index = 0, .caps = hip.Device.capsOf(0) orelse return error.NoDevice, .policy = .{} };
     const e = try Engine.load(a, std.testing.io, dev, dir, .{ .window = 4096, .streams = 1, .chunk = chunk });
     defer e.deinit();
+    try e.kv.open(0, 4096);
     var rounds: Tally = .{};
     var at: usize = 0;
     while (at < ids.len) : (at += family.engine.round_rows) {

@@ -11,6 +11,10 @@ const disk = @import("disk.zig");
 const mdraft = @import("draft.zig");
 
 const Engine = eng.Engine;
+const api = @import("engine_api");
+
+/// Why a request that fits the context can never run: its pages exceed the whole shared pool.
+pub const past_pool = "the prompt and max_tokens need more KV pages than this GPU's shared pool holds; shorten the prompt or lower max_tokens";
 const glue = serve.backend;
 const be = lanes.backend;
 
@@ -91,6 +95,7 @@ pub const Hip = struct {
 
     pub fn release(h: *Hip, lane: *Lane) void {
         h.clearImages(lane);
+        h.e.kv.close(lane.slot);
         h.taken[lane.slot] = false;
         if (lane.first_row) |row| h.gpa.free(row);
         h.gpa.destroy(lane);
@@ -101,6 +106,8 @@ pub const Hip = struct {
         if (ids.len == 0 or ids.len > h.e.window or s.max_new > h.e.window - ids.len) return error.PromptTooLong;
         if (s.images.len > 0 and h.tower == null) return error.MuseGlimmerTextOnly;
         const slot = std.mem.indexOfScalar(bool, h.taken, false) orelse return error.NoFreeLane;
+        try h.e.kv.open(slot, h.reserved(ids.len, s.max_new));
+        errdefer h.e.kv.close(slot);
         const lane = try h.gpa.create(Lane);
         errdefer h.gpa.destroy(lane);
         s.cached = 0;
@@ -117,6 +124,30 @@ pub const Hip = struct {
             return err;
         };
         return lane;
+    }
+
+    /// Positions a request leases global pages for: its prompt, its reply and one last verify forward's rows.
+    fn reserved(h: *const Hip, prompt: usize, max_new: usize) usize {
+        return @min(h.e.window, prompt + max_new + eng.round_rows);
+    }
+
+    /// The lane host's test before it admits a request beside running ones: a free slot and its pages.
+    pub fn admit(h: *Hip) api.Admit {
+        return .{ .ctx = h, .fits = admitFits, .refuse = admitRefuse };
+    }
+
+    fn admitFits(ctx: *anyopaque, prompt: u32, max_tokens: u32) bool {
+        const h = of(ctx);
+        if (prompt == 0 or @as(usize, prompt) + max_tokens > h.e.window) return true; // begin refuses it by name
+        if (std.mem.indexOfScalar(bool, h.taken, false) == null) return false;
+        return h.e.kv.fits(h.reserved(prompt, max_tokens));
+    }
+
+    fn admitRefuse(ctx: *anyopaque, prompt: u32, max_tokens: u32) ?[]const u8 {
+        const h = of(ctx);
+        if (prompt == 0 or @as(usize, prompt) + max_tokens > h.e.window) return null;
+        if (@import("kv.zig").pagesFor(h.reserved(prompt, max_tokens)) <= h.e.kv.total()) return null;
+        return past_pool;
     }
 
     /// The kept state into `slot`, where the pass starts (0: none or refused); a drafting stream re-runs its rows.

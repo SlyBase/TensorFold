@@ -34,6 +34,8 @@ pub const Offer = struct {
     on_thread: ?api.LaneHost.ThreadInit = null,
     /// The family's effective policy line when it runs other settings than the host's defaults.
     policy: ?[]const u8 = null,
+    /// A paged family's test before a request starts beside running ones (its free pages); null: a free lane is enough.
+    admit: ?api.Admit = null,
 };
 
 /// What the disk tier asks of a family: its states' image (also its store's `rows`), their form, a save and drop.
@@ -54,5 +56,5 @@ test "an empty offer is text only with the host's defaults" {
     try std.testing.expect(o.text_generation and o.embeddings == null and !o.decides and o.rerank == null and o.readouts == null and o.window == null);
     try std.testing.expect(o.vision == null and o.cache == null and o.cache_capacity == null and !o.warm_turns);
     try std.testing.expect(o.frame_key == null and o.thinking_budget == null and o.on_thread == null and o.policy == null);
-    try std.testing.expect(o.ocr == null and o.kept == null);
+    try std.testing.expect(o.ocr == null and o.kept == null and o.admit == null);
 }

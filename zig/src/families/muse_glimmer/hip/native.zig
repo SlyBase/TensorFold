@@ -83,9 +83,19 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
     // the drafter's config first: its weights and a stream's rings (widest chunk) stay out of the caches' room
     const dc: ?serve.draft_config.Config = if (o.drafter) |dd| serve.draft_config.Config.read(gpa, io, dd, mdraft.spec()) catch |err| return refuse(a, problem, "cannot load the drafter {s}: {s}", .{ dd, @errorName(err) }) else null;
     const spare: usize = if (o.drafter) |dd| mdraft.spareBytes(io, gpa, dd) catch |err| return refuse(a, problem, "cannot read the drafter {s}: {s}", .{ dd, @errorName(err) }) else 0;
-    const stream_spare: usize = if (dc) |x| mdraft.streamBytes(x.n_taps, want_chunk) + x.ringBytes() else 0;
-    const e = eng.Engine.load(gpa, io, dev, dir, .{ .window = o.window, .streams = o.streams, .chunk = want_chunk, .fixed = o.fixed, .narrow = !dev.policy.prefill_step_set, .cache_gib = o.cache_gib, .cache_slots = dev.policy.slots, .spare = spare, .stream_spare = stream_spare }) catch |err| return refuse(a, problem, "cannot load Muse Glimmer on HIP: {s}", .{@import("sys").optional_libraries.explain(err) orelse @errorName(err)});
+    const stream_spare: usize = if (dc) |x| mdraft.streamBytes(x.n_taps, eng.round_rows) + x.ringBytes() else 0;
+    const e = eng.Engine.open(gpa, io, dev, dir) catch |err| return refuse(a, problem, "cannot load Muse Glimmer on HIP: {s}", .{@import("sys").optional_libraries.explain(err) orelse @errorName(err)});
     errdefer e.deinit();
+    // the image tower loads before the pages: they take what the device has left
+    const tower: ?*vision.Tower = if (o.vision) |vo| blk: {
+        if (vo.max_images == 0 or vo.max_images > max_images or vo.image_tokens == 0)
+            return refuse(a, problem, "--vision: Muse Glimmer on HIP takes 1 to {d} images a request and a positive token budget", .{max_images});
+        break :blk vision.Tower.open(gpa, io, &e.driver, e.stream, dir, .@"packed") catch |err| return refuse(a, problem, "--vision: cannot load Muse Glimmer's image tower on HIP: {s}", .{explainVision(err) orelse @errorName(err)});
+    } else null;
+    errdefer if (tower) |t| t.deinit();
+    // two prompts' image rows at once beside the pages (Lane.vis), freed as each prefills
+    const image_rows: usize = if (o.vision) |vo| 2 * @as(usize, vo.image_tokens) * @import("muse_glimmer_config").hidden * 2 else 0;
+    e.size(.{ .window = o.window, .streams = o.streams, .chunk = want_chunk, .fixed = o.fixed, .narrow = !dev.policy.prefill_step_set, .cache_gib = o.cache_gib, .cache_slots = dev.policy.slots, .spare = spare + image_rows, .stream_spare = stream_spare }) catch |err| return refuse(a, problem, "cannot fit Muse Glimmer's caches on HIP: {s}", .{@errorName(err)});
     const taps: ?*mdraft.Taps = if (dc) |x| mdraft.Taps.init(gpa, io, e, dir, x.tapLayers()) catch |err| return refuse(a, problem, "cannot make the drafter's tap rings: {s}", .{@errorName(err)}) else null;
     errdefer if (taps) |t| t.deinit();
     if (taps) |t| e.taps = t.sink();
@@ -99,22 +109,22 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
     const own = try gpa.create(Owned);
     errdefer gpa.destroy(own);
     own.* = .{ .gpa = gpa, .e = e, .h = h, .taps = taps, .draft = d, .startup = "" };
-    if (o.vision) |vo| {
-        if (vo.max_images == 0 or vo.max_images > max_images or vo.image_tokens == 0)
-            return refuse(a, problem, "--vision: Muse Glimmer on HIP takes 1 to {d} images a request and a positive token budget", .{max_images});
-        const t = vision.Tower.open(gpa, io, &e.driver, e.stream, dir, .@"packed") catch |err| return refuse(a, problem, "--vision: cannot load Muse Glimmer's image tower on HIP: {s}", .{explainVision(err) orelse @errorName(err)});
+    if (tower) |t| {
         own.tower = t;
-        own.offer = vision.Offer.init(t, io, .{ .image_tokens = vo.image_tokens, .max_images = vo.max_images });
+        own.offer = vision.Offer.init(t, io, .{ .image_tokens = o.vision.?.image_tokens, .max_images = o.vision.?.max_images });
         h.tower = t;
     }
-    errdefer if (own.tower) |t| t.deinit();
-    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}, {d:.2} GiB cache each; prompt chunks of {d} rows; prompt cache {d:.2} GiB{s}{s}", .{
+    const plan = e.kv.plan;
+    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}; KV pool {d} pages of 64 positions ({d} positions, {d:.2} GiB) shared by every stream, sliding rings {d:.2} GiB each; prompt chunks of {d} rows; prompt cache {d:.2} GiB{s}{s}", .{
         hip.kernels.arch,
         dev.index,
         @as(f64, @floatFromInt(e.w.bytes)) / (1 << 30),
         e.streams(),
         e.window,
-        @as(f64, @floatFromInt(e.kv.plan.streamBytes())) / (1 << 30),
+        plan.pages,
+        @as(usize, plan.pages) * 64,
+        @as(f64, @floatFromInt(plan.poolBytes())) / (1 << 30),
+        @as(f64, @floatFromInt(plan.streamBytes())) / (1 << 30),
         e.chunk,
         @as(f64, @floatFromInt(e.cache_bytes)) / (1 << 30),
         if (own.tower != null) "; image tower (packed MXFP8/NVFP4)" else "",
@@ -136,6 +146,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
         .cache = if (e.cache_bytes > 0) &h.store else null,
         .kept = if (e.cache_bytes > 0) h.kept() else null,
         .cache_capacity = .{ .budget_bytes = e.cache_bytes, .minimum_state_bytes = @import("snap.zig").bytes(1) },
+        .admit = h.admit(),
     }, .drafter = drafter };
 }
 

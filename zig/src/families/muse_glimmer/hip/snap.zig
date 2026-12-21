@@ -6,9 +6,8 @@ const kv = @import("kv.zig");
 
 const attn = hip.mg_attention;
 
-/// Bytes of one KV head's K or V page: a pool is four such planes (K head 0, K head 1, V head 0, V head 1).
-pub const plane_page: usize = attn.page_elems * 2;
-pub const planes = 2 * attn.kv_heads;
+pub const plane_page = kv.plane_page;
+pub const planes = kv.planes;
 
 /// The page indices (position / 64) a cut at `at` keeps in a layer of `kind`: [first, first + n).
 pub const Span = struct { first: usize, n: usize };
@@ -68,20 +67,38 @@ pub const Copy = struct { layer: usize, pool: u64, off: usize, len: usize };
 /// Every copy between `k`'s slot `slot` and a state at `at`, in the state's byte order, through `f(ctx, copy)`.
 pub fn each(k: *const kv.Kv, slot: usize, at: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), Copy) anyerror!void) !void {
     var off: usize = 0;
-    var buf: [most_runs]Run = undefined;
-    var full_buf: [256]Run = undefined;
     for (0..c.layers) |li| {
         const kind = kv.kindOf(li);
-        const n = span(kind, at).n;
-        if (n == 0) continue;
-        const list = try runs(kind, k.pages(kind, slot), at, if (kind == .ring) &buf else &full_buf);
+        const row = k.pages(kind, slot);
+        const s = span(kind, at);
+        if (s.n == 0) continue;
+        if (s.n > row.len) return if (kind == .full) error.PastPages else error.RingTooShort;
         const count: u64 = k.plan.count(kind);
         for (0..planes) |p| {
             const plane = @as(u64, p) * count * plane_page;
-            for (list) |r| try f(ctx, .{ .layer = li, .pool = plane + @as(u64, r.page) * plane_page, .off = off + r.index * plane_page, .len = r.count * plane_page });
-            off += n * plane_page;
+            var i: usize = 0;
+            while (i < s.n) {
+                const r = runAt(kind, row, s, i);
+                try f(ctx, .{ .layer = li, .pool = plane + @as(u64, r.page) * plane_page, .off = off + r.index * plane_page, .len = r.count * plane_page });
+                i += r.count;
+            }
+            off += s.n * plane_page;
         }
     }
+}
+
+/// The run of consecutive pool pages that starts at the span's page `i`.
+fn runAt(kind: kv.Kind, row: []const u32, s: Span, i: usize) Run {
+    const at = struct {
+        fn f(k: kv.Kind, r: []const u32, sp: Span, j: usize) u32 {
+            const q = sp.first + j;
+            return r[if (k == .ring) q % r.len else q];
+        }
+    }.f;
+    const page = at(kind, row, s, i);
+    var n: usize = 1;
+    while (i + n < s.n and at(kind, row, s, i + n) == page + n) n += 1;
+    return .{ .index = i, .page = page, .count = n };
 }
 
 const Device = struct { buf: hip.DeviceBuffer, way: Way, stream: hip.Stream, pools: *const kv.Kv };
@@ -136,9 +153,12 @@ test "muse_glimmer hip snap: sliding layers keep the pages of the 2047 positions
 }
 
 test "muse_glimmer hip snap: a restore into another stream maps each page by its position" {
-    const p = kv.Plan.of(8192, 256, 2);
-    var words: [2 * (37 + 128)]u32 = undefined;
+    const p = kv.Plan.of(8192, 256, 256, 2, 300);
+    var words: [2 * (37 + 128) + 37]u32 = undefined;
     kv.fillTables(p, &words);
+    for (0..2) |s| for (words[p.rowAt(.full, s)..][0..p.full], 0..) |*w, i| {
+        w.* = @intCast(s * p.full + i);
+    };
     var a: [64]Run = undefined;
     var b: [64]Run = undefined;
     for ([_]usize{ 1, 63, 64, 65, 2047, 2048, 2049, 3000, 4095, 5000 }) |at| {
@@ -174,10 +194,18 @@ const Tally = struct {
 };
 
 test "muse_glimmer hip snap: the copies fill a state's bytes in order, over every layer" {
-    const p = kv.Plan.of(8192, 256, 2);
-    var words: [2 * (37 + 128)]u32 = undefined;
+    const a = testing.allocator;
+    const p = kv.Plan.of(8192, 256, 256, 2, 300);
+    var words: [2 * (37 + 128) + 37]u32 = undefined;
     kv.fillTables(p, &words);
-    const k: kv.Kv = .{ .plan = p, .pools = undefined, .tables = undefined, .owned = &words };
+    var leases: [2]@import("core").kv_pool.Lease = .{ .{}, .{} };
+    defer for (&leases) |*l| l.ids.deinit(a);
+    // slot 1's global pages are scattered: every other id, so each page is its own run
+    for (0..p.full) |i| {
+        try leases[0].ids.append(a, @intCast(i));
+        try leases[1].ids.append(a, @intCast(2 * i + 1));
+    }
+    const k: kv.Kv = .{ .plan = p, .pools = undefined, .tables = undefined, .owned = &words, .book = undefined, .leases = &leases };
     for ([_]usize{ 1, 64, 2047, 2049, 5000, 8192 }) |at| for (0..2) |slot| {
         var end: usize = 0;
         try each(&k, slot, at, Tally{ .end = &end }, Tally.add);

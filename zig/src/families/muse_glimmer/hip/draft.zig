@@ -10,7 +10,7 @@ const eng = @import("engine.zig");
 const quant = core.quant;
 const dcfg = serve.draft_config;
 
-/// A tap ring's rows: the drafter's window and a prompt chunk past it, as the engine's sliding rings.
+/// A tap ring's rows: the drafter's window and the rows of one forward past it (a prompt chunk keeps its last ones).
 pub fn ringRows(chunk: usize) usize {
     return dcfg.tap_window + chunk;
 }
@@ -58,7 +58,7 @@ pub const Taps = struct {
         if (layers.len == 0 or layers.len > dcfg.max_layers) return error.BadTaps;
         const t = try gpa.create(Taps);
         errdefer gpa.destroy(t);
-        t.* = .{ .gpa = gpa, .e = e, .spec = .{ .n = layers.len, .rows = ringRows(e.chunk) }, .rings = &.{}, .embed = undefined, .head = undefined };
+        t.* = .{ .gpa = gpa, .e = e, .spec = .{ .n = layers.len, .rows = ringRows(eng.round_rows) }, .rings = &.{}, .embed = undefined, .head = undefined };
         errdefer t.freeBuffers();
         for (layers, 0..) |l, i| {
             if (l >= c.layers) return error.BadTaps;
@@ -139,8 +139,10 @@ pub const Taps = struct {
         const o = t.e.drawOps();
         var at: usize = 0;
         for (segments) |s| {
-            const x: hip.ops.Tensor = .{ .ptr = h + at * c.hidden * 2, .kind = .bf16 };
-            try hip.plan_ops.tapRows(o, x, t.rings[s.slot].base(), s.tokens.len, c.hidden, index, t.spec.n, t.spec.rows, s.p0);
+            // a prompt chunk wider than the ring writes only the rows the ring keeps, so no two rows share one
+            const skip = s.tokens.len -| t.spec.rows;
+            const x: hip.ops.Tensor = .{ .ptr = h + (at + skip) * c.hidden * 2, .kind = .bf16 };
+            try hip.plan_ops.tapRows(o, x, t.rings[s.slot].base(), s.tokens.len - skip, c.hidden, index, t.spec.n, t.spec.rows, s.p0 + skip);
             at += s.tokens.len;
         }
     }
@@ -234,11 +236,15 @@ pub fn measureShared(r: anytype, widest: usize, streams: usize, out: *serve.cost
 
 /// Lone verify windows to `widest` rows and shared rounds over the engine's slots, timed into `out`.
 pub fn measure(e: *eng.Engine, widest: usize, out: *serve.costs.Costs) !void {
+    const slots = @min(e.streams(), serve.draft.max_streams);
+    var opened: usize = 0;
+    defer for (0..opened) |i| e.kv.close(i);
+    while (opened < slots) : (opened += 1) try e.kv.open(opened, eng.round_rows);
     var r: Rig = .{ .e = e };
     // the card idles at low clocks after the load: widest-row rounds first, so the first window timed reads steady
     const t0 = std.Io.Clock.awake.now(e.io).toNanoseconds();
     while (std.Io.Clock.awake.now(e.io).toNanoseconds() - t0 < warm_ms * std.time.ns_per_ms) _ = try r.time(&.{widest});
-    try measureShared(&r, widest, e.streams(), out);
+    try measureShared(&r, widest, slots, out);
 }
 
 /// The timed costs as the lane core reads them: lone windows guard plain decode, shared rounds price shared drafts.
@@ -303,7 +309,7 @@ test "muse_glimmer hip draft: shared cost anchors span 2..256 rows across 16 str
 
 test "muse_glimmer hip draft: a long prompt's absorb asks only the drafter's reach, which the ring holds" {
     var t: Taps = undefined;
-    t.spec = .{ .n = 2, .rows = ringRows(1024) };
+    t.spec = .{ .n = 2, .rows = ringRows(eng.round_rows) };
     t.spec.layers[0..2].* = .{ 1, 13 };
     var ring: [1]hip.DeviceBuffer = undefined;
     ring[0] = .{ .r = undefined, .ptr = @ptrFromInt(0x4000), .len = 1 };

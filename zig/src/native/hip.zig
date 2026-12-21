@@ -303,7 +303,6 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
     const wrapped = try hip_drafter.attach(a, gpa, loaded, o, problem) orelse return null;
     errdefer hip_drafter.release(gpa, wrapped.drafted);
     const offer = fam.offerOf(loaded);
-    const text = fam.generates(offer);
     if (fam.textOnly(o, offer))
         std.debug.print("[tensorfold] --vision: the HIP engine has no image tower for {s}; serving text only, and image requests are refused\n", .{o.model_type});
     const h = try gpa.create(Host);
@@ -328,8 +327,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
         .policy = offer.policy orelse h.policy_line,
         .startup = loaded.startup,
         .draft_sources = hip_drafter.draftSources(o, wrapped.drafted),
-        .structures = text and loaded.backend.vtable.first_masked != null,
-        .text_generation = text,
+        .structures = fam.generates(offer) and loaded.backend.vtable.first_masked != null,
+        .text_generation = fam.generates(offer),
         .embeddings = offer.embeddings,
         .decides = offer.decides,
         .rerank = offer.rerank,
@@ -342,6 +341,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
         .prompt_cache_capacity = offer.cache_capacity,
         .warm_turns = offer.warm_turns,
         .thinking_budget = offer.thinking_budget orelse true,
+        .admit = offer.admit,
     });
     h.host.cache = try @import("hip_disk.zig").attached(a, io, o, offer, loaded.backend);
     h.host.frame_key = offer.frame_key;

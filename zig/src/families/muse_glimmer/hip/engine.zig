@@ -6,6 +6,10 @@ const c = @import("muse_glimmer_config");
 const ops = @import("ops.zig");
 const wts = @import("weights.zig");
 pub const kv = @import("kv.zig");
+const plan = @import("plan.zig");
+const Scratch = plan.Scratch;
+const Round = plan.Round;
+const Part = plan.Part;
 
 const Allocator = std.mem.Allocator;
 const DeviceBuffer = hip.DeviceBuffer;
@@ -43,92 +47,6 @@ pub const TapSink = struct {
     takePlan: ?*const fn (ctx: *anyopaque, layer: u32, h: u64, pos: u64, slot: u64, rows: usize, stream: hip.Stream) anyerror!void = null,
 };
 
-/// Scratch buffers, one allocation, sized to `chunk` rows and the attention partials of a round at `window`.
-const Scratch = struct {
-    buffer: DeviceBuffer,
-    h: u64,
-    x: u64,
-    o: u64,
-    q: u64,
-    g: u64,
-    qn: u64,
-    att: u64,
-    k: u64,
-    v: u64,
-    act: u64,
-    part_o: u64,
-    part_ml: u64,
-    logits: u64,
-    ids: u64,
-    pos: u64,
-    slot: u64,
-    meta: u64,
-    groups: u64,
-
-    fn bytes(chunk: usize, window: usize) usize {
-        return plan(chunk, window, null) catch unreachable;
-    }
-
-    /// The chunk stride of the partials: the most chunks a row splits into on either layer kind.
-    fn chunks(window: usize) usize {
-        return @max(kv.mostChunks(window, .ring), kv.mostChunks(window, .full));
-    }
-
-    fn plan(chunk: usize, window: usize, out: ?*Scratch) !usize {
-        var at: usize = 0;
-        const Take = struct {
-            fn f(cursor: *usize, n: usize) usize {
-                const here = std.mem.alignForward(usize, cursor.*, 256);
-                cursor.* = here + n;
-                return here;
-            }
-        };
-        const r = chunk;
-        const offs = [_]usize{
-            Take.f(&at, r * c.hidden * 2),
-            Take.f(&at, r * c.hidden * 2),
-            Take.f(&at, r * c.hidden * 2),
-            Take.f(&at, r * c.q_width * 2),
-            Take.f(&at, r * c.q_width * 2),
-            Take.f(&at, r * c.q_width * 2),
-            Take.f(&at, r * c.q_width * 2),
-            Take.f(&at, r * c.kv_width * 2),
-            Take.f(&at, r * c.kv_width * 2),
-            Take.f(&at, r * c.intermediate * 2),
-            Take.f(&at, attn.partOBytes(round_rows, chunks(window))),
-            Take.f(&at, attn.partMlBytes(round_rows, chunks(window))),
-            Take.f(&at, round_rows * c.vocab * 2),
-            Take.f(&at, r * 4),
-            Take.f(&at, r * 4),
-            Take.f(&at, r * 4),
-            Take.f(&at, r * @sizeOf(attn.RowMeta)),
-            Take.f(&at, round_rows * @sizeOf(attn.Group)),
-        };
-        if (out) |s| {
-            const b = s.buffer.base();
-            s.h = b + offs[0];
-            s.x = b + offs[1];
-            s.o = b + offs[2];
-            s.q = b + offs[3];
-            s.g = b + offs[4];
-            s.qn = b + offs[5];
-            s.att = b + offs[6];
-            s.k = b + offs[7];
-            s.v = b + offs[8];
-            s.act = b + offs[9];
-            s.part_o = b + offs[10];
-            s.part_ml = b + offs[11];
-            s.logits = b + offs[12];
-            s.ids = b + offs[13];
-            s.pos = b + offs[14];
-            s.slot = b + offs[15];
-            s.meta = b + offs[16];
-            s.groups = b + offs[17];
-        }
-        return at;
-    }
-};
-
 pub const Engine = struct {
     gpa: Allocator,
     io: std.Io,
@@ -146,6 +64,8 @@ pub const Engine = struct {
     scratch: Scratch,
     meta: hip.HostBuffer,
     kv: kv.Kv,
+    /// Whether `size` has made the scratch, the metadata buffer and the pages.
+    sized: bool = false,
     /// The round's verify groups and, per layer kind, its partials' chunk stride and verify blocks.
     round: Round = .{},
     graphs: Graphs,
@@ -157,17 +77,28 @@ pub const Engine = struct {
     cache_bytes: usize = 0,
     cache_slots: usize = 0,
 
-    /// `cache_gib`: --prompt-cache-gib (null: up to 1 GiB the streams leave); `spare`, `stream_spare`: drafter bytes.
+    /// `cache_gib`: --prompt-cache-gib (null: at most 1 GiB past the rings); `spare`, `stream_spare`: drafter bytes.
     pub const Options = struct { window: usize, streams: usize, chunk: usize = default_chunk, fixed: bool = false, narrow: bool = false, cache_gib: ?f64 = null, cache_slots: usize = 0, spare: usize = 0, stream_spare: usize = 0 };
 
+    /// `open` then `size`: the weights, then the pages in what the device has left.
     pub fn load(a: Allocator, io: std.Io, dev: hip.Device, dir: []const u8, o: Options) !*Engine {
-        if (o.window == 0 or o.streams == 0 or o.chunk < round_rows) return error.Invalid;
+        const e = try open(a, io, dev, dir);
+        errdefer e.deinit();
+        try e.size(o);
+        return e;
+    }
+
+    /// The device, kernels and weights; no pages until `size` (what else the device holds loads in between).
+    pub fn open(a: Allocator, io: std.Io, dev: hip.Device, dir: []const u8) !*Engine {
         const e = try a.create(Engine);
         errdefer a.destroy(e);
         e.gpa = a;
         e.io = io;
-        e.chunk = o.chunk;
-        e.window = o.window;
+        e.chunk = 0;
+        e.window = 0;
+        e.sized = false;
+        e.cache_bytes = 0;
+        e.cache_slots = 0;
         e.taps = null;
         e.graphs = Graphs.init(a);
         errdefer e.graphs.deinit();
@@ -196,25 +127,37 @@ pub const Engine = struct {
         errdefer e.arena.deinit();
         e.drawer = try serve.draw.Drawer.init(a, &e.driver, .bf16, c.vocab, round_rows);
         errdefer e.drawer.deinit();
+        e.round = .{};
+        return e;
+    }
+
+    /// The scratch, a ring a stream, the wide ring and the prompt cache, then every byte left as shared global pages.
+    pub fn size(e: *Engine, o: Options) !void {
+        if (e.sized) return error.Invalid;
+        if (o.window == 0 or o.streams == 0 or o.chunk < round_rows) return error.Invalid;
+        try e.ctx.makeCurrent();
         const free = (try e.ctx.memInfo()).free -| reserve -| o.spare;
         const asked = try cacheAsked(o.cache_gib);
         if (asked) |b| if (b >= free) return error.MuseGlimmerPromptCacheDoesNotFit;
         const room = free - (asked orelse 0);
-        const chunk = pickChunk(room, o.window, o.streams, o.chunk, o.narrow, o.stream_spare);
-        e.chunk = chunk;
-        const fit = fitStreams(room, o.window, o.streams, chunk, o.stream_spare);
+        const chunk = plan.pickChunk(room, o.window, o.streams, o.chunk, o.narrow, o.stream_spare);
+        const fit = plan.fitStreams(room, o.window, o.streams, chunk, o.stream_spare);
         if (fit == 0 or (o.fixed and fit != o.streams)) return error.MuseGlimmerCachesDoNotFit;
+        const left = room - plan.fixedBytes(o.window, fit, chunk, o.stream_spare);
+        const least = plan.minPages(chunk) * kv.fullPageBytes();
+        const cache = asked orelse @min(default_cache, left - least);
+        const pages = @min((left - cache) / kv.fullPageBytes(), fit * kv.pagesFor(o.window), plan.max_pages);
+        e.chunk = chunk;
+        e.window = o.window;
         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
         errdefer e.scratch.buffer.free();
         _ = try Scratch.plan(chunk, o.window, &e.scratch);
         e.meta = try hip.HostBuffer.alloc(&e.driver, metaBytes(chunk));
         errdefer e.meta.free();
-        const per = kv.Plan.of(o.window, chunk, 1).streamBytes() + o.stream_spare;
-        e.cache_bytes = asked orelse @min(default_cache, room -| Scratch.bytes(chunk, o.window) -| fit * per);
+        e.cache_bytes = cache;
         e.cache_slots = o.cache_slots;
-        e.kv = try kv.Kv.init(a, &e.driver, kv.Plan.of(o.window, chunk, fit));
-        e.round = .{};
-        return e;
+        e.kv = try kv.Kv.init(e.gpa, &e.driver, kv.Plan.of(o.window, chunk, round_rows, fit, pages));
+        e.sized = true;
     }
 
     pub fn deinit(e: *Engine) void {
@@ -224,9 +167,11 @@ pub const Engine = struct {
             std.log.info("muse_glimmer HIP graphs: captured={d} replayed={d} rounds={d}", .{ e.graphs.captured, e.graphs.replayed, e.graphs.rounds });
         }
         e.graphs.deinit();
-        e.kv.deinit(e.gpa);
-        e.meta.free();
-        e.scratch.buffer.free();
+        if (e.sized) {
+            e.kv.deinit(e.gpa);
+            e.meta.free();
+            e.scratch.buffer.free();
+        }
         e.drawer.deinit();
         e.arena.deinit();
         e.pre_mod.unload();
@@ -277,7 +222,7 @@ pub const Engine = struct {
                 m.ids[at + i] = @intCast(t);
                 m.pos[at + i] = @intCast(s.p0 + i);
                 m.slot[at + i] = @intCast(s.slot);
-                m.rows[at + i] = .{ .pos = @intCast(s.p0 + i), .seq = @intCast(s.slot) };
+                m.rows[at + i] = .{ .pos = @intCast(s.p0 + i), .seq = if (prompt) 0 else @intCast(s.slot) };
             }
             at += s.tokens.len;
         }
@@ -289,20 +234,18 @@ pub const Engine = struct {
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.meta), h + e.chunk * 12, rows * 8, e.stream.handle));
         if (prompt) return;
         const n = try attn.buildGroups(m.rows[0..rows], m.groups);
+        e.round = .{ .groups = @intCast(n), .verify = n < rows };
+        e.round.chunks, e.round.supers = plan.plans(m.rows[0..rows]);
+        e.round.split = rows * @max(e.round.chunks[0], e.round.chunks[1]) > Scratch.units(e.window);
+        if (e.round.split) e.round.subs = try plan.splitRound(m.rows[0..rows], m.groups[0..n], Scratch.units(e.window), &e.round.parts);
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.groups), h + e.chunk * 20, n * 8, e.stream.handle));
-        e.round.groups = @intCast(n);
-        e.round.verify = n < rows;
-        inline for (.{ kv.Kind.ring, kv.Kind.full }, 0..) |kind, i| {
-            e.round.chunks[i] = attn.maxChunks(m.rows[0..rows], kv.windowOf(kind));
-            e.round.supers[i] = attn.verifySupers(m.rows[0..rows], kv.windowOf(kind));
-        }
     }
 
-    /// QK norms and RoPE: q into `qn`, k and v into layer `li`'s bf16 pages in attention's fragment order.
-    fn qkKv(e: *Engine, li: usize, inv: u64, rows: usize) !void {
+    /// QK norms and RoPE into `qn` and layer `li`'s pages; a prompt chunk (`at`: its stream) into the wide ring.
+    fn qkKv(e: *Engine, li: usize, inv: u64, rows: usize, at: ?usize) !void {
         const d = e.scratch;
         const kind = kv.kindOf(li);
-        const pool = e.kv.pool(li);
+        const pool = e.kv.pool(li, at != null);
         const cfg = &e.w.config;
         try e.ops.qkKv(e.stream, .{
             .q = d.q,
@@ -311,40 +254,44 @@ pub const Engine = struct {
             .meta = d.meta,
             .inv = inv,
             .q_out = d.qn,
-            .tables = e.kv.table(kind),
+            .tables = if (at) |slot| e.kv.promptRow(kind, slot) else e.kv.table(kind),
             .kpool = pool.k,
             .vpool = pool.v,
             .qk_scale = cfg.qk_scale_factor,
             .eps = cfg.rms_norm_eps,
-            .table_ld = @intCast(e.kv.plan.ld(kind)),
+            .table_ld = @intCast(if (at != null and kind == .ring) e.kv.plan.wide else e.kv.plan.ld(kind)),
             .wrap = @intCast(pool.wrap),
             .count = pool.count,
         }, rows);
     }
 
-    /// Prefill or decode/verify and merge over the pages (writing K/V first only for non-bf16 caches).
+    /// Prefill (a prompt chunk, in the wide ring) or decode/verify and merge over the pages qkKv filled.
     fn attend(e: *Engine, li: usize, segments: []const Segment, rows: usize, prompt: bool) !void {
         const d = e.scratch;
         const s = e.stream.handle;
         const kind = kv.kindOf(li);
-        const pool = e.kv.pool(li);
+        const pool = e.kv.pool(li, prompt);
         const table = e.kv.table(kind);
         const ld = e.kv.plan.ld(kind);
         const window = kv.windowOf(kind);
         const rows32: u32 = @intCast(rows);
-        if (pool.cache != .bf16) try attn.kvWrite(&e.launcher, pool, .{ .k = d.k, .v = d.v, .meta = d.meta, .tables = table, .table_ld = ld, .rows = rows32 }, s);
         if (prompt) {
             const seg = segments[0];
-            const row = table + seg.slot * ld * 4;
+            const row = e.kv.promptRow(kind, seg.slot);
             const chunk: attn.Chunk = .{ .q = d.qn, .gate = d.g, .out = d.att, .table = row, .rows = rows32, .p0 = @intCast(seg.p0), .window = window };
             return attn.prefill(&e.launcher, pool, chunk, softmax_scale, s);
         }
         const k = @backingInt(kind);
-        const r: attn.Rows = .{ .q = d.qn, .meta = d.meta, .tables = table, .table_ld = ld, .rows = rows32, .window = window, .max_chunks = e.round.chunks[k], .part_o = d.part_o, .part_ml = d.part_ml };
-        if (e.round.verify) {
-            try attn.verify(&e.launcher, pool, r, d.groups, e.round.groups, e.round.supers[k], softmax_scale, s);
-        } else try attn.decode(&e.launcher, pool, r, softmax_scale, s);
-        try attn.merge(&e.launcher, r, .{ .gate = d.g, .out = d.att }, s);
+        const whole: Part = .{ .r0 = 0, .r1 = rows32, .g0 = 0, .g1 = e.round.groups, .chunks = e.round.chunks, .supers = e.round.supers };
+        // a round past the partials' rows times chunks runs as row parts, whole verify groups each, one after another
+        for (if (e.round.split) e.round.parts[0..e.round.subs] else (&whole)[0..1]) |p| {
+            const q = @as(u64, p.r0) * c.q_width * 2;
+            const r: attn.Rows = .{ .q = d.qn + q, .meta = d.meta + @as(u64, p.r0) * 8, .tables = table, .table_ld = ld, .rows = p.r1 - p.r0, .window = window, .max_chunks = p.chunks[k], .part_o = d.part_o, .part_ml = d.part_ml };
+            if (p.g1 - p.g0 < p.r1 - p.r0) {
+                try attn.verify(&e.launcher, pool, r, d.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, p.supers[k], softmax_scale, s);
+            } else try attn.decode(&e.launcher, pool, r, softmax_scale, s);
+            try attn.merge(&e.launcher, r, .{ .gate = d.g + q, .out = d.att + q }, s);
+        }
     }
 
     /// Checks the segments: distinct slots, positions inside the window, tokens in the vocabulary, rows in range.
@@ -353,6 +300,7 @@ pub const Engine = struct {
         var rows: usize = 0;
         for (segments, 0..) |s, i| {
             if (s.tokens.len == 0 or s.slot >= e.streams() or s.p0 + s.tokens.len > e.window) return error.Invalid;
+            if (s.p0 + s.tokens.len > e.kv.covered(s.slot)) return error.PastLease;
             for (segments[0..i]) |prev| if (prev.slot == s.slot) return error.Invalid;
             for (s.tokens) |t| if (t >= c.vocab) return error.InvalidMuseGlimmerToken;
             rows += s.tokens.len;
@@ -402,9 +350,7 @@ pub const Engine = struct {
         for (e.w.layers, 0..) |l, li| {
             try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16, prompt);
             const inv = if (l.sliding) e.w.inv else 0;
-            if (e.kv.pool(li).cache == .bf16) {
-                try e.qkKv(li, inv, rows);
-            } else try e.ops.qk(s, d.q, d.k, d.pos, inv, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, d.k, rows);
+            try e.qkKv(li, inv, rows, if (prompt) segments[0].slot else null);
             try e.attend(li, segments, rows, prompt);
             try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt);
             try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, prompt);
@@ -430,7 +376,7 @@ pub const Engine = struct {
         const rows = try e.validate(segments, prompt);
         if (heads > rows or heads > round_rows) return error.Invalid;
         try e.uploadMeta(segments, rows, prompt);
-        const can_graph = !prompt and e.graphs_on and !hasSplice(segments) and (e.taps == null or e.taps.?.takePlan != null);
+        const can_graph = !prompt and !e.round.split and e.graphs_on and !hasSplice(segments) and (e.taps == null or e.taps.?.takePlan != null);
         if (can_graph) {
             const entry = try e.graphs.find(e.graphKey(rows, heads));
             e.graphs.rounds += 1;
@@ -452,7 +398,14 @@ pub const Engine = struct {
                 },
                 .failed => try e.forwardBody(segments, rows, false, heads),
             }
-        } else try e.forwardBody(segments, rows, prompt, heads);
+        } else if (prompt) {
+            // a prompt chunk's sliding layers run in the wide ring: the window before it in, the one it ends on back
+            const seg = segments[0];
+            try e.kv.stage(e.stream, seg.slot, seg.p0);
+            errdefer e.kv.wide_slot = null;
+            try e.forwardBody(segments, rows, true, heads);
+            try e.kv.unstage(e.stream, seg.slot, seg.p0 + rows);
+        } else try e.forwardBody(segments, rows, false, heads);
         return if (heads == 0) null else e.scratch.logits;
     }
 };
@@ -467,8 +420,6 @@ pub fn cacheAsked(gib: ?f64) !?usize {
     return @intFromFloat(g * (1 << 30));
 }
 
-/// A verify or decode round's plan: its verify groups and, per layer kind (ring, full), the chunk stride and blocks.
-const Round = struct { groups: u32 = 0, verify: bool = false, chunks: [2]u32 = .{ 1, 1 }, supers: [2]u32 = .{ 2, 2 } };
 const GraphKey = struct { rows: u16, heads: u16, groups: u16, verify: bool, chunks: [2]u16, supers: [2]u16, taps: bool };
 const Graphs = hip.graph_cache.Cache(GraphKey, void);
 
@@ -510,12 +461,6 @@ test "muse_glimmer hip: the prompt cache budget is finite and nonnegative" {
     for ([_]f64{ -1, std.math.nan(f64), std.math.inf(f64), 1 << 32 }) |g| try std.testing.expectError(error.BadCacheBudget, cacheAsked(g));
 }
 
-test "muse_glimmer hip: scratch planning grows with the chunk" {
-    try std.testing.expect(Scratch.bytes(4096, 32768) > Scratch.bytes(2048, 32768));
-    try std.testing.expect(Scratch.bytes(32, 32768) < Scratch.bytes(2048, 32768));
-    try std.testing.expect(Scratch.bytes(2048, 1 << 20) > Scratch.bytes(2048, 32768));
-}
-
 /// The prompt GEMM's launch over the projections' records: contiguous segments, or SwiGLU's gate and up pair.
 fn gemmArgs(x: u64, parts: []const hip.nvfp4_wmma.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !pre.Args {
     if (epi == .f32 or parts.len == 0 or parts.len > 4) return error.Invalid;
@@ -546,37 +491,4 @@ test "prompt GEMM args pack projections as contiguous segments and SwiGLU as a p
     const gu = [_]P{ .{ .pack = 16, .out = 32, .global = 1, .n = 19968, .ldo = 19968 }, .{ .pack = 48, .out = 32, .global = 2, .n = 19968, .ldo = 19968 } };
     try pre.validate(try gemmArgs(256, &gu, 6656, 300, .swiglu), .{ .pair = true });
     try std.testing.expectError(error.Invalid, gemmArgs(256, &gu, 6656, 300, .f32));
-}
-
-/// Streams that fit in `free` past `chunk`'s scratch, each its ring pages plus `spare`, at most `streams`.
-fn fitStreams(free: usize, window: usize, streams: usize, chunk: usize, spare: usize) usize {
-    const room = free -| Scratch.bytes(chunk, window);
-    return @min(streams, room / (kv.Plan.of(window, chunk, 1).streamBytes() + spare));
-}
-
-/// Largest prompt chunk (halving down to 1024 when `narrow`) that does not sacrifice admitted streams.
-pub fn pickChunk(free: usize, window: usize, streams: usize, want: usize, narrow: bool, spare: usize) usize {
-    var chunk = want;
-    if (!narrow) return chunk;
-    while (chunk > 1024 and chunk % 2 == 0) {
-        const next = chunk / 2;
-        if (fitStreams(free, window, streams, next, spare) > fitStreams(free, window, streams, chunk, spare)) chunk = next else break;
-    }
-    return chunk;
-}
-
-test "muse_glimmer hip engine: pickChunk keeps 4096 when streams fit and narrows only to admit more" {
-    const window: usize = 131072;
-    const s4 = Scratch.bytes(4096, window);
-    const b4 = kv.Plan.of(window, 4096, 1).streamBytes();
-    const s2 = Scratch.bytes(2048, window);
-    const b2 = kv.Plan.of(window, 2048, 1).streamBytes();
-    // plenty of VRAM for 4 streams at 4096: stays 4096
-    try std.testing.expectEqual(@as(usize, 4096), pickChunk(s4 + 4 * b4, window, 4, 4096, true, 0));
-    // tight VRAM where 2048 admits 2 streams and 4096 admits only 1: narrows to 2048
-    const tight = s2 + 2 * b2;
-    try std.testing.expect(fitStreams(tight, window, 4, 4096, 0) < fitStreams(tight, window, 4, 2048, 0));
-    try std.testing.expectEqual(@as(usize, 2048), pickChunk(tight, window, 4, 4096, true, 0));
-    // explicit chunk (narrow = false) is never narrowed
-    try std.testing.expectEqual(@as(usize, 4096), pickChunk(tight, window, 4, 4096, false, 0));
 }
