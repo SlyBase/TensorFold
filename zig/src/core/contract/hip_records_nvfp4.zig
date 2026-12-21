@@ -111,7 +111,7 @@ pub const wmma_records = [_]Record{
             .{ .vgprs = 0, .served = false },
             .{ .vgprs = 0, .served = false },
             .{ .vgprs = 0, .served = false },
-            .{ .vgprs = 102, .sgprs = 26, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 106, .sgprs = 26, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
         },
     },
     .{
@@ -129,7 +129,7 @@ pub const wmma_records = [_]Record{
             .{ .vgprs = 0, .served = false },
             .{ .vgprs = 0, .served = false },
             .{ .vgprs = 0, .served = false },
-            .{ .vgprs = 150, .sgprs = 29, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
+            .{ .vgprs = 154, .sgprs = 29, .lds = 32768, .private = 0, .bound = 256, .wave = 32 },
         },
     },
     .{
