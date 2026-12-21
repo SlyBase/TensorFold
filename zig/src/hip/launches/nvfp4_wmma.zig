@@ -112,13 +112,15 @@ pub const Kernels = struct {
         const kind = choose(m, epi, tiles);
         var la: hl.Args = .{};
         try la.add(a);
-        // r16 and DTVB1 kernels run 4 waves (128 threads); r32 and r32_pair run 8 waves (256 threads)
-        const w: u32 = if (kind == .r32 or kind == .r32_pair) waves else r16_waves;
+        // r16 runs 4 waves (128 threads); r32, r32_pair and DTVB1 wide kernels run 8 waves (256 threads)
+        const w: u32 = if (kind == .r16) r16_waves else waves;
         const grid: u32 = switch (kind) {
             .r16, .r32 => ceilDiv(tiles, if (epi == .swiglu) w / 2 else w),
             .r32_pair => ceilDiv(tiles, waves),
-            .d64, .d64_pair => ceilDiv(tiles, r16_waves) * ceilDiv(@intCast(m), 64),
-            .d128, .d128_pair => ceilDiv(tiles, r16_waves) * ceilDiv(@intCast(m), 128),
+            .d64 => ceilDiv(tiles, waves) * ceilDiv(@intCast(m), 64),
+            .d64_pair => ceilDiv(tiles, r16_waves) * ceilDiv(@intCast(m), 64),
+            .d128 => ceilDiv(tiles, waves) * ceilDiv(@intCast(m), 128),
+            .d128_pair => ceilDiv(tiles, r16_waves) * ceilDiv(@intCast(m), 128),
         };
         try go_(r, k.fns.get(kind), .{ .x = grid }, .{ .x = w * 32 }, s, &la);
     }

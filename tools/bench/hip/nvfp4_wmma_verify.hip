@@ -61,19 +61,21 @@ static void go(const void* x, int m, int k, const Part* parts, int np, int epi, 
         M.tiles = tiles;
     }
     a.tiles = tiles;
-    const int waves = (kind == R32 || kind == R32_PAIR) ? 8 : 4;
+    const int waves = (kind == R16) ? 4 : 8;
     const int per = epi == 2 && kind != R32_PAIR ? waves / 2 : waves;
     const int narrow = (tiles + per - 1) / per;
-    const int d64_g = (tiles + 3) / 4 * ((m + 63) / 64);
-    const int d128_g = (tiles + 3) / 4 * ((m + 127) / 128);
+    const int d64_g = (tiles + 7) / 8 * ((m + 63) / 64);
+    const int d64p_g = (tiles + 3) / 4 * ((m + 63) / 64);
+    const int d128_g = (tiles + 7) / 8 * ((m + 127) / 128);
+    const int d128p_g = (tiles + 3) / 4 * ((m + 127) / 128);
     switch (kind) {
         case R16: tf_nv4_r16<<<narrow, 128, 0, s>>>(a); break;
         case R32: tf_nv4_r32<<<narrow, 256, 0, s>>>(a); break;
         case R32_PAIR: tf_nv4_r32_pair<<<narrow, 256, 0, s>>>(a); break;
-        case D64: tf_nv4_d64<<<d64_g, 128, 0, s>>>(a); break;
-        case D64_PAIR: tf_nv4_d64_pair<<<d64_g, 128, 0, s>>>(a); break;
-        case D128: tf_nv4_d128<<<d128_g, 128, 0, s>>>(a); break;
-        case D128_PAIR: tf_nv4_d128_pair<<<d128_g, 128, 0, s>>>(a); break;
+        case D64: tf_nv4_d64<<<d64_g, 256, 0, s>>>(a); break;
+        case D64_PAIR: tf_nv4_d64_pair<<<d64p_g, 256, 0, s>>>(a); break;
+        case D128: tf_nv4_d128<<<d128_g, 256, 0, s>>>(a); break;
+        case D128_PAIR: tf_nv4_d128_pair<<<d128p_g, 256, 0, s>>>(a); break;
     }
 }
 
