@@ -216,6 +216,47 @@ test "the engine's default shares a long prompt's steps beside a decoder and lea
     try std.testing.expect(host2.filling.items[0].stream.fill_at.load(.monotonic) > 0); // the step ran uncapped
 }
 
+test "the engine's default arms on all fills' rows summed: two prompts below the threshold share and cap" {
+    clearShareEnv();
+    const gpa = std.testing.allocator;
+    var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
+    defer cfg.deinit(gpa);
+    var target: lanes.fake.Fake = .{ .gpa = gpa, .prefill_chunks = 4 };
+    defer target.deinit();
+    var clock: lanes.fake.FixedClock = .{};
+    var core = lanes.Engine.init(gpa, &cfg, target.stepped(), clock.clock());
+    defer core.deinit();
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 4, .default_decode_share = 0.25 });
+    defer {
+        @import("lane_host_end.zig").closeAll(&host);
+        host.stop();
+    }
+    const Sink = struct {
+        fn event(_: *anyopaque, _: api.Id, _: *const api.Event) void {}
+    };
+    const decoder: api.Request = .{ .prompt = &.{ 3, 1, 4, 1 }, .max_tokens = 64, .drafts = false };
+    try host.engine().submit(1, &decoder, .{ .ctx = &host, .event = Sink.event });
+    try std.testing.expect(host.admitOne());
+    for (0..4) |_| _ = fill.step(&host, 0);
+    try std.testing.expectEqual(@as(usize, 1), fill.runnable(&host));
+    const half = try gpa.alloc(u32, fill.Share.default_arm_rows / 2); // each alone below the threshold
+    defer gpa.free(half);
+    @memset(half, 3);
+    const a: api.Request = .{ .prompt = half, .max_tokens = 8, .drafts = false };
+    const b: api.Request = .{ .prompt = half, .max_tokens = 8, .drafts = false };
+    try host.engine().submit(2, &a, .{ .ctx = &host, .event = Sink.event });
+    try host.engine().submit(3, &b, .{ .ctx = &host, .event = Sink.event });
+    try std.testing.expect(host.admitOne());
+    try std.testing.expect(host.admitOne());
+    try std.testing.expectEqual(fill.Share.default_arm_rows, fill.decodeShare.backlog(&host));
+    try std.testing.expectEqual(@as(u32, fill.decode_cap_rows), fill.capRows(&host, fill.decodeShare.backlog(&host)));
+    fill.run(&host); // the decoder waits on both: the step is capped and owes the round
+    try std.testing.expect(host.share.debt_ns > 0);
+    var filled: u64 = 0;
+    for (host.filling.items) |j| filled += j.stream.fill_at.load(.monotonic);
+    try std.testing.expectEqual(@as(u64, fill.decode_cap_rows), filled);
+}
+
 test "an env share keeps its time-only meaning: it never caps chunks" {
     const gpa = std.testing.allocator;
     _ = env.setenv(share_env, "0.1", 1);

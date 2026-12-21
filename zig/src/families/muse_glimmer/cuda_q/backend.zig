@@ -134,7 +134,7 @@ pub const Backend = struct {
     }
 
     pub fn backend(x: *Backend) be.Backend {
-        return .{ .ptr = x, .vtable = &vtable };
+        return .{ .ptr = x, .vtable = &vtable, .chunk_invariant = true }; // a cut anywhere gives the same rows
     }
 
     const vtable: be.Backend.VTable = .{
@@ -387,11 +387,12 @@ pub const Backend = struct {
         return k.at;
     }
 
-    fn chunk(x: *Backend, s: *Stream, l: *Lane) !bool {
+    fn chunk(x: *Backend, s: *Stream, l: *Lane, cap: u32) !bool {
         const p = s.prompt();
         const at = l.fill.?;
         if (s.isCancelled()) return error.Cancelled;
         var end = @min(p.len, (at / prompt_rows + 1) * prompt_rows);
+        if (cap > 0) end = @min(end, at + cap); // the host's row cap: a long fill yields to decoders
         for (s.reuse.marks) |mk| if (mk > at and mk < end) {
             end = mk;
         };
@@ -418,15 +419,15 @@ pub const Backend = struct {
         const x = self(ptr);
         const l = try x.opening(s);
         errdefer x.dropLane(s);
-        while (!try x.chunk(s, l)) {}
+        while (!try x.chunk(s, l, 0)) {}
     }
 
-    fn prefillStep(ptr: *anyopaque, s: *Stream, _: u32) anyerror!bool {
+    fn prefillStep(ptr: *anyopaque, s: *Stream, max_rows: u32) anyerror!bool {
         const x = self(ptr);
         const going = if (x.lanes.getPtr(s)) |l| l.fill != null else false;
         const l = if (going) x.lanes.getPtr(s).? else try x.opening(s);
         errdefer x.dropLane(s);
-        return x.chunk(s, l);
+        return x.chunk(s, l, max_rows);
     }
 
     fn handle(x: *Backend) usize {

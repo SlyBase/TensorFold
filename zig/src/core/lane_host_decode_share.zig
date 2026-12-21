@@ -14,7 +14,7 @@ pub fn withDecode(decode_share: ?f64) fill.Share {
     return s;
 }
 
-/// The flag wins; the env beats a default and never arms the cap; a default arms past Share.default_arm_rows only.
+/// The flag wins; the env beats a default and never arms the cap; a default arms past Share.default_arm_rows.
 pub fn resolved(decode_share: ?f64, default_decode_share: ?f64) fill.Share {
     var s = withDecode(decode_share);
     if (decode_share == null) if (default_decode_share) |d| if (s.p >= 1 and !s.env_share) {
@@ -29,4 +29,11 @@ pub fn capped(decode_share: ?f64, default_decode_share: ?f64) bool {
     if (decode_share != null) return true;
     const s = withDecode(null);
     return default_decode_share != null and s.p >= 1 and !s.env_share;
+}
+
+/// Rows every filling prompt has left: decoders wait behind all of them, so an engine default arms on their sum.
+pub fn backlog(h: *const @import("lane_host.zig").LaneHost) u64 {
+    var rows: u64 = 0;
+    for (h.filling.items) |j| rows +|= fill.remaining(h, j);
+    return rows;
 }

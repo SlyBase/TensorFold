@@ -74,7 +74,7 @@ pub const Share = struct {
     pub const min_tokens: u32 = 64;
     pub const max_tokens: u32 = 16384; // 2 x flashnext Metal's prompt step (PMAX 8192), the most one staggered call takes (a solo 14336-row prompt is one 2 x 7168 call)
     pub const min_share = 0.01; // below it a step's debt is minutes of decoding, and is no share
-    pub const default_arm_rows: u64 = 32768; // an engine default's share and cap arm only past this many rows left to fill
+    pub const default_arm_rows: u64 = 32768; // an engine default's share and cap arm only past this many rows left, all fills summed
 
     pub fn fromEnv() Share {
         const environment = @import("sys").environment;
@@ -217,7 +217,7 @@ fn fillAt(h: *LaneHost, at: usize) void {
     defer if (h.trace) |t| t.end(&line);
     job.fill_began = true;
     load.calling(h, job);
-    const cap = capRows(h, remaining(h, job)); // the engine's default caps only past the threshold rows
+    const cap = capRows(h, decodeShare.backlog(h)); // the engine's default caps past the threshold's rows, all fills summed
     const done = h.core.fillStreamCommitted(&job.stream, first, .{ .ptr = job, .call = LaneHost.firstCommitted }, cap) catch |e| {
         if (h.trace != null) line.failed(job.stream.fill_at.load(.monotonic));
         _ = switch (e) {
@@ -273,8 +273,8 @@ pub fn longStep(h: *LaneHost, at: usize) u64 {
     h.filling.items[at].reborrow(); // as step's: its share and srpt read the rows it has left after it
     const decoding = runnable(h) > 0;
     if (h.srpt.on) return srptStep(h, at, decoding);
-    // an engine default shares only while prompt has the threshold's rows left; the flag shares every long prompt
-    const p = if (h.share.defaulted and remaining(h, h.filling.items[at]) < Share.default_arm_rows) 1 else h.share.p;
+    // an engine default shares only while the fills have the threshold's rows left; the flag shares every long prompt
+    const p = if (h.share.defaulted and decodeShare.backlog(h) < Share.default_arm_rows) 1 else h.share.p;
     // timed on host, so a step owed to decoders ends on the GPU; at p = 1 none is owed, and no earlier mark stays
     h.filling.items[at].stream.settle_step = decoding and (p < 1 or h.share.policy.measured());
     if (p >= 1) return step(h, at);
@@ -290,7 +290,7 @@ fn srptStep(h: *LaneHost, at: usize, decoding: bool) u64 {
     var buf: [64]i64 = undefined;
     const left = @import("lane_host_srpt.zig").replyTokens(&h.srpt, h.core.live.items, &buf);
     const first = h.srpt.decodeFirst(remaining(h, job), left) and h.srpt.lends(job.stream.prompt_len -| job.stream.cached, job.fill_lent_ns);
-    const base = if (h.share.defaulted and remaining(h, job) < Share.default_arm_rows) 1 else h.share.p;
+    const base = if (h.share.defaulted and decodeShare.backlog(h) < Share.default_arm_rows) 1 else h.share.p;
     const p = h.srpt.share(first, base, h.decode_cap and h.share.p >= 1);
     h.filling.items[at].stream.settle_step = decoding and (p < 1 or h.share.policy.measured());
     const t0 = std.Io.Clock.awake.now(h.io);
