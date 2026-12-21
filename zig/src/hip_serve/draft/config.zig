@@ -73,6 +73,10 @@ pub const Config = struct {
     pub fn tapLayers(c: *const Config) []const u32 {
         return c.taps[0..c.n_taps];
     }
+    /// Prompt rows before the last a drafter reads: block rows attend |dpos| < window and convolve in the block.
+    pub fn promptReach(c: Config) u32 {
+        return @intCast(c.window);
+    }
     /// The drafter's own key/value ring rows: the window and a padded block more.
     pub fn ringRows(c: Config) usize {
         return c.window + 16;
