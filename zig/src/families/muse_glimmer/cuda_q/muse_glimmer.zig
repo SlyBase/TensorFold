@@ -21,6 +21,7 @@ test {
     _ = dflash2_config;
     _ = dflash2;
     _ = native;
+    _ = @import("grammar.zig");
     _ = @import("muse_glimmer_vision");
 }
 

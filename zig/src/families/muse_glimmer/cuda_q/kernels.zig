@@ -54,6 +54,7 @@ pub const Kernels = struct {
     prompt16: cuda.nvfp4.Prompt,
     pack: cuda.modelopt.Packer,
     draws: cuda.sample.Draws,
+    grammar_mask: Function, // sample.cu's tf_grammar_mask: structured output's disallowed tokens to -inf
     round: cuda.tree_round.Kernels,
     embed: cuda.embed_rows.EmbedRows,
     norms: cuda.norms.Norms,
@@ -84,6 +85,7 @@ pub const Kernels = struct {
         }
         const m = &k.mods;
         k.draws = try cuda.sample.Draws.resolve(m[0]);
+        k.grammar_mask = try m[0].function("tf_grammar_mask");
         k.round = try cuda.tree_round.Kernels.resolve(m[1]);
         k.pattn = try m[2].function(pattn_sym);
         try k.pattn.allowDynamicShared(pattn_smem);
