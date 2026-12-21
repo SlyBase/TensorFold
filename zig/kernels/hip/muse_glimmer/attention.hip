@@ -53,7 +53,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_mg_kv_write_fp8(KvWriteArgs
 }
 
 // FP8 products over the FP8 cache (muse_glimmer/attention_f8mm.hpp): opt-in, lossy, needs the KL gate.
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_mg_attn_prefill_f8mm(PrefillArgs a) {
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_mg_attn_prefill_f8mm(PrefillArgs a) {
 #if TF_DEVICE_WMMA_GFX12
     prefill_f8mm<ExactF8>(a);
 #endif

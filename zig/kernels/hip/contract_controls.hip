@@ -486,7 +486,7 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
 struct TfCtlMgDropPScale : mg_attn::ExactF8 {
     static constexpr bool drop_p_scale = true;
 };
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 8))) void tf_ctl_mg_prefill_f8mm_drop_p_scale(
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_f8mm_drop_p_scale(
     mg_attn::PrefillArgs a) {
 #if TF_DEVICE_WMMA_GFX12
     mg_attn::prefill_f8mm<TfCtlMgDropPScale>(a);

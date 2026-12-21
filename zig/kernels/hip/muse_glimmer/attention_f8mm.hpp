@@ -94,6 +94,10 @@ __device__ __forceinline__ void tile8_step(const uint2 (&qf)[8], f32x8 (&o)[8], 
                                            int P, float sl, const float* ss, KF kf, VF vf) {
     const int hi = (threadIdx.x & 31) >> 4;
     const auto vsc = [&](int b) { return *reinterpret_cast<const f32x8*>(ss + 64 + 16 * b + 8 * hi); };
+    uint2 vc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) vc[j] = vf(0, j);
+    __builtin_amdgcn_sched_barrier(0);
     f32x8 s[4];
 #pragma unroll
     for (int b = 0; b < 4; ++b) s[b] = f32x8{};
@@ -117,17 +121,12 @@ __device__ __forceinline__ void tile8_step(const uint2 (&qf)[8], f32x8 (&o)[8], 
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int key = k0 + 16 * b + 8 * hi + i;
-                const bool ok = key >= lo && key <= P;
-                s[b][i] = ok ? s[b][i] : -INFINITY;
-                vmax = fmaxf(vmax, ok ? vs[i] : 0.f);
+                if (key < lo || key > P) s[b][i] = -INFINITY;
+                else vmax = fmaxf(vmax, vs[i]);
             }
         }
         if constexpr (!F::drop_p_scale) lct = p_log2(fmaxf(vmax, swap16(vmax)));
     }
-    uint2 vc[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) vc[j] = vf(0, j);
-    __builtin_amdgcn_sched_barrier(0);
     float tm = -INFINITY;
 #pragma unroll
     for (int b = 0; b < 4; ++b)
@@ -161,22 +160,28 @@ __device__ __forceinline__ void tile8_step(const uint2 (&qf)[8], f32x8 (&o)[8], 
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int key = k0 + 16 * b + 8 * hi + i;
-                const bool ok = key >= lo && key <= P;
-                pv[i] = ok ? pv[i] : 0.f;  // an unwritten key's scale may be NaN
-                if constexpr (!F::keep_masked_v) {
-                    const unsigned clr = ok ? 0u : (0xffu << (8 * (i & 3)));
-                    if (i < 4) mlo &= ~clr;
-                    else mhi &= ~clr;
+                if (key < lo || key > P) {
+                    pv[i] = 0.f;  // an unwritten key's scale may be NaN
+                    if constexpr (!F::keep_masked_v) (i < 4 ? mlo : mhi) &= ~(0xffu << (8 * (i & 3)));
                 }
             }
         }
         const uint2 pf = to_fp8(pv);
+        uint2 vn[8];
+        if (b < 3) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) vn[j] = vf(b + 1, j);
+        }
+        __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             uint2 v = vc[j];
             if constexpr (PART) v = uint2{v.x & mlo, v.y & mhi};
             o[j] = mma8(v, pf, o[j]);
-            if (b < 3) vc[j] = vf(b + 1, j);
+        }
+        if (b < 3) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) vc[j] = vn[j];
         }
     }
 }
