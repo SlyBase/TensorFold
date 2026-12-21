@@ -153,13 +153,11 @@ fn grow(a: Allocator, out: *std.ArrayList(u8), o: *Open, text: []const u8) Alloc
     try keep(a, out, piece);
 }
 
-/// How one chat's reply reads: the message its prompt left open, the request's tools and thinking switch.
+/// How one chat's reply reads: its prompt's open message and tools; `self` messages are reasoning, thinking on or off.
 pub const Reading = struct {
     /// The prompt after its last `<|start|>` when no end follows it (`assistant`, or `assistant to=self<|message|>`).
     lead: []const u8 = "",
     tools: []const Value = &.{},
-    /// Thinking on: `self` messages are the reasoning; off, they stay out of the reply.
-    reasoning: bool = true,
     /// What a streamed reply's text gave so far: each call reads only the bytes after the last (the reply grows).
     st: State = .{},
 
@@ -176,8 +174,8 @@ pub const Reading = struct {
         tail_n: usize = 0,
     };
 
-    pub fn of(a: Allocator, text: anytype, prompt: []const u32, tools: []const Value, thinking: bool) Allocator.Error!Reading {
-        var r: Reading = .{ .tools = tools, .reasoning = thinking };
+    pub fn of(a: Allocator, text: anytype, prompt: []const u32, tools: []const Value) Allocator.Error!Reading {
+        var r: Reading = .{ .tools = tools };
         const id = text.tokenId(start) orelse return r;
         const at = std.mem.lastIndexOfScalar(u32, prompt, id) orelse return r;
         const lead = try text.decode(a, prompt[at + 1 ..]);
@@ -186,7 +184,7 @@ pub const Reading = struct {
         return r;
     }
 
-    /// The reply tokens of its `self` messages, header to closer, whether thinking shows them or not.
+    /// The reply tokens of its `self` messages, header to closer.
     pub fn reasoningTokens(r: *const Reading, a: Allocator, text: anytype, ids: []const u32) !usize {
         const start_id = text.tokenId(start) orelse return 0;
         const message_id = text.tokenId(message) orelse return 0;
@@ -243,7 +241,7 @@ pub const Reading = struct {
     /// An open message's text into the split: reasoning and answer as they grow, a call once closed or at the end.
     fn body(r: *Reading, a: Allocator, o: *Open, text: []const u8, done: bool, as: End) Allocator.Error!void {
         switch (o.kind) {
-            .reasoning => if (r.reasoning) try grow(a, &r.st.reasoning, o, text),
+            .reasoning => try grow(a, &r.st.reasoning, o, text),
             .answer => try grow(a, &r.st.answer, o, text),
             .call => if (done and !o.begun) try grow(a, &r.st.answer, o, (try calls(a, text, o.recipient, r.tools, as)) orelse text),
         }

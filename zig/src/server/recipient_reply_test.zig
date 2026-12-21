@@ -368,7 +368,7 @@ test "recipient replies: a call to no offered tool stays as the model wrote it, 
     }
 }
 
-test "recipient replies: thinking off keeps self messages out of the reply and the template at its lowest effort" {
+test "recipient replies: thinking off returns self messages as reasoning and keeps the template at its lowest effort" {
     for ([_][]const u8{ no_thinking, ",\"reasoning_effort\":\"none\"" }) |off| {
         const body = try std.mem.concat(std.testing.allocator, u8, &.{ ask, off, "}" });
         defer std.testing.allocator.free(body);
@@ -381,7 +381,7 @@ test "recipient replies: thinking off keeps self messages out of the reply and t
             defer streamed.deinit();
             for ([_]*const Shown{ &whole, &streamed }) |s| {
                 try std.testing.expectEqualStrings("Blue sky.", s.content.items);
-                try std.testing.expectEqualStrings("", s.reasoning.items);
+                try std.testing.expectEqualStrings("The sky question is simple.", s.reasoning.items);
                 try std.testing.expectEqualStrings("low", s.effort[0..s.effort_len]);
             }
         }
