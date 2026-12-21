@@ -48,6 +48,7 @@ pub const Taps = struct {
     e: *eng.Engine,
     spec: dcfg.Taps,
     rings: []hip.DeviceBuffer,
+    plan_desc: u64 = 0,
     buffers: std.ArrayList(hip.DeviceBuffer) = .empty,
     embed: hip.quant.Projection,
     head: hip.quant.Projection,
@@ -83,6 +84,18 @@ pub const Taps = struct {
             r.* = try hip.DeviceBuffer.alloc(&e.driver, t.spec.ringBytes(c.hidden));
             made += 1;
         }
+        const n = t.rings.len;
+        var pb = try hip.DeviceBuffer.alloc(&e.driver, n * 2 * @sizeOf(u64));
+        errdefer pb.free();
+        const host = try gpa.alloc(u64, n * 2);
+        defer gpa.free(host);
+        for (0..n) |i| {
+            host[i] = pb.base() + (n + i) * @sizeOf(u64);
+            host[n + i] = t.rings[i].base();
+        }
+        try pb.upload(0, std.mem.sliceAsBytes(host));
+        try t.buffers.append(gpa, pb);
+        t.plan_desc = pb.base();
         return t;
     }
 
@@ -104,7 +117,20 @@ pub const Taps = struct {
 
     /// The engine's hook: every forward then writes its tapped layers' rows into their slots' rings.
     pub fn sink(t: *Taps) eng.TapSink {
-        return .{ .ctx = t, .layers = t.spec.layers[0..t.spec.n], .take = take };
+        return .{ .ctx = t, .layers = t.spec.layers[0..t.spec.n], .take = take, .takePlan = takePlan };
+    }
+
+    fn takePlan(ctx: *anyopaque, layer: u32, h: u64, pos: u64, slot: u64, rows: usize, _: hip.Stream) anyerror!void {
+        const t: *Taps = @ptrCast(@alignCast(ctx));
+        const index = t.spec.of(layer) orelse return error.BadTaps;
+        const o = t.e.drawOps();
+        const x: hip.ops.Tensor = .{ .ptr = h, .kind = .bf16 };
+        const p: hip.plan_ops.Plan = .{
+            .args = .{ .pos = pos, .slot = slot, .desc = t.plan_desc, .pages = 1 },
+            .rows = rows,
+            .slots = t.rings.len,
+        };
+        try hip.plan_ops.tap(o, x, p, c.hidden, index, t.spec.n, t.spec.rows);
     }
 
     fn take(ctx: *anyopaque, layer: u32, h: u64, segments: []const eng.Segment, _: hip.Stream) anyerror!void {
@@ -131,6 +157,7 @@ pub const Taps = struct {
             .embed = t.embed,
             .head = t.head,
             .taps = &t.spec,
+            .graphs = t.e.graphs_on,
             .prior = &prior,
             // the assistant's noise block is always 16 rows: a shorter one changes even its first drafts
             .full_block = true,

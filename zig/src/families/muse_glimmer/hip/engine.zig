@@ -40,6 +40,7 @@ pub const TapSink = struct {
     ctx: *anyopaque,
     layers: []const u32,
     take: *const fn (ctx: *anyopaque, layer: u32, h: u64, segments: []const Segment, stream: hip.Stream) anyerror!void,
+    takePlan: ?*const fn (ctx: *anyopaque, layer: u32, h: u64, pos: u64, slot: u64, rows: usize, stream: hip.Stream) anyerror!void = null,
 };
 
 /// Scratch buffers, one allocation, sized to `chunk` rows and the attention partials of a round at `window`.
@@ -60,10 +61,9 @@ const Scratch = struct {
     logits: u64,
     ids: u64,
     pos: u64,
+    slot: u64,
     meta: u64,
     groups: u64,
-    /// The fused post-add tail's two tickets, zero between launches.
-    ticket: u64,
 
     fn bytes(chunk: usize, window: usize) usize {
         return plan(chunk, window, null) catch unreachable;
@@ -100,9 +100,9 @@ const Scratch = struct {
             Take.f(&at, round_rows * c.vocab * 2),
             Take.f(&at, r * 4),
             Take.f(&at, r * 4),
+            Take.f(&at, r * 4),
             Take.f(&at, r * @sizeOf(attn.RowMeta)),
             Take.f(&at, round_rows * @sizeOf(attn.Group)),
-            Take.f(&at, 8),
         };
         if (out) |s| {
             const b = s.buffer.base();
@@ -121,9 +121,9 @@ const Scratch = struct {
             s.logits = b + offs[12];
             s.ids = b + offs[13];
             s.pos = b + offs[14];
-            s.meta = b + offs[15];
-            s.groups = b + offs[16];
-            s.ticket = b + offs[17];
+            s.slot = b + offs[15];
+            s.meta = b + offs[16];
+            s.groups = b + offs[17];
         }
         return at;
     }
@@ -148,6 +148,8 @@ pub const Engine = struct {
     kv: kv.Kv,
     /// The round's verify groups and, per layer kind, its partials' chunk stride and verify blocks.
     round: Round = .{},
+    graphs: Graphs,
+    graphs_on: bool = true,
     chunk: usize,
     window: usize,
     taps: ?TapSink = null,
@@ -167,6 +169,9 @@ pub const Engine = struct {
         e.chunk = o.chunk;
         e.window = o.window;
         e.taps = null;
+        e.graphs = Graphs.init(a);
+        errdefer e.graphs.deinit();
+        e.graphs_on = dev.policy.graphsOn();
         e.driver = try hip.Runtime.open();
         errdefer e.driver.close();
         _ = try hip.Device.kernelCaps(&e.driver, dev.index);
@@ -202,7 +207,6 @@ pub const Engine = struct {
         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
         errdefer e.scratch.buffer.free();
         _ = try Scratch.plan(chunk, o.window, &e.scratch);
-        try check(&e.driver, e.driver.api.hipMemset(@ptrFromInt(e.scratch.ticket), 0, 8));
         e.meta = try hip.HostBuffer.alloc(&e.driver, metaBytes(chunk));
         errdefer e.meta.free();
         const per = kv.Plan.of(o.window, chunk, 1).streamBytes() + o.stream_spare;
@@ -216,6 +220,10 @@ pub const Engine = struct {
     pub fn deinit(e: *Engine) void {
         e.ctx.makeCurrent() catch {};
         e.stream.synchronize() catch {};
+        if (e.graphs.rounds > 0) {
+            std.log.info("muse_glimmer HIP graphs: captured={d} replayed={d} rounds={d}", .{ e.graphs.captured, e.graphs.replayed, e.graphs.rounds });
+        }
+        e.graphs.deinit();
         e.kv.deinit(e.gpa);
         e.meta.free();
         e.scratch.buffer.free();
@@ -249,14 +257,10 @@ pub const Engine = struct {
         try e.pre.gemm(&e.driver, a, e.stream.handle);
     }
 
-    /// o = x . p, then h += rms(o) * pw, x = rms(h) * nw: the 4-wave fused tail for 1-2 decode rows, else postAddRms.
+    /// o = x . p then h += rms(o)*pw, x = rms(h)*nw (unfused r16/DTVB1 + postAddRms beats atomic tail on gfx12).
     fn projectAdd(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, gemm: bool) !void {
         const d = e.scratch;
         const cfg = &e.w.config;
-        if (!gemm and rows <= 2 and e.launcher.nvfp4_wmma.wmma12) {
-            const t: ops.TailArgs = .{ .h = d.h, .pw = pw, .nw = nw, .x = d.x, .ticket = d.ticket, .peps = cfg.post_norm_eps, .neps = cfg.rms_norm_eps };
-            return e.ops.projectTail(e.stream, x, k, rows, p.part(d.o), t);
-        }
         try e.project(x, &.{p.part(d.o)}, k, rows, .bf16, gemm);
         try e.ops.postAddRms(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, rows, c.hidden);
     }
@@ -272,6 +276,7 @@ pub const Engine = struct {
             for (s.tokens, 0..) |t, i| {
                 m.ids[at + i] = @intCast(t);
                 m.pos[at + i] = @intCast(s.p0 + i);
+                m.slot[at + i] = @intCast(s.slot);
                 m.rows[at + i] = .{ .pos = @intCast(s.p0 + i), .seq = @intCast(s.slot) };
             }
             at += s.tokens.len;
@@ -280,10 +285,11 @@ pub const Engine = struct {
         const h = host.ptr;
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.ids), h, rows * 4, e.stream.handle));
         try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.pos), h + e.chunk * 4, rows * 4, e.stream.handle));
-        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.meta), h + e.chunk * 8, rows * 8, e.stream.handle));
+        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.slot), h + e.chunk * 8, rows * 4, e.stream.handle));
+        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.meta), h + e.chunk * 12, rows * 8, e.stream.handle));
         if (prompt) return;
         const n = try attn.buildGroups(m.rows[0..rows], m.groups);
-        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.groups), h + e.chunk * 16, n * 8, e.stream.handle));
+        try check(&e.driver, e.driver.api.hipMemcpyHtoDAsync(@ptrFromInt(d.groups), h + e.chunk * 20, n * 8, e.stream.handle));
         e.round.groups = @intCast(n);
         e.round.verify = n < rows;
         inline for (.{ kv.Kind.ring, kv.Kind.full }, 0..) |kind, i| {
@@ -356,11 +362,29 @@ pub const Engine = struct {
         return rows;
     }
 
-    /// The segments' rows through the decoder, K/V written; logits bf16 [heads, vocab] of the last `heads` rows.
-    pub fn forward(e: *Engine, segments: []const Segment, prompt: bool, heads: usize) !?u64 {
-        const rows = try e.validate(segments, prompt);
-        if (heads > rows or heads > round_rows) return error.Invalid;
-        try e.uploadMeta(segments, rows, prompt);
+    fn graphKey(e: *const Engine, rows: usize, heads: usize) GraphKey {
+        return .{
+            .rows = @intCast(rows),
+            .heads = @intCast(heads),
+            .groups = @intCast(e.round.groups),
+            .verify = e.round.verify,
+            .chunks = .{ @intCast(e.round.chunks[0]), @intCast(e.round.chunks[1]) },
+            .supers = .{ @intCast(e.round.supers[0]), @intCast(e.round.supers[1]) },
+            .taps = e.taps != null,
+        };
+    }
+
+    const Capture = struct {
+        e: *Engine,
+        rows: usize,
+        heads: usize,
+        fn run(x: Capture) anyerror!void {
+            return x.e.forwardBody(&.{}, x.rows, false, x.heads);
+        }
+    };
+
+    /// The decoder kernels after metadata upload: graph-capturable when `!prompt` and no vision splice.
+    fn forwardBody(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, heads: usize) !void {
         const d = e.scratch;
         const s = e.stream;
         const cfg = &e.w.config;
@@ -386,13 +410,50 @@ pub const Engine = struct {
             try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, prompt);
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
             try e.projectAdd(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, prompt);
-            if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) try t.take(t.ctx, @intCast(li), d.h, segments, s);
+            if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) {
+                if (!prompt and t.takePlan != null) {
+                    try t.takePlan.?(t.ctx, @intCast(li), d.h, d.pos, d.slot, rows, s);
+                } else {
+                    try t.take(t.ctx, @intCast(li), d.h, segments, s);
+                }
+            };
         }
-        if (heads == 0) return null;
+        if (heads == 0) return;
         const hx = d.x + (rows - heads) * hidden * 2;
+        // vocab (202048) is not a multiple of mg_prefill's 256-col tile; exact WMMA serves every head count
         try e.project(hx, &.{e.w.head.part(d.logits)}, hidden, heads, .bf16, false);
         try e.ops.softcap(s, d.logits, heads * c.vocab, cfg.final_logit_softcapping);
-        return d.logits;
+    }
+
+    /// The segments' rows through the decoder, K/V written; logits bf16 [heads, vocab] of the last `heads` rows.
+    pub fn forward(e: *Engine, segments: []const Segment, prompt: bool, heads: usize) !?u64 {
+        const rows = try e.validate(segments, prompt);
+        if (heads > rows or heads > round_rows) return error.Invalid;
+        try e.uploadMeta(segments, rows, prompt);
+        const can_graph = !prompt and e.graphs_on and !hasSplice(segments) and (e.taps == null or e.taps.?.takePlan != null);
+        if (can_graph) {
+            const entry = try e.graphs.find(e.graphKey(rows, heads));
+            e.graphs.rounds += 1;
+            switch (entry.state) {
+                .ready => {
+                    try entry.exec.?.launchOn(e.stream);
+                    e.graphs.replayed += 1;
+                },
+                .seen => {
+                    try e.stream.synchronize();
+                    if (try Graphs.record(e.stream, Capture{ .e = e, .rows = rows, .heads = heads }, Capture.run)) |rec| {
+                        if (e.graphs.keep(entry, rec.graph, e.stream, {})) {
+                            try entry.exec.?.launchOn(e.stream);
+                        } else |_| try e.forwardBody(segments, rows, false, heads);
+                    } else {
+                        entry.state = .failed;
+                        try e.forwardBody(segments, rows, false, heads);
+                    }
+                },
+                .failed => try e.forwardBody(segments, rows, false, heads),
+            }
+        } else try e.forwardBody(segments, rows, prompt, heads);
+        return if (heads == 0) null else e.scratch.logits;
     }
 };
 
@@ -408,22 +469,30 @@ pub fn cacheAsked(gib: ?f64) !?usize {
 
 /// A verify or decode round's plan: its verify groups and, per layer kind (ring, full), the chunk stride and blocks.
 const Round = struct { groups: u32 = 0, verify: bool = false, chunks: [2]u32 = .{ 1, 1 }, supers: [2]u32 = .{ 2, 2 } };
+const GraphKey = struct { rows: u16, heads: u16, groups: u16, verify: bool, chunks: [2]u16, supers: [2]u16, taps: bool };
+const Graphs = hip.graph_cache.Cache(GraphKey, void);
+
+fn hasSplice(segments: []const Segment) bool {
+    for (segments) |seg| if (seg.splice != null) return true;
+    return false;
+}
 
 const softmax_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(ops.head_dim)));
 
-/// Host bytes of a forward's metadata: ids and positions [chunk] i32, row metas [chunk], groups [round_rows].
+/// Host bytes of a forward's metadata: ids, positions, slots [chunk] i32, row metas [chunk], groups [round_rows].
 fn metaBytes(chunk: usize) usize {
-    return chunk * 16 + round_rows * @sizeOf(attn.Group);
+    return chunk * 20 + round_rows * @sizeOf(attn.Group);
 }
 
-const Meta = struct { ids: []i32, pos: []i32, rows: []attn.RowMeta, groups: []attn.Group };
+const Meta = struct { ids: []i32, pos: []i32, slot: []i32, rows: []attn.RowMeta, groups: []attn.Group };
 
 fn metaViews(host: []u8, chunk: usize) Meta {
     return .{
         .ids = @alignCast(std.mem.bytesAsSlice(i32, host[0 .. chunk * 4])),
         .pos = @alignCast(std.mem.bytesAsSlice(i32, host[chunk * 4 ..][0 .. chunk * 4])),
-        .rows = @alignCast(std.mem.bytesAsSlice(attn.RowMeta, host[chunk * 8 ..][0 .. chunk * 8])),
-        .groups = @alignCast(std.mem.bytesAsSlice(attn.Group, host[chunk * 16 ..][0 .. round_rows * 8])),
+        .slot = @alignCast(std.mem.bytesAsSlice(i32, host[chunk * 8 ..][0 .. chunk * 4])),
+        .rows = @alignCast(std.mem.bytesAsSlice(attn.RowMeta, host[chunk * 12 ..][0 .. chunk * 8])),
+        .groups = @alignCast(std.mem.bytesAsSlice(attn.Group, host[chunk * 20 ..][0 .. round_rows * 8])),
     };
 }
 
