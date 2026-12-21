@@ -184,6 +184,8 @@ pub const kernels = [_]Kernel{
     .{ .name = "qk_rows", .flags = &.{"-O3"} }, // ours: QK norm, RoPE and the cache write (cuda/qk_rows.zig)
     .{ .name = "qmmf", .flags = &.{"-O3"}, .native_fp = true, .min_sm = 80 }, // nvfp4/qmmf.cu (FP8G, FP4), tensorfold_nvfp4_v3
     .{ .name = "prompt16", .flags = &.{"-O3"}, .native_fp = true, .min_sm = 80 }, // nvfp4/prompt.cu FP4/FP8 tile 4, nvfp4_prompt_v1
+    .{ .name = "qmmf_frag", .src = "qmmf", .flags = &.{ "-O3", "-DTF_QMM_FRAG=1" }, .native_fp = true, .min_sm = 120 }, // qmmf on fragment-order NVFP4
+    .{ .name = "prompt16_frag", .src = "prompt16", .flags = &.{ "-O3", "-DTF_QMM_FRAG=1" }, .native_fp = true, .min_sm = 120 }, // prompt16 on fragment-order NVFP4
     .{ .name = "tree_attention", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: committed keys and paths (cuda/tree_attention.zig)
     .{ .name = "topk_rows", .flags = &.{ "-O3", "--ftz=false" } }, // ours: every family's exact row top-k (cuda/topk_rows.zig)
     .{ .name = "sparse_index", .flags = &.{ "-O3", "--ftz=false" } }, // ours: every family's indexer scores and block summaries
@@ -292,6 +294,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "muse_linear", .src = "muse_spark/linear_multi", .flags = &.{ "-O3", "--expt-relaxed-constexpr" }, .min_sm = 80 }, // Muse Spark: q/k/v/gate in one launch
     .{ .name = "muse_glimmer", .flags = glue }, // Muse Glimmer 1.5: W4A16 NVFP4 embedding lookup
     .{ .name = "muse_glimmer_w4a4", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 120 }, // Muse Glimmer 1.5: W4A4 NVFP4 prompt MLP (sm_12xa FP4 mma)
+    .{ .name = "muse_glimmer_w4a4_frag", .src = "muse_glimmer_w4a4", .flags = &.{ "-O3", "-DTF_QMM_FRAG=1" }, .arch_specific = true, .min_sm = 120 }, // the same on fragment-order weights
     .{ .name = "drama3_staged_gemv", .flags = glue, .min_sm = 80 },
     .{ .name = "drama3", .flags = &.{"-O3"} },
     .{ .name = "drama3_fp8", .flags = &.{"-O3"}, .min_sm = 80 },

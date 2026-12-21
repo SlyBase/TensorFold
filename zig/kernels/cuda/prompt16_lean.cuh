@@ -128,8 +128,10 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) prompt_lean(
                 const int jj = PAIR ? (j >> 1) * 16 + 2 * wn + (j & 1) : wn * T::NT + j;
                 const int col = (jj & 7) * 8 + (lane >> 2);
                 if constexpr (MODE == FP4) {
+#if !TF_QMM_FRAG
                     const uint2 u = reinterpret_cast<const uint2*>(pw)[jj * 32 + lane];
                     wq[j] = make_uint4(u.x, u.y, 0u, 0u);
+#endif
                     const uint32_t b4 = *reinterpret_cast<const uint32_t*>(ps + (jj >> 3) * 256 + col * 4);
                     // fp8pair is lane-wise: two blocks a call, each half then copied to both (sv as prompt_kernel's)
 #if TF_FP_NATIVE
@@ -152,7 +154,14 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) prompt_lean(
                     uint32_t b[T::NT][2];
 #pragma unroll
                     for (int j = 0; j < T::NT; ++j) {
+#if TF_QMM_FRAG
+                        const int jj = PAIR ? (j >> 1) * 16 + 2 * wn + (j & 1) : wn * T::NT + j;
+                        const uint4 f = reinterpret_cast<const uint4*>(pw + jj * 256)[(lane >> 2) * 2 + (kt & 1)];
+                        b[j][0] = tf_common::frag_pair(kt < 2 ? f.x : f.y, lane & 3);
+                        b[j][1] = tf_common::frag_pair(kt < 2 ? f.z : f.w, lane & 3);
+#else
                         e2m1_pairs(kt < 2 ? wq[j].x : wq[j].y, kt & 1, b[j][0], b[j][1]);
+#endif
                         b[j][0] = mul2(b[j][0], sv[j][kt]);
                         b[j][1] = mul2(b[j][1], sv[j][kt]);
                     }
@@ -177,7 +186,14 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) prompt_lean(
                     for (int j = 0; j < T::NT; ++j) {
                         uint32_t b0, b1;
                         if constexpr (MODE == FP4) {
+#if TF_QMM_FRAG
+                            const int jj = PAIR ? (j >> 1) * 16 + 2 * wn + (j & 1) : wn * T::NT + j;
+                            const uint4 f = reinterpret_cast<const uint4*>(pw + jj * 256)[(lane >> 2) * 2 + (kt & 1)];
+                            b0 = tf_common::frag_pair(kt < 2 ? f.x : f.y, lane & 3);
+                            b1 = tf_common::frag_pair(kt < 2 ? f.z : f.w, lane & 3);
+#else
                             e2m1_pairs(kt < 2 ? wq[j].x : wq[j].y, kt & 1, b0, b1);
+#endif
                             b0 = mul2(b0, sv[j][kt]);
                             b1 = mul2(b1, sv[j][kt]);
                         } else {

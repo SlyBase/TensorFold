@@ -29,7 +29,9 @@ pub const Layer = struct {
     mlp_gate: Proj,
     mlp_up: Proj,
     mlp_down: Proj,
-    qkvg: ?Proj = null, // NVFP4 [q | k | v | gate] rows in one buffer (shared weight_scale_2): one prompt GEMM
+    qkvg: ?Proj = null, // NVFP4 [q | gate | k | v] rows in one buffer (shared weight_scale_2): one prompt GEMM
+    qg: ?Proj = null, // NVFP4 [q | gate] slice of the same buffer (two-term W4A4 prompt GEMM)
+    kv: ?Proj = null, // NVFP4 [k | v] slice of the same buffer (W4A16 prompt GEMM)
 };
 
 pub const Weights = struct {
@@ -167,7 +169,7 @@ const Ctx = struct {
         }
         const words = if (into) |d| d[0] else try x.w.alloc(x.d, cuda.modelopt.padded(n_loc) * (k_loc / 2));
         const tiles = if (into) |d| d[1] else try x.w.alloc(x.d, cuda.modelopt.padded(n_loc) * (k_loc / 16));
-        try x.k.pack.fp4Lane(x.s, stg.ptr, stg.ptr + codes_bytes, words, tiles, n_loc, k_loc);
+        try x.k.pack.fp4LaneIn(x.s, stg.ptr, stg.ptr + codes_bytes, words, tiles, n_loc, k_loc, x.k.frag);
         try x.s.synchronize();
         var q = cuda.nvfp4.weight(words, tiles, g, n_loc, k_loc);
         // W4A4 projections (the MLP) carry their activation scale; W4A16 ones have none and keep act 0.
@@ -177,12 +179,12 @@ const Ctx = struct {
     }
 };
 
-/// Attention q, k, v, gate NVFP4 packed back to back: one [8704, hidden] weight when their weight_scale_2 agree.
-const AttnGroup = struct { q: Proj, k: Proj, v: Proj, gate: Proj, qkvg: ?Proj };
+/// Attention [q | gate | k | v] packed contiguously so [q | gate], [k | v], and full views share one buffer.
+const AttnGroup = struct { q: Proj, k: Proj, v: Proj, gate: Proj, qkvg: ?Proj, qg: ?Proj, kv: ?Proj };
 
 fn attnGroup(x: *Ctx, lp: []const u8) !AttnGroup {
-    const widths = [4]usize{ c.q_width, c.kv_width, c.kv_width, c.q_width };
-    const names = [4][]const u8{ "q_proj", "k_proj", "v_proj", "gate_proj" };
+    const widths = [4]usize{ c.q_width, c.q_width, c.kv_width, c.kv_width };
+    const names = [4][]const u8{ "q_proj", "gate_proj", "k_proj", "v_proj" };
     var n: usize = 0;
     for (widths) |wd| {
         if (wd % 128 != 0) return error.UnexpectedTensor;
@@ -198,11 +200,22 @@ fn attnGroup(x: *Ctx, lp: []const u8) !AttnGroup {
         parts[i] = try x.projNvfp4Slice(name, wd, c.hidden, 0, wd, 0, c.hidden, &x.stage, .{ words + row * (c.hidden / 2), tiles + row * (c.hidden / 16) });
         row += wd;
     }
-    const g = parts[0].nvfp4.scale;
-    const shared = for (parts) |pt| {
-        if (pt.nvfp4.scale != g) break false;
-    } else true;
-    return .{ .q = parts[0], .k = parts[1], .v = parts[2], .gate = parts[3], .qkvg = if (shared) .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, g, n, c.hidden) } else null };
+    const g_qg = parts[0].nvfp4.scale;
+    const qg_ok = parts[1].nvfp4.scale == g_qg;
+    const g_kv = parts[2].nvfp4.scale;
+    const kv_ok = parts[3].nvfp4.scale == g_kv;
+    const shared = qg_ok and kv_ok and g_qg == g_kv;
+    const qg_rows = 2 * c.q_width;
+    const kv_rows = 2 * c.kv_width;
+    return .{
+        .q = parts[0],
+        .gate = parts[1],
+        .k = parts[2],
+        .v = parts[3],
+        .qkvg = if (shared) .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, g_qg, n, c.hidden) } else null,
+        .qg = if (qg_ok) .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, g_qg, qg_rows, c.hidden) } else null,
+        .kv = if (kv_ok) .{ .nvfp4 = cuda.nvfp4.weight(words + qg_rows * (c.hidden / 2), tiles + qg_rows * (c.hidden / 16), g_kv, kv_rows, c.hidden) } else null,
+    };
 }
 
 /// Load one unsharded linear weight (ModelOpt NVFP4 if `<name>.weight_scale` exists, else BF16).
@@ -315,6 +328,8 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.S
             .mlp_up = try x.proj(try std.fmt.bufPrint(&b2, "{s}mlp.up_proj", .{lp}), c.intermediate, c.hidden, &x.stage),
             .mlp_down = try x.proj(try std.fmt.bufPrint(&b2, "{s}mlp.down_proj", .{lp}), c.hidden, c.intermediate, &x.stage),
             .qkvg = if (att) |a| a.qkvg else null,
+            .qg = if (att) |a| a.qg else null,
+            .kv = if (att) |a| a.kv else null,
         };
     }
     return w;

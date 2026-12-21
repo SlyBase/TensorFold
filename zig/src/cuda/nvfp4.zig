@@ -145,8 +145,13 @@ pub const Prompt = struct {
     }
 
     pub fn load(d: *const Driver) !Prompt {
+        return loadImage(d, kernels.prompt16);
+    }
+
+    /// `load` from another build of prompt16.cu (kernels.prompt16_frag: NVFP4 words in FP4 fragment order).
+    pub fn loadImage(d: *const Driver, image: []const u8) !Prompt {
         if (!kernels.available) return error.BuiltWithoutKernels;
-        var mod = try Module.load(d, kernels.prompt16);
+        var mod = try Module.load(d, image);
         errdefer mod.unload();
         const fp4 = try mod.function(symbols[0]);
         try fp4.allowDynamicShared(sharedBytes(.fp4));

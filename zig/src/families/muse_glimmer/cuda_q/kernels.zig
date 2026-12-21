@@ -9,6 +9,7 @@ const Stream = cuda.Stream;
 
 /// prefill_attention.cu tf_pattn_gqa_128 over paged caches: pattn_kernel<128, 8, 8, 8>'s bits, 4 heads a block.
 pub const pattn_sym = "tf_pattn_gqa_128";
+pub const pattn_gate_sym = "tf_pattn_gqa_128_gate";
 pub const pattn_smem: u32 = 2 * 64 * 128 * 2; // 32768
 pub const pattn_rows: usize = 16;
 pub const pattn_heads: usize = 4;
@@ -60,11 +61,13 @@ pub const Kernels = struct {
     act: cuda.act_rows.ActRows,
     win: cuda.window_attention.WindowAttention,
     pattn: Function,
+    pattn_gate: Function,
     kv_write: Function,
     chunk: Function,
     merge: Function,
     embed_nvfp4: Function,
     w4a4: ?W4a4 = null,
+    frag: bool = false,
     down4: Down4 = .two, // TF_MG_DOWN4 at load: how prompt MLP down takes its rows
     mlp4: Mlp4 = .two, // TF_MG_MLP4 at load: which MLP rows take W4A4
     attn4: Attn4 = .off, // TF_MG_ATTN4 at load: whether prompt qkvg and o take two-term W4A4 rows
@@ -84,16 +87,20 @@ pub const Kernels = struct {
         k.round = try cuda.tree_round.Kernels.resolve(m[1]);
         k.pattn = try m[2].function(pattn_sym);
         try k.pattn.allowDynamicShared(pattn_smem);
+        k.pattn_gate = try m[2].function(pattn_gate_sym);
+        try k.pattn_gate.allowDynamicShared(pattn_smem);
         k.kv_write = try m[3].function("tf_nemo_kv_write_segs");
         k.chunk = try m[3].function("tf_nemo_attn_chunk_segs");
         k.merge = try m[3].function("tf_nemo_attn_merge_segs");
         k.embed_nvfp4 = try m[4].function("tf_mg_embed_nvfp4");
-        k.lane = try cuda.qmmf.Lane.load(d, (try ctx.capability()) / 10);
+        const cap_major = (try ctx.capability()) / 10;
+        k.frag = cap_major == 12;
+        k.lane = try cuda.qmmf.Lane.loadImage(d, cap_major, if (k.frag) cuda.kernels.qmmf_frag else cuda.kernels.qmmf);
         k.lane.pdl = true;
         errdefer k.lane.unload();
         try cuda.qmmf.fix.enable(&k.lane, d);
         try cuda.qmmf.rows.enable(&k.lane);
-        k.prompt16 = try cuda.nvfp4.Prompt.load(d);
+        k.prompt16 = try cuda.nvfp4.Prompt.loadImage(d, if (k.frag) cuda.kernels.prompt16_frag else cuda.kernels.prompt16);
         errdefer k.prompt16.unload();
         k.pack = try cuda.modelopt.Packer.load(d);
         errdefer k.pack.unload();
@@ -110,12 +117,12 @@ pub const Kernels = struct {
         k.act.pdl = true;
         k.qk.pdl = true;
         errdefer k.win.unload();
-        k.w4a4 = if ((try ctx.capability()) / 10 == 12) try W4a4.load(d) else null;
+        k.w4a4 = if (cap_major == 12) try W4a4.loadImage(d, if (k.frag) cuda.kernels.muse_glimmer_w4a4_frag else cuda.kernels.muse_glimmer_w4a4) else null;
         const env = @import("sys").environment;
         const ffn = promptFfn(precision, try env.read(?u32, "TF_MG_MLP4", null), try env.read(?u32, "TF_MG_DOWN4", null));
         k.mlp4 = ffn.mlp4;
         k.down4 = ffn.down4;
-        k.attn4 = @fromBackingInt(@intCast(try env.read(u32, "TF_MG_ATTN4", 0)));
+        k.attn4 = promptAttn(precision, k.mlp4, try env.read(?u32, "TF_MG_ATTN4", null));
         return k;
     }
 
@@ -189,6 +196,20 @@ pub const Kernels = struct {
         a.add(@as(i64, @intCast(ps)));
         try go(k.pattn, s, .{ (rows + pattn_rows - 1) / pattn_rows, hk * (g / pattn_heads), 1 }, pattn_threads, pattn_smem, &a);
     }
+
+    /// Prompt attention over paged KV caches with fused output sigmoid gate (`tf_pattn_gqa_128_gate`).
+    pub fn promptGate(k: *const Kernels, s: Stream, q: u64, kc: u64, vc: u64, gate: u64, gate_ld: usize, out: u64, p0: usize, rows: usize, h: usize, hk: usize, pt: u64, ps: usize) !void {
+        const g = h / hk;
+        var a: Args = .{};
+        for ([_]u64{ q, kc, vc, gate }) |v| a.add(v);
+        a.add(int(gate_ld));
+        a.add(out);
+        for ([_]usize{ p0, rows, h, hk, g }) |v| a.add(int(v));
+        a.add(scale);
+        a.add(pt);
+        a.add(@as(i64, @intCast(ps)));
+        try go(k.pattn_gate, s, .{ (rows + pattn_rows - 1) / pattn_rows, hk * (g / pattn_heads), 1 }, pattn_threads, pattn_smem, &a);
+    }
 };
 
 /// --precision: checkpoint, one-term W4A4 gate|up as the checkpoint's input_scale gives it; full, W4A16 throughout.
@@ -226,12 +247,28 @@ test "prompt FFN: two-term by default, --precision over the environment, unset d
 pub const Down4 = enum(u32) { off, one, two };
 /// TF_MG_MLP4: W4A4 prompt MLPs; W4A4 gate|up on all rows, W4A16 down; W4A16; or two-term prompt gate|up (default).
 pub const Mlp4 = enum(u32) { prompt, gate_up, off, two };
-/// TF_MG_ATTN4: prompt qkvg and o on W4A16 (default), both on two-term W4A4 rows, or only qkvg or o.
+/// Prompt attention mode: --precision keeps W4A16; otherwise unset TF_MG_ATTN4 follows two-term MLP into `qg`.
+pub fn promptAttn(precision: ?Precision, mlp4: Mlp4, attn4_env: ?u32) Attn4 {
+    if (precision != null) return .off;
+    if (attn4_env) |v| return @fromBackingInt(v);
+    return if (mlp4 == .two) .qg else .off;
+}
+
+test "prompt attention: qg follows two-term MLP, --precision keeps W4A16" {
+    try std.testing.expectEqual(Attn4.qg, promptAttn(null, .two, null));
+    try std.testing.expectEqual(Attn4.off, promptAttn(null, .prompt, null));
+    try std.testing.expectEqual(Attn4.off, promptAttn(.full, .two, @backingInt(Attn4.qg)));
+    try std.testing.expectEqual(Attn4.off, promptAttn(.checkpoint, .two, null));
+    try std.testing.expectEqual(Attn4.off, promptAttn(null, .two, @backingInt(Attn4.off)));
+}
+
+/// TF_MG_ATTN4: prompt attention on W4A16, both qkvg and o two-term, qkvg only, o only, or q|gate two-term + k|v W4A16.
 pub const Attn4 = enum(u32) {
     off,
     two,
     qkvg,
     o,
+    qg,
 
     /// Whether the qkvg (else the o) projection takes two-term rows.
     pub fn takes(a: Attn4, qkvg_proj: bool) bool {
@@ -248,10 +285,12 @@ pub const W4a4 = struct {
     gemm_narrow: Function,
     gemm_swiglu: Function,
     quant_row2: Function,
+    quant_row2_amax: Function,
     gemm2: Function,
     gemm2_narrow: Function,
     gemm_swiglu_decode: Function,
     gemm2_swiglu: Function,
+    gemm2_swiglu_amax: Function,
     add_rms_quant2: Function,
     rms_add_rms_quant2: Function,
 
@@ -259,6 +298,7 @@ pub const W4a4 = struct {
     pub const Scales = enum { static, token };
     const bm = 128;
     const threads = 256;
+    const threads2 = 288;
     /// Row tiles a band of the raster, so a wave of tiles shares its weight and row loads in L2.
     const band = 8;
     /// Down takes 192-column tiles up to this many row tiles, where they fill the waves better than 256.
@@ -274,14 +314,18 @@ pub const W4a4 = struct {
     fn shared2(stages: u32, tiles: u32) u32 {
         return stages * (2 * (bm * 32 + bm * 4) + tiles * (2048 + 256)) + stages * 16;
     }
-    /// Wide2 (and its gate|up SwiGLU) and Narrow2: projections on two-term rows.
-    pub const smem2: u32 = shared2(4, 4);
+    /// Pair2 (2 blocks/SM, 128-col tile) and Narrow2: projections on two-term rows.
+    pub const smem2: u32 = shared2(3, 2);
     pub const smem2_narrow: u32 = shared2(5, 3);
     /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
     pub const smem_decode: u32 = shared(3, 2);
 
     pub fn load(d: *const cuda.Driver) !W4a4 {
-        var mod = try cuda.Module.load(d, cuda.kernels.muse_glimmer_w4a4);
+        return loadImage(d, cuda.kernels.muse_glimmer_w4a4);
+    }
+
+    pub fn loadImage(d: *const cuda.Driver, image: []const u8) !W4a4 {
+        var mod = try cuda.Module.load(d, image);
         errdefer mod.unload();
         const q: W4a4 = .{
             .mod = mod,
@@ -291,10 +335,12 @@ pub const W4a4 = struct {
             .gemm_narrow = try mod.function("tf_mg4_gemm_narrow"),
             .gemm_swiglu = try mod.function("tf_mg4_gemm_swiglu"),
             .quant_row2 = try mod.function("tf_mg4_quant_row2"),
+            .quant_row2_amax = try mod.function("tf_mg4_quant_row2_amax"),
             .gemm2 = try mod.function("tf_mg4_gemm2"),
             .gemm2_narrow = try mod.function("tf_mg4_gemm2_narrow"),
             .gemm_swiglu_decode = try mod.function("tf_mg4_gemm_swiglu_decode"),
             .gemm2_swiglu = try mod.function("tf_mg4_gemm2_swiglu"),
+            .gemm2_swiglu_amax = try mod.function("tf_mg4_gemm2_swiglu_amax"),
             .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
             .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
         };
@@ -305,6 +351,7 @@ pub const W4a4 = struct {
         try q.gemm2_narrow.allowDynamicShared(smem2_narrow);
         try q.gemm_swiglu_decode.allowDynamicShared(smem_decode);
         try q.gemm2_swiglu.allowDynamicShared(smem2);
+        try q.gemm2_swiglu_amax.allowDynamicShared(smem2);
         return q;
     }
 
@@ -321,7 +368,7 @@ pub const W4a4 = struct {
     }
 
     /// x [rows, k] bf16 to two-term per-token rows (hi + lo on one g) in gemm2's tiles; codes, sf: rows to 128 x k.
-    fn quantize2(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
+    pub fn quantize2(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
         var a: Args = .{};
         a.add(x);
         a.add(int(ldx));
@@ -330,12 +377,16 @@ pub const W4a4 = struct {
         try go(q.quant_row2, s, .{ rows, 1, 1 }, 256, 0, &a);
     }
 
-    /// out [rows, w.n] = x w^T on two-term rows: two mma a weight fragment, term 0 then 1; ~100x less row error.
+    /// out [rows, w.n] = x w^T on two-term rows: Pair2 (2 blocks/SM, 128-col tile; band 4 at K > 8192 for L2 fit).
     pub fn rows2(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
         try q.quantize2(s, x, w.k, w.k, rows, codes, sf, inv);
-        if ((rows + bm - 1) / bm <= narrow_rows_t) {
-            try product(s, q.gemm2_narrow, smem2_narrow, 192, codes, sf, inv, w, w.scale, null, 0, out, rows);
-        } else try product(s, q.gemm2, smem2, 256, codes, sf, inv, w, w.scale, null, 0, out, rows);
+        try q.rows2Pre(s, w, codes, sf, inv, w.scale, out, rows);
+    }
+
+    /// Two-term GEMM on already-quantized codes/sf (inv == 0 for static-scale Q2 outputs from gateUp2Q2).
+    pub fn rows2Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, rows: usize) !void {
+        const b: usize = if (w.k > 8192) 4 else band;
+        try productEx(s, q.gemm2, threads2, smem2, 128, b, codes, sf, inv, w, alpha, null, 0, out, rows, false);
     }
 
     /// y [rows, inter] = swiglu(gate x, up x) on two-term rows, tf_swiglu_rows' epilogue; codes, sf: rows to 128 x k.
@@ -344,9 +395,41 @@ pub const W4a4 = struct {
         try gateUp2Rows(q, s, gate, up, y, codes, sf, inv, rows);
     }
 
-    /// gateUp2 on rows already quantized (addRmsQuant2): the GEMM alone.
+    /// gateUp2 on rows already quantized (addRmsQuant2): Pair2 64-feature SwiGLU tiles.
     pub fn gateUp2Rows(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
-        try product(s, q.gemm2_swiglu, smem2, 128, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows);
+        try productEx(s, q.gemm2_swiglu, threads2, smem2, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, false);
+    }
+
+    /// One-pass two-term per-token quant using precomputed bit-exact row_amax (uint32_t order-preserving abs max).
+    pub fn quantize2Amax(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, row_amax: u64, rows: usize, codes: u64, sf: u64, inv: u64) !void {
+        var a: Args = .{};
+        a.add(x);
+        a.add(int(ldx));
+        a.add(int(k));
+        for ([_]u64{ row_amax, codes, sf, inv }) |v| a.add(v);
+        try go(q.quant_row2_amax, s, .{ rows, 1, 1 }, 256, 0, &a);
+    }
+
+    /// Two-term GEMM on rows quantized via precomputed bit-exact `row_amax` (1-pass DRAM read of `x`).
+    pub fn rows2Amax(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, x: u64, row_amax: u64, codes: u64, sf: u64, inv: u64, out: u64, rows: usize) !void {
+        try q.quantize2Amax(s, x, w.k, w.k, row_amax, rows, codes, sf, inv);
+        try q.rows2Pre(s, w, codes, sf, inv, w.scale, out, rows);
+    }
+
+    /// gateUp2Rows plus bit-exact per-row abs max into `row_amax` (u32[rows]) for 1-pass down quantization.
+    pub fn gateUp2RowsAmax(q: *const W4a4, d: *const cuda.Driver, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, row_amax: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
+        try d.check(d.api.cuMemsetD32Async(row_amax, 0, rows, s.handle), "cuMemsetD32Async");
+        const rows_t = (rows + bm - 1) / bm;
+        var a: Args = .{};
+        for ([_]u64{ codes, sf, inv, gate.codes, gate.scales }) |v| a.add(v);
+        a.add(gate.scale);
+        a.add(up.codes);
+        a.add(up.scales);
+        a.add(up.scale);
+        a.add(y);
+        for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, band) }) |v| a.add(int(v));
+        a.add(row_amax);
+        try goDep(q.gemm2_swiglu_amax, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, threads2, smem2, &a, false);
     }
 
     /// norms.addRmsH (f32 weights) and quantize2 of its output in one launch, the same bytes; y stored unless null.
@@ -410,6 +493,10 @@ pub const W4a4 = struct {
     }
 
     fn productDep(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
+        return productEx(s, f, threads, shared_bytes, cols, band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, pdl);
+    }
+
+    fn productEx(s: Stream, f: Function, block_threads: usize, shared_bytes: u32, cols: usize, grp_band: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
         const rows_t = (rows + bm - 1) / bm;
         var a: Args = .{};
         for ([_]u64{ codes, sf, inv, w.codes, w.scales }) |v| a.add(v);
@@ -418,8 +505,8 @@ pub const W4a4 = struct {
         a.add(if (w2) |u| u.scales else 0);
         a.add(alpha2);
         a.add(out);
-        for ([_]usize{ rows, w.n, w.k, @min(rows_t, band) }) |v| a.add(int(v));
-        try goDep(f, s, .{ rows_t * ((w.n + cols - 1) / cols), 1, 1 }, threads, shared_bytes, &a, pdl);
+        for ([_]usize{ rows, w.n, w.k, @min(rows_t, grp_band) }) |v| a.add(int(v));
+        try goDep(f, s, .{ rows_t * ((w.n + cols - 1) / cols), 1, 1 }, block_threads, shared_bytes, &a, pdl);
     }
 
     /// y [rows, inter] = swiglu(gate x, up x) on static scales; one row's bits whatever the row count (decode too).
@@ -456,7 +543,7 @@ pub const W4a4 = struct {
 test "W4A4 prompt tile shared bytes match muse_glimmer_w4a4.cu" {
     try std.testing.expectEqual(@as(u32, 82992), W4a4.smem);
     try std.testing.expectEqual(@as(u32, 92224), W4a4.smem_narrow);
-    try std.testing.expectEqual(@as(u32, 73792), W4a4.smem2);
+    try std.testing.expectEqual(@as(u32, 41520), W4a4.smem2);
     try std.testing.expectEqual(@as(u32, 80720), W4a4.smem2_narrow);
     try std.testing.expectEqual(@as(u32, 55344), W4a4.smem_decode);
 }

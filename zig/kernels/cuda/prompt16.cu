@@ -103,7 +103,7 @@ __global__ void __launch_bounds__(WM * WN * 32) prompt_kernel(
             const int jj = wn * T::NT + j;
             const int col = (jj & 7) * 8 + (lane >> 2);
             if constexpr (MODE == FP4) {
-                const uint2 u = reinterpret_cast<const uint2*>(pw)[jj * 32 + lane];
+                const uint2 u = tf_common::qmm_word(pw + jj * 256, lane);
                 wq[j] = make_uint4(u.x, u.y, 0u, 0u);
                 const uint32_t b4 = *reinterpret_cast<const uint32_t*>(ps + (jj >> 3) * 256 + col * 4);
 #pragma unroll

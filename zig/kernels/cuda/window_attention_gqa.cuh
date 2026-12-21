@@ -94,9 +94,17 @@ __device__ __noinline__ void wgqa_odd(const __nv_bfloat16* q, const __nv_bfloat1
 }
 #endif
 
+__device__ __forceinline__ uint32_t wgqa_gate_pack(float y0, float y1, const __nv_bfloat16* gptr) {
+    const float2 of = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
+    const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gptr));
+    return pack(__fmul_rn(of.x, tf_common::sigmoid_rn(gf.x)), __fmul_rn(of.y, tf_common::sigmoid_rn(gf.y)));
+}
+
+template <bool GATE = false>
 __device__ __forceinline__ void wgqa_rows(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
                                           const __nv_bfloat16* __restrict__ vc, __nv_bfloat16* __restrict__ out, int p0,
-                                          int W, int H, int HK, int G, float scale, int win, int ring) {
+                                          int W, int H, int HK, int G, float scale, int win, int ring,
+                                          const __nv_bfloat16* __restrict__ gate = nullptr, int gate_ld = 0) {
     constexpr int D = 128, C = 16, K16 = 8, WARPS = WGQA_HEADS, THREADS = 32 * WARPS, NSL = 2, ITEM = BN * C;
     extern __shared__ uint4 wsmem[];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, qd = lane % 4, mt = lane / 8;
@@ -209,18 +217,41 @@ __device__ __forceinline__ void wgqa_rows(const __nv_bfloat16* __restrict__ q, c
     if (__syncthreads_or(attn_odd::nonfinite_out<C>(o, r0 < W, r1 < W))) {
         __syncthreads();
         wgqa_odd(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, bx, hy);
+        if constexpr (GATE) {
+            __syncthreads();
+#pragma unroll
+            for (int i = 0; i < C; ++i) {
+                const int d = 8 * i + 2 * qd;
+                if (r0 < W) {
+                    __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(out + ((int64_t)r0 * H + head) * D + d);
+                    const float2 of = __bfloat1622float2(*dst);
+                    const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gate + (int64_t)r0 * gate_ld + head * D + d));
+                    *reinterpret_cast<uint32_t*>(dst) = pack(__fmul_rn(of.x, tf_common::sigmoid_rn(gf.x)), __fmul_rn(of.y, tf_common::sigmoid_rn(gf.y)));
+                }
+                if (r1 < W) {
+                    __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(out + ((int64_t)r1 * H + head) * D + d);
+                    const float2 of = __bfloat1622float2(*dst);
+                    const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gate + (int64_t)r1 * gate_ld + head * D + d));
+                    *reinterpret_cast<uint32_t*>(dst) = pack(__fmul_rn(of.x, tf_common::sigmoid_rn(gf.x)), __fmul_rn(of.y, tf_common::sigmoid_rn(gf.y)));
+                }
+            }
+        }
         return;
     }
 #endif
 #pragma unroll
     for (int i = 0; i < C; ++i) {
         const int d = 8 * i + 2 * qd;
-        if (r0 < W)
+        if (r0 < W) {
+            const float y0 = tdiv(o[i][0], l0), y1 = tdiv(o[i][1], l0);
             *reinterpret_cast<uint32_t*>(out + ((int64_t)r0 * H + head) * D + d) =
-                pack(tdiv(o[i][0], l0), tdiv(o[i][1], l0));
-        if (r1 < W)
+                GATE ? wgqa_gate_pack(y0, y1, gate + (int64_t)r0 * gate_ld + head * D + d) : pack(y0, y1);
+        }
+        if (r1 < W) {
+            const float y0 = tdiv(o[i][2], l1), y1 = tdiv(o[i][3], l1);
             *reinterpret_cast<uint32_t*>(out + ((int64_t)r1 * H + head) * D + d) =
-                pack(tdiv(o[i][2], l1), tdiv(o[i][3], l1));
+                GATE ? wgqa_gate_pack(y0, y1, gate + (int64_t)r1 * gate_ld + head * D + d) : pack(y0, y1);
+        }
     }
 }
 
@@ -230,6 +261,14 @@ extern "C" __global__ void __launch_bounds__(WGQA_THREADS, 2)
     tf_wattn_gqa_128(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
                      const __nv_bfloat16* __restrict__ vc, __nv_bfloat16* __restrict__ out, int p0, int W, int H, int HK,
                      int G, float scale, int win, int ring) {
-    wgqa_rows(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring);
+    wgqa_rows<false>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring);
+}
+
+extern "C" __global__ void __launch_bounds__(WGQA_THREADS, 2)
+    tf_wattn_gqa_128_gate(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
+                          const __nv_bfloat16* __restrict__ vc, const __nv_bfloat16* __restrict__ gate, int gate_ld,
+                          __nv_bfloat16* __restrict__ out, int p0, int W, int H, int HK, int G, float scale, int win,
+                          int ring) {
+    wgqa_rows<true>(q, kc, vc, out, p0, W, H, HK, G, scale, win, ring, gate, gate_ld);
 }
 #endif

@@ -22,6 +22,7 @@ pub const Packer = struct {
     fp8_lane: Function,
     bf16_lane: Function,
     fp4_words: Function,
+    fp4_frag: Function,
     fp4_scales: Function,
     fp4_experts: Function,
 
@@ -34,6 +35,7 @@ pub const Packer = struct {
             .fp8_lane = try mod.function("tf_pack_fp8_lane"),
             .bf16_lane = try mod.function("tf_pack_bf16_lane"),
             .fp4_words = try mod.function("tf_pack_fp4_words"),
+            .fp4_frag = try mod.function("tf_pack_fp4_frag"),
             .fp4_scales = try mod.function("tf_pack_fp4_scales"),
             .fp4_experts = try mod.function("tf_pack_fp4_experts"),
         };
@@ -65,7 +67,12 @@ pub const Packer = struct {
 
     /// NVFP4 codes [n, k/2] and e4m3 scales [n, k/16] into an `.nvfp4` lane weight's words and scale tiles.
     pub fn fp4Lane(p: *const Packer, s: Stream, codes: u64, scales: u64, words: u64, tiles: u64, n: usize, k: usize) !void {
-        try flat(p.fp4_words, s, codes, words, n, k, padded(n) / 64 * (k / 64) * 512);
+        return p.fp4LaneIn(s, codes, scales, words, tiles, n, k, false);
+    }
+
+    /// fp4Lane, the words in FP4 fragment order when `frag` (read by the *_frag images only).
+    pub fn fp4LaneIn(p: *const Packer, s: Stream, codes: u64, scales: u64, words: u64, tiles: u64, n: usize, k: usize, frag: bool) !void {
+        try flat(if (frag) p.fp4_frag else p.fp4_words, s, codes, words, n, k, padded(n) / 64 * (k / 64) * 512);
         try flat(p.fp4_scales, s, scales, tiles, n, k, padded(n) * (k / 16));
     }
 

@@ -76,7 +76,7 @@ const Pass = struct {
         return p.project(w, x, out, rows);
     }
 
-    fn slidingAttn(p: Pass, idx: usize) !void {
+    fn slidingAttn(p: Pass, idx: usize, gate: ?u64, gate_ld: usize) !void {
         const x = p.m.s;
         const m = p.m;
         const w: cuda.window_attention.Window = .{
@@ -86,16 +86,17 @@ const Pass = struct {
             .win = c.sliding_window,
             .ring = ring,
             .scale = kern.scale,
-            .gqa = true, // prompt rows on tf_wattn_gqa_128
+            .gqa = true, // prompt rows on tf_wattn_gqa_128(_gate)
         };
         if (p.prompt) {
             const off = p.chains[0].slot * ring * m.w.kv_width * 2;
+            if (gate) |g| return p.k.win.promptGqaGate(p.s, x.q, m.ringOf(idx, false) + off, m.ringOf(idx, true) + off, g, gate_ld, x.y, p.chains[0].p0, p.rows, w);
             return p.k.win.prompt(p.s, x.q, m.ringOf(idx, false) + off, m.ringOf(idx, true) + off, x.att, p.chains[0].p0, p.rows, w);
         }
         try p.k.win.decode(p.s, x.q, m.ringOf(idx, false), m.ringOf(idx, true), x.att, x.pos, x.slot, w, 0, p.rows);
     }
 
-    fn fullAttn(p: Pass, idx: usize) !void {
+    fn fullAttn(p: Pass, idx: usize, gate: ?u64, gate_ld: usize) !void {
         const x = p.m.s;
         const m = p.m;
         const pe = m.pageElems();
@@ -121,9 +122,11 @@ const Pass = struct {
             sg.n = @intCast(group.len);
             try p.k.kvWrite(p.s, sg, x.kv + row0 * 2 * kvw * 2, rows, kvw);
             const qa = x.q + row0 * qw * 2;
-            const ya = x.att + row0 * qw * 2;
+            const ya = (if (gate != null) x.y else x.att) + row0 * qw * 2;
             if (p.prompt) {
-                try p.k.prompt(p.s, qa, kc, vc, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pe);
+                if (gate) |g| {
+                    try p.k.promptGate(p.s, qa, kc, vc, g + row0 * gate_ld * 2, gate_ld, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pe);
+                } else try p.k.prompt(p.s, qa, kc, vc, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pe);
             } else {
                 const xa = x.xs + row0 * (qw / 64) * 4;
                 try p.k.attend(p.s, sg, qa, x.po, x.pm, x.pl, ya, xa, rows, m.w.q_heads, m.w.kv_heads, m.chunks(), m.chunkBlocks());
@@ -296,6 +299,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
     const mlp4 = k.w4a4 != null and (k.mlp4 == .gate_up or (prompt and k.mlp4 == .prompt));
     var full_at: usize = 0;
     var sliding_at: usize = 0;
+    var pre_q2 = false;
     for (w.layers, 0..) |l, li| {
         // Pre-attention centered RMSNorm (on layers > 0, the previous layer's post-FFN norm and residual add ran it)
         if (li == 0) {
@@ -321,14 +325,21 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             }
         }
 
-        // Prompt: one [q | k | v | gate] GEMM (rows of qkvg_w). Decode: fused Q+Gate and K+V pairs (qmmf_many sk).
-        const one = if (prompt) l.qkvg else null;
+        // Prompt: [q | gate] two-term W4A4 + [k | v] W4A16 when TF_MG_ATTN4=qg, else one [q | gate | k | v] GEMM.
+        const use_qg = prompt and k.attn4 == .qg and k.w4a4 != null and l.qg != null and l.kv != null and l.qg.? == .nvfp4 and kern.W4a4.eligible2(l.qg.?.nvfp4);
+        const one = if (prompt and !use_qg) l.qkvg else null;
         var ld: [4]usize = .{ qw, kvw, kvw, qw };
         var at: [4]u64 = .{ q_raw, k_raw, v_raw, g_raw };
-        if (one) |f| {
+        if (use_qg) {
+            if (!pre_q2) try k.w4a4.?.quantize2(s, x.x, c.hidden, c.hidden, rows, x.q4_codes, x.q4_scales, x.q4_inv);
+            try k.w4a4.?.rows2Pre(s, l.qg.?.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, l.qg.?.nvfp4.scale, x.wide, rows);
+            try p.project(l.kv.?, x.x, x.att, rows);
+            ld = .{ 2 * qw, 2 * kvw, 2 * kvw, 2 * qw };
+            at = .{ x.wide, x.att, x.att + kvw * 2, x.wide + qw * 2 };
+        } else if (one) |f| {
             try p.attnProject(f, true, x.x, x.wide, rows);
             ld = @splat(qkvg_w);
-            at = .{ x.wide, x.wide + qw * 2, x.wide + (qw + kvw) * 2, x.wide + (qw + 2 * kvw) * 2 };
+            at = .{ x.wide, x.wide + 2 * qw * 2, x.wide + (2 * qw + kvw) * 2, x.wide + qw * 2 };
         } else {
             try p.projectMany(&.{ l.q, l.gate }, x.x, &.{ q_raw, g_raw }, rows);
             try p.projectMany(&.{ l.k, l.v }, x.x, &.{ k_raw, v_raw }, rows);
@@ -367,17 +378,18 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         }
         try k.qk.rowsFrom(s, src, .{ .h = w.q_heads, .hk = w.kv_heads, .dim = c.head_dim }, qk_shape, x.pos, x.slot, qk_out, rows);
 
-        // Attention (sliding or full paged)
+        // Attention (sliding or full paged); prompt rows fuse outputGate (* sigmoid(gate)) directly into x.y
+        const ag: ?u64 = if (prompt) at[3] else null;
         if (l.sliding) {
-            try p.slidingAttn(sliding_at);
+            try p.slidingAttn(sliding_at, ag, ld[3]);
             sliding_at += 1;
         } else {
-            try p.fullAttn(full_at);
+            try p.fullAttn(full_at, ag, ld[3]);
             full_at += 1;
         }
 
-        // Elementwise sigmoid attention gate + o_proj + post-attention RMSNorm
-        try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
+        // Elementwise sigmoid attention gate (decode only when fused) + o_proj + post-attention RMSNorm
+        if (ag == null) try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
         try p.attnProject(l.o, false, x.y, x.o, rows);
         // TF_MG_MLP4=two: post-attention norm, add and pre-FFN norm hand gate|up its two-term rows in one launch
         const two = if (prompt and k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
@@ -391,9 +403,14 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
         const w4a4 = if (mlp4) mlpW4a4(l) else null;
         if (two) |gu| {
-            // two-term gate|up rows with the SwiGLU epilogue, then down as TF_MG_DOWN4 takes it
-            try k.w4a4.?.gateUp2Rows(s, gu[0], gu[1], x.y, x.q4_codes, x.q4_scales, x.q4_inv, rows);
-            try p.mlpDown(l, rows);
+            // two-term gate|up + SwiGLU + bit-exact row_amax -> 1-pass two-term down (x.xs is decode-only scratch)
+            if (k.down4 == .two and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
+                try k.w4a4.?.gateUp2RowsAmax(m.d, s, gu[0], gu[1], x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, rows);
+                try k.w4a4.?.rows2Amax(s, l.mlp_down.nvfp4, x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
+            } else {
+                try k.w4a4.?.gateUp2Rows(s, gu[0], gu[1], x.y, x.q4_codes, x.q4_scales, x.q4_inv, rows);
+                try p.mlpDown(l, rows);
+            }
         } else if (w4a4) |ws| {
             if (k.mlp4 == .gate_up) {
                 try k.w4a4.?.gateUp(s, x.x, ws[0], ws[1], x.y, x.q4_codes, x.q4_scales, rows);
@@ -405,9 +422,19 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
                 if (!d4) try p.project(l.mlp_down, x.y, x.o, rows);
             }
         } else try p.mlpW4a16(l, mg, mu, rows);
-        // Post-FFN norm, residual add, then the next layer's input norm (or the final norm) in one launch
+        // Post-FFN norm, residual add, and next input (or final) norm; fuse next two-term [q | gate] quant when active.
         const next_norm = if (li + 1 < w.layers.len) w.layers[li + 1].input_norm else w.final_norm_scaled;
-        try k.norms.rmsAddRmsH(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
+        const next_qg = if (li + 1 < w.layers.len and prompt and k.attn4 == .qg and k.w4a4 != null) blk: {
+            const nl = w.layers[li + 1];
+            break :blk nl.qg != null and nl.kv != null and nl.qg.? == .nvfp4 and kern.W4a4.eligible2(nl.qg.?.nvfp4);
+        } else false;
+        if (next_qg) {
+            try k.w4a4.?.rmsAddRmsQuant2(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.h, x.x, rows, c.hidden, cfg.rms_norm_eps, x.q4_codes, x.q4_scales, x.q4_inv);
+            pre_q2 = true;
+        } else {
+            try k.norms.rmsAddRmsH(s, x.o, l.post_ffn_norm, cfg.post_norm_eps, x.h, next_norm, x.x, null, rows, c.hidden, cfg.rms_norm_eps);
+            pre_q2 = false;
+        }
     }
 
     // Final residual add + standard RMSNorm (pre-scaled by output_multiplier): the last layer's fused norm ran it

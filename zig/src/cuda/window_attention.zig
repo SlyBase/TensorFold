@@ -77,6 +77,7 @@ pub const WindowAttention = struct {
     prompt_fns: [2]Function, // 4, then 8 query heads a block
     prompt_pg_fns: [2]Function, // the same over a stream's pages (tf_window_prompt_h4_pg, _h8_pg)
     gqa_fn: Function, // tf_wattn_gqa_128 (Window.gqa)
+    gqa_gate_fn: Function, // tf_wattn_gqa_128_gate (fused sigmoid gate)
     rows: Module, // window_rows.cu
     pages: ?Module = null, // window_pages.cu (loadPages): window_rows.cuh over paged caches
     put_fn: ?Function = null, // tf_wrows_put: rows into paged caches
@@ -110,7 +111,9 @@ pub const WindowAttention = struct {
         }
         const gqa_fn = try mod.function("tf_wattn_gqa_128");
         try gqa_fn.allowDynamicShared(gqa_smem);
-        return .{ .mod = mod, .gqa_fn = gqa_fn, .part_fn = try mod.function("tf_window_part"), .merge_fn = try mod.function("tf_window_merge"), .tc_fn = tc: {
+        const gqa_gate_fn = try mod.function("tf_wattn_gqa_128_gate");
+        try gqa_gate_fn.allowDynamicShared(gqa_smem);
+        return .{ .mod = mod, .gqa_fn = gqa_fn, .gqa_gate_fn = gqa_gate_fn, .part_fn = try mod.function("tf_window_part"), .merge_fn = try mod.function("tf_window_merge"), .tc_fn = tc: {
             const f = try mod.function("tf_window_decode_tc");
             try f.allowDynamicShared(tc_smem);
             break :tc f;
@@ -295,6 +298,27 @@ pub const WindowAttention = struct {
         const rows = 16 * (8 / hpc);
         const cfg: launch_.Config = .{ .grid = .{ .x = @intCast((n + rows - 1) / rows), .y = @intCast(w.hk * (grp / hpc)), .z = 1 }, .block = .{ .x = 256 }, .shared = prompt_smem };
         try launch_.launch((if (w.pg != null) g.prompt_pg_fns else g.prompt_fns)[if (hpc == 8) 1 else 0], cfg, s, &a);
+    }
+
+    /// Head dim 128 prompt rows with fused output sigmoid gate (`tf_wattn_gqa_128_gate`): out = attn * sigmoid(gate).
+    pub fn promptGqaGate(g: *const WindowAttention, s: Stream, q: u64, kc: u64, vc: u64, gate: u64, gate_ld: usize, out: u64, p0: usize, n: usize, w: Window) !void {
+        return promptGqaGateWith(g.gqa_gate_fn, s, q, kc, vc, gate, gate_ld, out, p0, n, w);
+    }
+
+    pub fn promptGqaGateWith(f: Function, s: Stream, q: u64, kc: u64, vc: u64, gate: u64, gate_ld: usize, out: u64, p0: usize, n: usize, w: Window) !void {
+        const grp = w.h / w.hk;
+        if (w.d != 128 or w.pg != null or grp % gqa_heads != 0) return error.WindowShape;
+        if (n == 0) return;
+        var a: launch_.Args = .{};
+        for ([_]u64{ q, kc, vc, gate }) |v| a.add(v);
+        a.add(@as(i32, @intCast(gate_ld)));
+        a.add(out);
+        for ([_]usize{ p0, n, w.h, w.hk, grp }) |v| a.add(@as(i32, @intCast(v)));
+        a.add(w.scale);
+        a.add(@as(i32, @intCast(w.win)));
+        a.add(@as(i32, @intCast(w.ring)));
+        const cfg: launch_.Config = .{ .grid = .{ .x = @intCast((n + gqa_rows - 1) / gqa_rows), .y = @intCast(w.hk * (grp / gqa_heads)), .z = 1 }, .block = .{ .x = gqa_threads }, .shared = gqa_smem };
+        try launch_.launch(f, cfg, s, &a);
     }
 
     /// Head dim 128 prompt rows on tf_wattn_gqa_128 (or the contract's control `f`): a block 16 rows of 4 heads.

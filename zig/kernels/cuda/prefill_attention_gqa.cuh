@@ -4,6 +4,7 @@
 #include <type_traits>
 
 #include "prefill_attention.cuh"
+#include "common/act.cuh"
 
 namespace tf_prefill_attention {
 
@@ -43,10 +44,18 @@ __device__ __forceinline__ void tile_weights_whole(float (&sc)[8][4], bool act0,
 
 constexpr int GQA_THREADS = 128, GQA_HEADS = 4, GQA_ROWS = 16, GQA_SMEM = 2 * BN * 128 * 2;
 
+__device__ __forceinline__ uint32_t gqa_gate_pack(float y0, float y1, const __nv_bfloat16* gptr) {
+    const float2 of = __bfloat1622float2(__floats2bfloat162_rn(y0, y1));
+    const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gptr));
+    return pack(__fmul_rn(of.x, tf_common::sigmoid_rn(gf.x)), __fmul_rn(of.y, tf_common::sigmoid_rn(gf.y)));
+}
+
+template <bool GATE = false>
 __device__ __forceinline__ void
 gqa_rows(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
          const __nv_bfloat16* __restrict__ vc, __nv_bfloat16* __restrict__ out, int p0, int W, int H, int HK, int G,
-         float scale, const int* __restrict__ PT, long long PS) {
+         float scale, const int* __restrict__ PT, long long PS, const __nv_bfloat16* __restrict__ gate = nullptr,
+         int gate_ld = 0) {
     constexpr int D = 128, C = 16, K16 = 8, WARPS = 4, THREADS = 32 * WARPS, NSL = 2, ITEM = BN * C;
     extern __shared__ uint4 smem[];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, qd = lane % 4, mt = lane / 8;
@@ -160,12 +169,16 @@ gqa_rows(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ 
 #pragma unroll
     for (int i = 0; i < C; ++i) {
         const int d = 8 * i + 2 * qd;
-        if (r0 < W)
+        if (r0 < W) {
+            const float y0 = tdiv(o[i][0], l0), y1 = tdiv(o[i][1], l0);
             *reinterpret_cast<uint32_t*>(out + ((int64_t)r0 * H + head) * D + d) =
-                pack(tdiv(o[i][0], l0), tdiv(o[i][1], l0));
-        if (r1 < W)
+                GATE ? gqa_gate_pack(y0, y1, gate + (int64_t)r0 * gate_ld + head * D + d) : pack(y0, y1);
+        }
+        if (r1 < W) {
+            const float y0 = tdiv(o[i][2], l1), y1 = tdiv(o[i][3], l1);
             *reinterpret_cast<uint32_t*>(out + ((int64_t)r1 * H + head) * D + d) =
-                pack(tdiv(o[i][2], l1), tdiv(o[i][3], l1));
+                GATE ? gqa_gate_pack(y0, y1, gate + (int64_t)r1 * gate_ld + head * D + d) : pack(y0, y1);
+        }
     }
 }
 

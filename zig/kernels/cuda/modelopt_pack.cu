@@ -59,6 +59,20 @@ extern "C" __global__ void __launch_bounds__(256) tf_pack_fp4_words(const uint8_
   out[i] = word;
 }
 
+// tf_pack_fp4_words' tiles in FP4 mma-B fragment order: lane (g, t)'s word v holds inputs 32v + 8t .. 32v + 8t + 7.
+extern "C" __global__ void __launch_bounds__(256) tf_pack_fp4_frag(const uint8_t* __restrict__ codes, uint32_t* __restrict__ out,
+                                                                   int n, int k, long long total) {
+  const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const int v = i & 1, lane = (i >> 1) & 31, j = (i >> 6) & 7;
+  const long long tg = i >> 9;
+  const int kg = k / 64, g = tg % kg;
+  const long long row = (tg / kg) * 64 + j * 8 + (lane >> 2);
+  uint32_t word = 0;
+  if (row < n) word = *reinterpret_cast<const uint32_t*>(codes + row * (k / 2) + (g * 64 + 32 * v + 8 * (lane & 3)) / 2);
+  out[i] = word;
+}
+
 // e4m3 scales [n, k/16] into [npad/64][k/64][64][4] bytes, rows past n zero (nvfp4.packScales).
 extern "C" __global__ void __launch_bounds__(256) tf_pack_fp4_scales(const uint8_t* __restrict__ scales, uint8_t* __restrict__ out,
                                                                      int n, int k, long long total) {

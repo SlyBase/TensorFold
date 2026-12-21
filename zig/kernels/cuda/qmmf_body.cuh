@@ -182,6 +182,9 @@
         const uint8_t* ps = p + T::X + T::W;
         float d[T::MT][T::NT][4];
         uint4 wq[T::NT];
+#if TF_QMM_FRAG
+        uint4 wf[T::NT];  // FP4: the quad's fragment words 2 and 3 (wq holds 0 and 1)
+#endif
         uint32_t sq[T::NT][2];
 #pragma unroll
         for (int j = 0; j < T::NT; ++j) {
@@ -197,8 +200,13 @@
                 sq[j][1] = v >> 16;
             }
             if constexpr (MODE == FP4) {
+#if TF_QMM_FRAG
+                wq[j] = reinterpret_cast<const uint4*>(pw + jj * 256)[(lane >> 2) * 2];
+                wf[j] = reinterpret_cast<const uint4*>(pw + jj * 256)[(lane >> 2) * 2 + 1];
+#else
                 const uint2 u = reinterpret_cast<const uint2*>(pw)[jj * 32 + lane];
                 wq[j] = make_uint4(u.x, u.y, 0u, 0u);
+#endif
             } else if constexpr (MODE != BF16) {
                 wq[j] = reinterpret_cast<const uint4*>(pw)[jj * 32 + lane];
             }
@@ -223,10 +231,15 @@
             for (int j = 0; j < T::NT; ++j) {
                 uint32_t b0, b1;
                 if constexpr (MODE == FP4) {
+#if TF_QMM_FRAG
+                    const uint4 f = kt & 1 ? wf[j] : wq[j];
+                    b0 = tf_common::frag_pair(kt < 2 ? f.x : f.y, lane & 3);
+                    b1 = tf_common::frag_pair(kt < 2 ? f.z : f.w, lane & 3);
+#elif TF_FP_NATIVE
                     const uint32_t word = kt < 2 ? wq[j].x : wq[j].y;
-#if TF_FP_NATIVE
                     tf_common::e2m1_pairs(word, kt & 1, b0, b1);
 #else
+                    const uint32_t word = kt < 2 ? wq[j].x : wq[j].y;
                     b0 = fp4pair(word, (kt & 1) * 8);
                     b1 = fp4pair(word, (kt & 1) * 8 + 4);
 #endif

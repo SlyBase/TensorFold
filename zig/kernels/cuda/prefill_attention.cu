@@ -12,6 +12,14 @@ tf_pattn_gqa_128(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __res
     gqa_rows(q, kc, vc, out, p0, W, H, HK, G, scale, PT, PS);
 }
 
+extern "C" __global__ void __launch_bounds__(GQA_THREADS, 2)
+tf_pattn_gqa_128_gate(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
+                      const __nv_bfloat16* __restrict__ vc, const __nv_bfloat16* __restrict__ gate, int gate_ld,
+                      __nv_bfloat16* __restrict__ out, int p0, int W, int H, int HK, int G, float scale,
+                      const int* __restrict__ PT, long long PS) {
+    gqa_rows<true>(q, kc, vc, out, p0, W, H, HK, G, scale, PT, PS, gate, gate_ld);
+}
+
 template <int D, int WARPS, int HPC, int NS>
 __global__ void __launch_bounds__(32 * WARPS, 1)
 pattn_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,

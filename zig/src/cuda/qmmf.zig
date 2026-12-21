@@ -227,8 +227,13 @@ pub const Lane = struct {
     pdl: bool = false, // decode launches dependent (qmmf_kernel waits after its weight loads); weights fixed after load
 
     pub fn load(d: *const Driver, capability_major: u32) !Lane {
+        return loadImage(d, capability_major, kernels.qmmf);
+    }
+
+    /// `load` from another build of qmmf.cu (kernels.qmmf_frag: NVFP4 words in FP4 fragment order).
+    pub fn loadImage(d: *const Driver, capability_major: u32, image: []const u8) !Lane {
         if (!kernels.available) return error.BuiltWithoutKernels;
-        var mod = try Module.load(d, kernels.qmmf);
+        var mod = try Module.load(d, image);
         errdefer mod.unload();
         var l: Lane = .{
             .mod = mod,

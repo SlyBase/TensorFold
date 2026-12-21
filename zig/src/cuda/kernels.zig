@@ -109,6 +109,8 @@ pub const qwen35_bf16_rows: []const u8 = if (available) &Blob("fatbin_qwen35_bf1
 pub const gdn_prefill: []const u8 = if (available) &Blob("fatbin_gdn_prefill").bytes else &.{};
 pub const qmmf: []const u8 = if (available) &Blob("fatbin_qmmf").bytes else &.{};
 pub const prompt16: []const u8 = if (available) &Blob("fatbin_prompt16").bytes else &.{};
+pub const qmmf_frag: []const u8 = if (available) &Blob("fatbin_qmmf_frag").bytes else &.{};
+pub const prompt16_frag: []const u8 = if (available) &Blob("fatbin_prompt16_frag").bytes else &.{};
 pub const tree_attention: []const u8 = if (available) &Blob("fatbin_tree_attention").bytes else &.{};
 pub const sparse_index: []const u8 = if (available) &Blob("fatbin_sparse_index").bytes else &.{};
 pub const sparse_rows: []const u8 = if (available) &Blob("fatbin_sparse_rows").bytes else &.{};
@@ -287,6 +289,7 @@ pub const attn_train: []const u8 = if (available) &Blob("fatbin_attn_train").byt
 pub const qwen27_train: []const u8 = if (available) &Blob("fatbin_qwen27_train").bytes else &.{};
 pub const muse_glimmer: []const u8 = if (available) &Blob("fatbin_muse_glimmer").bytes else &.{};
 pub const muse_glimmer_w4a4: []const u8 = if (available) &Blob("fatbin_muse_glimmer_w4a4").bytes else &.{};
+pub const muse_glimmer_w4a4_frag: []const u8 = if (available) &Blob("fatbin_muse_glimmer_w4a4_frag").bytes else &.{};
 
 test "covers restricts minor fallback to sm_8x and keeps sm_70 exact-match only" {
     try std.testing.expect(covers(&.{70}, 70));

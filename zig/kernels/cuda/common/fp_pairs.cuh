@@ -57,6 +57,23 @@ __device__ __forceinline__ uint32_t fp8pair_unit(uint32_t w, uint32_t unit) {
     return r;
 }
 
+// One lane's qmm.pack word of a 64x8 NVFP4 tile; TF_QMM_FRAG: tile in mma-B fragment order, nibbles unzipped.
+__device__ __forceinline__ uint32_t qmm_unzip(uint32_t x) {
+    const uint32_t lo = x & 0x0F0F0F0Fu, hi = (x >> 4) & 0x0F0F0F0Fu;
+    return __byte_perm(lo | (lo >> 4), hi | (hi >> 4), 0x6420);
+}
+__device__ __forceinline__ uint2 qmm_word(const unsigned char* tile, int lane) {
+#if TF_QMM_FRAG
+    const uint4 f0 = reinterpret_cast<const uint4*>(tile)[(lane >> 2) * 2], f1 = reinterpret_cast<const uint4*>(tile)[(lane >> 2) * 2 + 1];
+    const uint32_t sel = (lane & 3) | ((lane & 3) + 4) << 4;
+    const uint32_t x = __byte_perm(__byte_perm(f0.x, f0.z, sel), __byte_perm(f1.x, f1.z, sel), 0x5410);
+    const uint32_t y = __byte_perm(__byte_perm(f0.y, f0.w, sel), __byte_perm(f1.y, f1.w, sel), 0x5410);
+    return make_uint2(qmm_unzip(x), qmm_unzip(y));
+#else
+    return reinterpret_cast<const uint2*>(tile)[lane];
+#endif
+}
+
 #if TF_FP_NATIVE
 // One byte's E2M1 codes (low nibble to the low half) as a bf16x2 pair; equals fp4pair on all 256 bytes, -0 kept.
 __device__ __forceinline__ uint32_t e2m1x2(uint32_t b) {
@@ -80,5 +97,14 @@ __device__ __forceinline__ void e2m1_pairs(uint32_t w, int q, uint32_t& b0, uint
     b1 = e2m1x2(q ? y >> 8 : y);
 }
 #endif
+
+// TF_QMM_FRAG: fp4pair(qmm word, 8q (+4)) straight from fragment word f: byte t holds the pair (low, high nibble).
+__device__ __forceinline__ uint32_t frag_pair(uint32_t f, int t) {
+#if TF_FP_NATIVE
+    return e2m1x2(f >> (8 * t));
+#else
+    return fp4pair(__byte_perm(f, f >> 4, t | (t + 4) << 8), 0);
+#endif
+}
 
 }  // namespace tf_common

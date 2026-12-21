@@ -26,9 +26,11 @@ fn paired(kind: Kind) bool {
 
 fn cols(kind: Kind) usize {
     return switch (kind) {
-        .wide, .wide2 => 256,
+        .wide => 256,
+        .wide2 => 128,
         .narrow, .narrow2 => 192,
-        .swiglu, .swiglu2 => 128,
+        .swiglu => 128,
+        .swiglu2 => 64,
     };
 }
 
@@ -42,9 +44,13 @@ fn smem(kind: Kind) u32 {
     return switch (kind) {
         .wide, .swiglu => 82992,
         .narrow => 92224,
-        .wide2, .swiglu2 => 73792,
+        .wide2, .swiglu2 => 41520,
         .narrow2 => 80720,
     };
+}
+
+fn blockThreads(kind: Kind) u32 {
+    return if (kind == .wide2 or kind == .swiglu2) 288 else 256;
 }
 
 /// The gate-3 baselines: each kernel with frag_b1's B fragments, in the same image.
@@ -90,7 +96,7 @@ const wide = down ++ [_]c.Shape{.{ .rows = 1152, .n = 6656, .k = 19968 }};
 const gate_up = [_]c.Shape{ .{ .rows = 512, .n = 19968, .k = 6656 }, .{ .rows = 129, .n = 19968, .k = 6656 }, .{ .rows = 300, .n = 19968, .k = 6656 } };
 // TF_MG_ATTN4=two: qkvg (8,704 from 6,656) and o (6,656 from 4,096) on two-term rows, Narrow2 then Wide2 past 8 tiles
 const attn = [_]c.Shape{ .{ .rows = 512, .n = 8704, .k = 6656 }, .{ .rows = 300, .n = 6656, .k = 4096 } };
-const attn_wide = [_]c.Shape{ .{ .rows = 1152, .n = 8704, .k = 6656 }, .{ .rows = 1152, .n = 6656, .k = 4096 } };
+const attn_wide = [_]c.Shape{ .{ .rows = 512, .n = 8192, .k = 6656 }, .{ .rows = 1152, .n = 8704, .k = 6656 }, .{ .rows = 1152, .n = 6656, .k = 4096 } };
 const wide2 = wide ++ attn_wide;
 const narrow2 = down ++ attn;
 
@@ -388,9 +394,10 @@ pub const Gemm = struct {
             a.add(self.dev[6]);
             a.add(self.alpha[1]);
             a.add(out);
-            for ([_]usize{ rows, n, x.k, @min(rows_t, band) }) |v| a.add(@as(c_int, @intCast(v)));
+            const b: usize = if (self.kind == .wide2 and x.k > 8192) 4 else band;
+            for ([_]usize{ rows, n, x.k, @min(rows_t, b) }) |v| a.add(@as(c_int, @intCast(v)));
             const grid: u32 = @intCast(rows_t * ((n + w - 1) / w));
-            try cuda.launch.launch(f, .{ .grid = .{ .x = grid }, .block = .{ .x = 256 }, .shared = smem(self.kind) }, self.rig.s, &a);
+            try cuda.launch.launch(f, .{ .grid = .{ .x = grid }, .block = .{ .x = blockThreads(self.kind) }, .shared = smem(self.kind) }, self.rig.s, &a);
         }
         try self.rig.s.synchronize();
     }
