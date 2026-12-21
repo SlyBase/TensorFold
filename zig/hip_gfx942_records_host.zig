@@ -13,7 +13,7 @@ test "gfx942 resources: every receiving main launch is measured and supported re
         const row = cdna.find(cdna.launchSymbol(r.launch)) orelse return error.MissingMeasurement;
         if (cdna.isUnserved(row.symbol)) unavailable += 1;
     }
-    try t.expectEqual(@as(usize, 45), unavailable);
+    try t.expectEqual(@as(usize, 40), unavailable);
     var unmeasured = records.records[0];
     unmeasured.launch.symbol = "tf_gfx942_unmeasured";
     unmeasured.launch.symbols = null;

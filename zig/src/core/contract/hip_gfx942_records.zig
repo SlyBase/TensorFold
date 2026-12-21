@@ -68,7 +68,7 @@ const muse_glimmer_vision = [_]Row{
     .{ .symbol = "tf_mgv_attention96", .usage = .{ .vgprs = 120, .sgprs = 30, .lds = 0, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
 };
 
-// NVFP4 W4A16 WMMA (group 7) postdates the pinned TSV too; measured with the same compiler: traps, then the repack.
+// NVFP4 W4A16 WMMA (group 7) and tf_embed_nvfp4 postdate the pinned TSV too; same compiler: traps, repack, gather.
 const nv4_rows = [_]Row{
     affineTrap("tf_nv4_r16", 128),
     affineTrap("tf_nv4_r32", 256),
@@ -78,7 +78,7 @@ const nv4_rows = [_]Row{
     affineTrap("tf_nv4_d128", 256),
     affineTrap("tf_nv4_d128_pair", 256),
     .{ .symbol = "tf_nv4_pack", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
-    .{ .symbol = "tf_embed_nvfp4", .usage = .{ .vgprs = 18, .sgprs = 26, .wave = 64, .bound = 256 }, .agprs = 0 },
+    .{ .symbol = "tf_embed_nvfp4", .usage = .{ .vgprs = 13, .sgprs = 25, .wave = 64, .bound = 1024 }, .agprs = 0 },
     .{ .symbol = "tf_topk_part", .usage = .{ .vgprs = 68, .sgprs = 106, .lds = 2604, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
     .{ .symbol = "tf_topk_join", .usage = .{ .vgprs = 76, .sgprs = 106, .lds = 2604, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
 };
