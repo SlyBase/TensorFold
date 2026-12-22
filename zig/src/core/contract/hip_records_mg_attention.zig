@@ -79,7 +79,7 @@ pub const records = [_]Record{
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 256, .wave = 32 },
-        .{ .vgprs = 240, .sgprs = 38, .lds = 17408, .private = 44, .bound = 256, .wave = 32 },
+        .{ .vgprs = 240, .sgprs = 45, .lds = 33792, .private = 28, .bound = 256, .wave = 32 },
     }),
     gfx12("tf_mg_attn_decode_i8", 128, .{
         .{ .vgprs = 0, .sgprs = 0, .lds = 0, .private = 0, .bound = 128, .wave = 32 },

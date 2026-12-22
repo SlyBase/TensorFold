@@ -20,6 +20,7 @@ struct ExactI8 : Exact {
 
 typedef int i32x2v __attribute__((ext_vector_type(2)));
 typedef int i32x8 __attribute__((ext_vector_type(8)));
+typedef float f32x2 __attribute__((ext_vector_type(2)));
 
 template <bool SB>
 __device__ __forceinline__ i32x8 mmai(uint2 a, uint2 b, i32x8 c) {
@@ -36,6 +37,14 @@ __device__ __forceinline__ uint2 low_bytes(const unsigned (&w)[8]) {
 
 // round-to-nearest-even of a float within +-2^22, in the low bits of x + 1.5 * 2^23
 constexpr float kRound = 12582912.f;
+constexpr int kRoundBits = 0x4B400000;
+
+// x in two consecutive VGPRs the compiler keeps apart: elements i and i + 1 of a vector op can then issue together.
+__device__ __forceinline__ f32x2 pair_of(float x) {
+    f32x2 r{x, x};
+    asm("" : "+v"(r));
+    return r;
+}
 
 // The row's 16 heads of KV head kvh as int16 at 127 * 256 / absmax a head, in signed bytes q = 256 * hi + lo; returns
 // the lane's head's absmax / (127 * 256).
@@ -63,22 +72,27 @@ __device__ __forceinline__ float load_q16(const __bf16* q, int q_ld, int row, in
     return amax / 32512.f;
 }
 
-// An INT8 page's K bytes into LDS as stored, and its key scales as sS[k 64 | v 64].
+// An INT8 page's K and V bytes into LDS as stored, and its key scales as sS[k 64 | v 64].
 template <int T>
 struct StageI8 {
     static_assert(512 % T == 0);
     static constexpr int KC = 512 / T;
-    u32x4 rk[KC], rs;
+    u32x4 rk[KC], rv[KC], rs;
     __device__ __forceinline__ void fetch(const PrefillArgs& a, long long base) {
         const u32x4* kp = reinterpret_cast<const u32x4*>(reinterpret_cast<const uint8_t*>(a.kpool) + base);
 #pragma unroll
         for (int i = 0; i < KC; ++i) rk[i] = kp[threadIdx.x + i * T];
+        const u32x4* vp = reinterpret_cast<const u32x4*>(reinterpret_cast<const uint8_t*>(a.vpool) + base);
+#pragma unroll
+        for (int i = 0; i < KC; ++i) rv[i] = vp[threadIdx.x + i * T];
         const int e = threadIdx.x & 31;
         if (threadIdx.x < 32) rs = reinterpret_cast<const u32x4*>((e < 16 ? a.kscale : a.vscale) + base / kD)[e & 15];
     }
-    __device__ __forceinline__ void stash(u32x4* sK, u32x4* sS) const {
+    __device__ __forceinline__ void stash(u32x4* sK, u32x4* sV, u32x4* sS) const {
 #pragma unroll
         for (int i = 0; i < KC; ++i) sK[threadIdx.x + i * T] = rk[i];
+#pragma unroll
+        for (int i = 0; i < KC; ++i) sV[threadIdx.x + i * T] = rv[i];
         if (threadIdx.x < 32) sS[threadIdx.x] = rs;
     }
 };
@@ -121,32 +135,37 @@ __device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (
         return key >= lo && key <= P;
     };
     float ls = 0.f, pm = 0.f;
+    const f32x2 sl2 = pair_of(sl);
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
         const f32x8 vs = sf.v(b);
+        f32x8 p;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const bool on = !PART || seen(b, i);
-            const float p = on ? __builtin_amdgcn_exp2f(s[b][i] * sl) : 0.f;
-            ls += p;
-            s[b][i] = on || F::keep_masked_p ? p * vs[i] : 0.f;  // an unwritten key's scale may be NaN
-            pm = __builtin_elementwise_maximum(pm, s[b][i]);
-        }
+        for (int i = 0; i < 8; ++i) p[i] = s[b][i] * sl2[i & 1];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) p[i] = !PART || seen(b, i) ? __builtin_amdgcn_exp2f(p[i]) : 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) ls += p[i];
+#pragma unroll  // an unwritten key's scale may be NaN
+        for (int i = 0; i < 8; ++i) s[b][i] = !PART || seen(b, i) || F::keep_masked_p ? p[i] * vs[i] : 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) pm = __builtin_elementwise_maximum(pm, s[b][i]);
     }
     pm = __builtin_elementwise_maximum(pm, swap16(pm));
     l += ls;
     const float pinv = pm > 0.f ? 255.f / pm : 0.f, ps = pm * (1.f / 255.f);
+    const f32x2 pinv2 = pair_of(pinv), ps2 = pair_of(ps);
     uint2 pf[4];
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
         unsigned y[8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) y[i] = __float_as_uint(fmaf(s[b][i], pinv, kRound));
+        for (int i = 0; i < 8; ++i) y[i] = __float_as_uint(fmaf(s[b][i], pinv2[i & 1], kRound));
         pf[b] = low_bytes(y);
     }
-    i32x8 oi[8];
+    i32x8 oi[8];  // |sum| < 2^22, so from kRound's bits it reads as the float kRound + sum
 #pragma unroll
-    for (int j = 0; j < 8; ++j) oi[j] = i32x8{};
+    for (int j = 0; j < 8; ++j) oi[j] = i32x8(kRoundBits);
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
         uint2 vn[8];
@@ -164,16 +183,17 @@ __device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (
     }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const f32x8 x = __builtin_convertvector(oi[j], f32x8);
+        const f32x8 x = __builtin_bit_cast(f32x8, oi[j]) - kRound;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) o[j][i] = fmaf(x[i], ps, o[j][i]);
+        for (int i = 0; i < 8; ++i) o[j][i] = fmaf(x[i], ps2[i & 1], o[j][i]);
     }
 }
 
-// grid (ceil(rows / 8), 2), 256 threads over an INT8 cache: prefill's block shape, K bytes staged once for 8 rows.
+// grid (ceil(rows / 8), 2), 256 threads over an INT8 cache: a wave a row, each page staged once for the block's 8 rows.
 template <class F>
 __device__ __forceinline__ void prefill_i8mm(const PrefillArgs& a) {
     __shared__ u32x4 sK[2][512];
+    __shared__ u32x4 sV[2][512];
     __shared__ u32x4 sS[2][32];
     constexpr int W = kPrefillWaves;
     const int kvh = blockIdx.y;
@@ -194,11 +214,10 @@ __device__ __forceinline__ void prefill_i8mm(const PrefillArgs& a) {
     StageI8<W * 32> st;
     long long base = page_base(page_of(a.table, a.wrap, t0 * 64), a.count, kvh);
     st.fetch(a, base);
-    st.stash(sK[0], sS[0]);
+    st.stash(sK[0], sV[0], sS[0]);
     __syncthreads();
     int buf = 0;
     for (int t = t0; t <= t1; ++t) {
-        const long long vbase = base;
         const bool has_next = t < t1;
         if (has_next) {
             base = page_base(page_of(a.table, a.wrap, (t + 1) * 64), a.count, kvh);
@@ -207,14 +226,15 @@ __device__ __forceinline__ void prefill_i8mm(const PrefillArgs& a) {
         const int k0 = t * 64;
         if (live && k0 + 63 >= lo && t <= tl) {
             const uint2* k2 = reinterpret_cast<const uint2*>(sK[buf]);
+            const uint2* v2 = reinterpret_cast<const uint2*>(sV[buf]);
             const LdsScale sf{reinterpret_cast<const float*>(sS[buf])};
             const auto kf = [&](int b, int s) { return k2[(8 * b + s) * 32 + lane]; };
-            const auto vf = [&](int b, int j) { return page_frag<CacheFmt::I8>(a.vpool, vbase, 4 * j + b); };
+            const auto vf = [&](int b, int j) { return v2[(4 * j + b) * 32 + lane]; };
             if (k0 >= lo && k0 + 63 <= P) tile_i8_step<false, F>(qf, ql, o, l, k0, lo, P, sl, sf, kf, vf);
             else tile_i8_step<true, F>(qf, ql, o, l, k0, lo, P, sl, sf, kf, vf);
         }
         if (has_next) {
-            st.stash(sK[buf ^ 1], sS[buf ^ 1]);
+            st.stash(sK[buf ^ 1], sV[buf ^ 1], sS[buf ^ 1]);
             __syncthreads();
         }
         buf ^= 1;
