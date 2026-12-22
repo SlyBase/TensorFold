@@ -78,6 +78,11 @@ pub const Engine = struct {
     /// The prompt cache's device bytes and the states it keeps at most (0: any number).
     cache_bytes: usize = 0,
     cache_slots: usize = 0,
+    /// What the global pages were sized in, for the startup line.
+    budget: Budget = .{},
+
+    /// Device bytes the global pages could take, and the bytes held back from them.
+    pub const Budget = struct { room: usize = 0, reserve: usize = 0 };
 
     /// `cache_gib`: --prompt-cache-gib (null: at most 1 GiB past the rings); `spare`, `stream_spare`: drafter bytes.
     pub const Options = struct { window: usize, streams: usize, chunk: usize = default_chunk, fixed: bool = false, narrow: bool = false, cache_gib: ?f64 = null, cache_slots: usize = 0, spare: usize = 0, stream_spare: usize = 0 };
@@ -101,6 +106,7 @@ pub const Engine = struct {
         e.sized = false;
         e.cache_bytes = 0;
         e.cache_slots = 0;
+        e.budget = .{};
         e.taps = null;
         e.graphs = Graphs.init(a);
         errdefer e.graphs.deinit();
@@ -148,6 +154,7 @@ pub const Engine = struct {
         const left = room - plan.fixedBytes(o.window, fit, chunk, o.stream_spare);
         const cache = try cacheAsked(o.cache_gib) orelse default_cache;
         const pages = @min(left / kv.fullPageBytes(), fit * kv.pagesFor(o.window), plan.max_pages);
+        e.budget = .{ .room = left, .reserve = reserve };
         e.chunk = chunk;
         e.window = o.window;
         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
@@ -168,6 +175,7 @@ pub const Engine = struct {
         const most = @min(fit * kv.pagesFor(e.window), plan.max_pages);
         const extra = (free -| reserve -| floor -| keep) / kv.fullPageBytes();
         const pages = @min(e.kv.plan.pages + extra, most);
+        e.budget = .{ .room = e.kv.plan.poolBytes() + (free -| reserve -| floor -| keep), .reserve = reserve + floor };
         if (pages <= e.kv.plan.pages) return 0;
         const had = e.kv.plan.pages;
         try e.stream.synchronize();
