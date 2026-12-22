@@ -1,10 +1,11 @@
-//! Muse Glimmer prompt-cache states on HIP: the whole pages a cut at `at` reads, kept in pinned host memory.
+//! Muse Glimmer prompt-cache states on HIP: the pages and tapped rows a cut at `at` reads, in pinned host memory.
 const std = @import("std");
 const hip = @import("hip");
 const c = @import("muse_glimmer_config");
 const kv = @import("kv.zig");
 
 const attn = hip.mg_attention;
+const tap_window = @import("hip_serve").draft_config.tap_window;
 
 pub const plane_page = kv.plane_page;
 pub const planes = kv.planes;
@@ -20,9 +21,17 @@ pub fn span(kind: kv.Kind, at: usize) Span {
     return .{ .first = first, .n = last - first + 1 };
 }
 
-/// Device bytes of a state at `at` over every layer.
-pub fn bytes(at: usize) u64 {
-    return @as(u64, c.slidingLayers() * span(.ring, at).n) * kv.layerPageBytes(.ring) + @as(u64, c.fullLayers() * span(.full, at).n) * kv.layerPageBytes(.full);
+/// Tapped rows a state keeps: those below `at` the drafter's window reads.
+pub fn taps(at: usize) usize {
+    return @min(at, tap_window);
+}
+
+/// A slot's tap ring: its device address, its rows and a row's bytes (0: no drafter, no rows kept).
+pub const TapRing = struct { base: u64 = 0, rows: usize = 0, row: usize = 0 };
+
+/// Bytes of a state at `at`: every layer's pages, then its tapped rows of `tap_row` bytes.
+pub fn bytes(at: usize, tap_row: usize) u64 {
+    return @as(u64, taps(at)) * tap_row + @as(u64, c.slidingLayers() * span(.ring, at).n) * kv.layerPageBytes(.ring) + @as(u64, c.fullLayers() * span(.full, at).n) * kv.layerPageBytes(.full);
 }
 
 /// Consecutive pages of a span: `count` state pages from `index` (within the span) lie in pool pages from `page`.
@@ -51,20 +60,24 @@ pub fn runs(kind: kv.Kind, row: []const u32, at: usize, out: []Run) ![]Run {
 /// Most runs any span can split into: one a page.
 pub const most_runs = @max(attn.ringPages(c.sliding_window, attn.page), 1) + 1;
 
-/// A kept state in pinned host memory (none of the device's): every layer's pages at `at`, plane by plane.
+/// A kept state in pinned host memory (none of the device's): every layer's pages plane by plane, then tapped rows.
 pub const Saved = struct {
     at: u32,
+    len: usize,
     buf: hip.HostBuffer,
 };
 
 /// Where a copy goes: out of the pools into a state (`save`), or back (`restore`).
 pub const Way = enum { save, restore };
 
-/// One copy of `len` bytes between layer `layer`'s pool byte `pool` and the state's byte `off`.
-pub const Copy = struct { layer: usize, pool: u64, off: usize, len: usize };
+/// The device side of a copy: a byte of a layer's pool, or a device address in the slot's tap ring.
+pub const Device = union(enum) { pool: struct { layer: usize, at: u64 }, tap: u64 };
 
-/// Every copy between `k`'s slot `slot` and a state at `at`, in the state's byte order, through `f(ctx, copy)`.
-pub fn each(k: *const kv.Kv, slot: usize, at: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), Copy) anyerror!void) !void {
+/// One copy of `len` bytes between the device and the state's byte `off`.
+pub const Copy = struct { dev: Device, off: usize, len: usize };
+
+/// Every copy between `k`'s slot `slot`, its tap `ring` and a state at `at`, in byte order, through `f(ctx, copy)`.
+pub fn each(k: *const kv.Kv, slot: usize, ring: TapRing, at: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), Copy) anyerror!void) !void {
     var off: usize = 0;
     for (0..c.layers) |li| {
         const kind = kv.kindOf(li);
@@ -79,12 +92,21 @@ pub fn each(k: *const kv.Kv, slot: usize, at: usize, ctx: anytype, comptime f: f
             var i: usize = 0;
             while (i < s.n) {
                 const r = runAt(kind, row, s, i);
-                try f(ctx, .{ .layer = li, .pool = plane + @as(u64, r.page) * pb, .off = off + r.index * pb, .len = r.count * pb });
+                try f(ctx, .{ .dev = .{ .pool = .{ .layer = li, .at = plane + @as(u64, r.page) * pb } }, .off = off + r.index * pb, .len = r.count * pb });
                 i += r.count;
             }
             off += s.n * pb;
             plane += count * pb;
         }
+    }
+    if (ring.row == 0) return;
+    var p = at - taps(at);
+    while (p < at) {
+        const from = p % ring.rows;
+        const n = @min(at - p, ring.rows - from);
+        try f(ctx, .{ .dev = .{ .tap = ring.base + from * ring.row }, .off = off, .len = n * ring.row });
+        off += n * ring.row;
+        p += n;
     }
 }
 
@@ -106,7 +128,10 @@ const Host = struct { buf: hip.HostBuffer, way: Way, stream: hip.Stream, pools: 
 
 fn copyOne(d: Host, cp: Copy) anyerror!void {
     if (cp.off + cp.len > d.buf.bytes.len) return error.PastSaved;
-    const dev: hip.abi.DevicePtr = @ptrFromInt(d.pools.pools[cp.layer].base() + cp.pool);
+    const dev: hip.abi.DevicePtr = @ptrFromInt(switch (cp.dev) {
+        .pool => |x| d.pools.pools[x.layer].base() + x.at,
+        .tap => |x| x,
+    });
     const host = d.buf.bytes[cp.off..].ptr;
     switch (d.way) {
         .save => try hip.runtime.check(d.buf.r.api.hipMemcpyDtoHAsync(host, dev, cp.len, d.stream.handle)),
@@ -114,26 +139,27 @@ fn copyOne(d: Host, cp: Copy) anyerror!void {
     }
 }
 
-/// Slot `slot`'s pages at `at`, copied on `stream`; its host bytes are whole once that stream passes the copies.
-pub fn save(gpa: std.mem.Allocator, r: *const hip.Runtime, stream: hip.Stream, k: *const kv.Kv, slot: usize, at: u32) !*Saved {
-    const saved = try blank(gpa, r, at);
+/// Slot `slot`'s pages and tapped rows at `at`; the host bytes are whole once `stream` passes the copies.
+pub fn save(gpa: std.mem.Allocator, r: *const hip.Runtime, stream: hip.Stream, k: *const kv.Kv, slot: usize, ring: TapRing, at: u32) !*Saved {
+    const saved = try blank(gpa, r, at, ring.row);
     errdefer drop(gpa, saved);
-    try each(k, slot, at, Host{ .buf = saved.buf, .way = .save, .stream = stream, .pools = k }, copyOne);
+    try each(k, slot, ring, at, Host{ .buf = saved.buf, .way = .save, .stream = stream, .pools = k }, copyOne);
     return saved;
 }
 
 /// An empty state at `at`, for the disk tier to fill before it restores.
-pub fn blank(gpa: std.mem.Allocator, r: *const hip.Runtime, at: u32) !*Saved {
-    var buf = try hip.HostBuffer.alloc(r, @max(bytes(at), 256));
+pub fn blank(gpa: std.mem.Allocator, r: *const hip.Runtime, at: u32, tap_row: usize) !*Saved {
+    const len: usize = @intCast(bytes(at, tap_row));
+    var buf = try hip.HostBuffer.alloc(r, @max(len, 256));
     errdefer buf.free();
     const saved = try gpa.create(Saved);
-    saved.* = .{ .at = at, .buf = buf };
+    saved.* = .{ .at = at, .len = len, .buf = buf };
     return saved;
 }
 
-/// The state's pages into slot `slot` on `stream`: each page to the slot's page of the same position.
-pub fn restore(stream: hip.Stream, k: *const kv.Kv, slot: usize, saved: *const Saved) !void {
-    try each(k, slot, saved.at, Host{ .buf = saved.buf, .way = .restore, .stream = stream, .pools = k }, copyOne);
+/// The state into slot `slot` on `stream`: each page and tapped row to the slot's place of the same position.
+pub fn restore(stream: hip.Stream, k: *const kv.Kv, slot: usize, ring: TapRing, saved: *const Saved) !void {
+    try each(k, slot, ring, saved.at, Host{ .buf = saved.buf, .way = .restore, .stream = stream, .pools = k }, copyOne);
 }
 
 /// The state freed; copies into or out of it on any stream have finished.
@@ -153,7 +179,9 @@ test "muse_glimmer hip snap: sliding layers keep the pages of the 2047 positions
     try testing.expectEqual(Span{ .first = 1, .n = 33 }, span(.ring, 2113));
     try testing.expectEqual(Span{ .first = 0, .n = 512 }, span(.full, 32768));
     try testing.expectEqual(Span{ .first = 0, .n = 513 }, span(.full, 32769));
-    try testing.expectEqual(@as(u64, 39 * 33 * kv.page_bytes + 13 * 40 * kv.layerPageBytes(.full)), bytes(2500));
+    try testing.expectEqual(@as(u64, 39 * 33 * kv.page_bytes + 13 * 40 * kv.layerPageBytes(.full)), bytes(2500, 0));
+    try testing.expectEqual(bytes(2500, 0) + 2048 * 66560, bytes(2500, 66560));
+    try testing.expectEqual(bytes(100, 0) + 100 * 66560, bytes(100, 66560));
     try testing.expect(most_runs >= span(.ring, 100000).n + 1);
 }
 
@@ -213,8 +241,11 @@ test "muse_glimmer hip snap: the copies fill a state's bytes in order, over ever
     const k: kv.Kv = .{ .plan = p, .pools = undefined, .tables = undefined, .owned = &words, .book = undefined, .leases = &leases };
     for ([_]usize{ 1, 64, 2047, 2049, 5000, 8192 }) |at| for (0..2) |slot| {
         var end: usize = 0;
-        try each(&k, slot, at, Tally{ .end = &end }, Tally.add);
-        try testing.expectEqual(bytes(at), end);
+        try each(&k, slot, .{}, at, Tally{ .end = &end }, Tally.add);
+        try testing.expectEqual(bytes(at, 0), end);
+        end = 0;
+        try each(&k, slot, .{ .base = 4096, .rows = 2304, .row = 66560 }, at, Tally{ .end = &end }, Tally.add);
+        try testing.expectEqual(bytes(at, 66560), end);
     };
 }
 

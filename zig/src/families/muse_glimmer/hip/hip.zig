@@ -20,5 +20,6 @@ test {
     _ = @import("plan.zig");
     _ = native;
     _ = draft;
+    _ = @import("resume_test.zig");
     @import("std").testing.refAllDecls(lanes.Hip);
 }

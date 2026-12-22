@@ -6,6 +6,7 @@ const lanes = @import("lanes");
 const serve = @import("hip_serve");
 const c = @import("muse_glimmer_config");
 const eng = @import("engine.zig");
+const snap = @import("snap.zig");
 
 const quant = core.quant;
 const dcfg = serve.draft_config;
@@ -118,6 +119,11 @@ pub const Taps = struct {
     /// The engine's hook: every forward then writes its tapped layers' rows into their slots' rings.
     pub fn sink(t: *Taps) eng.TapSink {
         return .{ .ctx = t, .layers = t.spec.layers[0..t.spec.n], .take = take, .takePlan = takePlan };
+    }
+
+    /// Slot `slot`'s ring as a kept state reads and writes it.
+    pub fn ring(t: *const Taps, slot: usize) snap.TapRing {
+        return .{ .base = t.rings[slot].base(), .rows = t.spec.rows, .row = rowBytes(t.spec.n) };
     }
 
     fn takePlan(ctx: *anyopaque, layer: u32, h: u64, pos: u64, slot: u64, rows: usize, _: hip.Stream) anyerror!void {

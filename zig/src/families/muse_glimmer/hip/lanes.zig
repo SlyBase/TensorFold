@@ -38,8 +38,6 @@ pub const max_images = 8;
 
 /// A raw prompt sent again keeps its state this near its end, so a third send resumes (CUDA's snap_repeat_min).
 pub const repeat_min: u32 = 16;
-/// A restored prompt re-runs the rows a DFlash-2 drafter reads (window plus a block): it keeps no taps in the cache.
-pub const rerun_rows: usize = @import("muse_glimmer_config").sliding_window + 16;
 
 /// The prompt cache's rules: cuts at any row of the family's own chunks, the head reading no token past its row.
 pub fn cacheRules(chunk: usize) pc.Rules {
@@ -60,8 +58,8 @@ pub const Hip = struct {
     store: pc.Store,
     /// The drafter's tap rings, when --drafter loaded one.
     taps: ?*mdraft.Taps = null,
-    /// Disk prompt-cache identity facts captured after sizing.
-    disk_facts: [6]u64,
+    /// Disk prompt-cache identity facts, set when `kept` offers the states.
+    disk_facts: [7]u64 = @splat(0),
     const Shared = glue.Backend(Hip);
     pub const backend = Shared.backend;
 
@@ -70,7 +68,7 @@ pub const Hip = struct {
         errdefer a.destroy(h);
         const taken = try a.alloc(bool, e.streams());
         @memset(taken, false);
-        h.* = .{ .gpa = a, .e = e, .streams = .init(a), .tp = .{ .gpa = a }, .taken = taken, .store = pc.Store.init(a, .{ .ptr = h, .vtable = &snapshots }, cacheRules(e.chunk), e.cache_bytes), .disk_facts = disk.facts() };
+        h.* = .{ .gpa = a, .e = e, .streams = .init(a), .tp = .{ .gpa = a }, .taken = taken, .store = pc.Store.init(a, .{ .ptr = h, .vtable = &snapshots }, cacheRules(e.chunk), e.cache_bytes) };
         if (e.cache_slots > 0) h.store.most = e.cache_slots;
         return h;
     }
@@ -113,6 +111,7 @@ pub const Hip = struct {
         const lane = try h.gpa.create(Lane);
         errdefer h.gpa.destroy(lane);
         s.cached = 0;
+        s.rebuilt = null;
         const from = h.resumeAt(s, slot, ids.len);
         lane.* = .{ .slot = slot, .stream = s, .len = from, .fill = glue.Fill.init(from, s.reuse.marks) };
         lane.id = try h.streams.idOf(s);
@@ -152,7 +151,7 @@ pub const Hip = struct {
         return past_pool;
     }
 
-    /// The kept state into `slot`, where the pass starts (0: none or refused); a drafting stream re-runs its rows.
+    /// The kept state into `slot`, where the pass starts (0: none or refused); the drafter reads its taps.
     fn resumeAt(h: *Hip, s: *lanes.Stream, slot: usize, len: usize) usize {
         const saved = s.reuse.saved orelse return 0;
         const k: *const snap.Saved = @ptrCast(@alignCast(saved));
@@ -160,20 +159,26 @@ pub const Hip = struct {
             s.reuse_failed = true;
             return 0;
         }
-        snap.restore(h.e.stream, &h.e.kv, slot, k) catch |err| {
+        snap.restore(h.e.stream, &h.e.kv, slot, h.tapRing(slot), k) catch |err| {
             s.reuse_failed = true;
             s.reuse_error = err;
             return 0;
         };
         s.cached = k.at;
-        if (h.e.taps != null and s.drafts) {
-            const from = (len - 1) -| rerun_rows;
-            if (from < k.at) {
-                s.rebuilt = @intCast(from);
-                return from;
-            }
-        }
+        // the drafter absorbs its window's rows from the state's tapped ones: the target re-runs none
+        const from = (len - 1) -| serve.draft_config.tap_window;
+        if (h.taps != null and s.drafts and from < k.at) s.rebuilt = @intCast(from);
         return k.at;
+    }
+
+    /// Slot `slot`'s tap ring for its kept states (no rows without a drafter).
+    fn tapRing(h: *const Hip, slot: usize) snap.TapRing {
+        return if (h.taps) |t| t.ring(slot) else .{};
+    }
+
+    /// Bytes of a tapped row in a kept state (0 without a drafter).
+    pub fn tapRow(h: *const Hip) usize {
+        return if (h.taps) |t| mdraft.rowBytes(t.spec.n) else 0;
     }
 
     /// The prompt's images through the tower into the lane's rows, on the engine's stream; restored ones are skipped.
@@ -268,15 +273,15 @@ pub const Hip = struct {
         return @ptrCast(@alignCast(ptr));
     }
 
-    fn snapBytes(_: *anyopaque, at: u32) u64 {
-        return snap.bytes(at);
+    fn snapBytes(ptr: *anyopaque, at: u32) u64 {
+        return snap.bytes(at, of(ptr).tapRow());
     }
 
     fn snapSave(ptr: *anyopaque, owner: ?*anyopaque, at: u32) !pc.Saved {
         const h = of(ptr);
         const lane = try h.streams.get(@ptrCast(@alignCast(owner orelse return error.UnknownStream)));
         if (lane.len != at) return error.NotAtMark;
-        return @ptrCast(try snap.save(h.gpa, &h.e.driver, h.e.stream, &h.e.kv, lane.slot, at));
+        return @ptrCast(try snap.save(h.gpa, &h.e.driver, h.e.stream, &h.e.kv, lane.slot, h.tapRing(lane.slot), at));
     }
 
     fn snapRestore(_: *anyopaque, _: ?*anyopaque, _: pc.Saved) !void {
@@ -296,8 +301,8 @@ pub const Hip = struct {
     /// The states' disk image (disk.zig), copied on the engine's stream.
     pub const image: pc.rows.Image = .{ .parts = imageParts, .gather = imageGather, .blank = imageBlank, .scatter = imageScatter };
 
-    fn imageParts(_: *anyopaque, at: u32, out: *std.ArrayList(pc.rows.image.Part), a: std.mem.Allocator) anyerror!void {
-        try disk.parts(at, out, a);
+    fn imageParts(ptr: *anyopaque, at: u32, out: *std.ArrayList(pc.rows.image.Part), a: std.mem.Allocator) anyerror!void {
+        try disk.parts(at, of(ptr).tapRow(), out, a);
     }
 
     fn imageCopy(ptr: *anyopaque, saved: pc.Saved, ranges: []const pc.rows.image.Range, host: []u8, out: bool) !void {
@@ -317,11 +322,12 @@ pub const Hip = struct {
     fn imageBlank(ptr: *anyopaque, at: u32) anyerror!pc.Saved {
         const h = of(ptr);
         glue.bind(&h.e.ctx);
-        return @ptrCast(try snap.blank(h.gpa, &h.e.driver, at));
+        return @ptrCast(try snap.blank(h.gpa, &h.e.driver, at, h.tapRow()));
     }
 
     /// The disk tier's view of the cache (--prompt-cache-disk).
     pub fn kept(h: *Hip) serve.Kept {
+        h.disk_facts = disk.facts(h.tapRow());
         return .{ .ctx = h, .image = &image, .facts = &h.disk_facts, .longest = @intCast(h.e.window), .save = keptSave, .drop = snapDrop };
     }
 
