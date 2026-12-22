@@ -303,7 +303,7 @@ pub const Kv = struct {
             made -= 1;
         };
         for (&kv.pools, 0..) |*b, li| if (kindOf(li) == .full) {
-            b.* = try DeviceBuffer.alloc(r, @as(usize, p.count(.full)) * page_bytes);
+            b.* = try DeviceBuffer.alloc(r, @as(usize, p.count(.full)) * layerPageBytes(.full));
             made += 1;
         };
     }
