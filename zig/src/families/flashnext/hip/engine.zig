@@ -223,6 +223,7 @@ pub const Engine = struct {
         e.vision = try vision.Vision.openOptional(gpa, io, &e.driver, e.stream, &e.lib, dir, e.cfg.hidden, e.cfg.vocab, o.vision, o.world, e.act == .bf16);
         errdefer if (e.vision) |v| v.deinit();
         if (exl3 and o.policy.head_screen == .on and o.policy.kernels != .reference) e.weights.model.head_screen = try @import("head_screen.zig").build(gpa, &e.driver, &e.lib, e.stream, e.weights.model.head, &e.weights.buffers);
+        if (exl3 and hip.ops.f1.enabled()) try @import("f1_pack.zig").apply(gpa, &e.driver, &e.lib, e.stream, e.weights.layers, &e.weights.buffers, o.policy.exl3_int8 == .on and o.policy.kernels != .reference and e.lib.exl3_prefill_on);
         e.arena = try hip.Arena.init(&e.driver, try e.fittedScratch());
         errdefer e.arena.deinit();
         if (exl3) if (e.weights.model.mtp) |*h| {
@@ -256,6 +257,7 @@ pub const Engine = struct {
             .{ e.graphs.captured, @as(f64, @floatFromInt(e.graphs.capture_ns)) / @as(f64, @floatFromInt(e.graphs.captured)) / 1e6, e.graphs.replayed, e.graphs.rounds },
         );
         e.graphs.deinit();
+        if (hip.ops.f1.enabled()) hip.ops.f1.requireHits(true) catch std.log.warn("TF_R1_F1=1: the INT8 copies were never used (no prefill of 17..511 rows ran, or the dense_hc dispatch did not take them)", .{});
         e.deinitRollback();
         e.pool.deinit(e.gpa);
         if (e.prompt_tap) |*b| b.free();

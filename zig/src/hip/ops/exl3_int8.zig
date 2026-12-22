@@ -12,6 +12,7 @@ const Matrix = quant.exl3.Matrix;
 const exl3_ops = @import("exl3.zig");
 const w4a8_min_rows = exl3_ops.w4a8_min_rows;
 const storedMatrix = exl3_ops.storedMatrix;
+const f1 = @import("exl3_f1.zig");
 
 /// Rows from which a dense prompt GEMM decodes its trellis once into an int8 scratch instead of per 256-row tile.
 pub const prepack_min_rows: usize = 512;
@@ -238,7 +239,12 @@ pub fn denseHc(o: Ops, xq: u64, x_scale: u64, x_sum: u64, proj: Projection, m: u
     defer o.arena.release(mark);
     var mats = [1]w4a8.DenseMat{.{ .xq = 0, .x_scale = 0, .x_sum = 0, .t = 0, .stride_k = 0, .stride_nb = 0, .svh = 0, .y = 0, .y_kind = 0, .n = @intCast(proj.n) }};
     const wide = try prepackNbMats(o, h.halves, &.{h}, &mats, proj.k, m);
-    const b: B = if (wide) .{ .t = mats[0].t, .stride_k = mats[0].stride_k, .stride_nb = mats[0].stride_nb, .pre = true } else try weights(o, h, proj.k, proj.n, m);
+    const b: B = if (wide) .{ .t = mats[0].t, .stride_k = mats[0].stride_k, .stride_nb = mats[0].stride_nb, .pre = true } else if (f1.usable(o.prefill, o.window, m, h.int8_pre, proj.k, proj.n)) blk: {
+        // F1: the load-time uint8 copy for 17..511 prefill rows (dense_hc pre); decode and verify never get here
+        const st = f1.strides(h.packed_nb, proj.k, proj.n);
+        f1.recordHit();
+        break :blk .{ .t = h.int8_pre, .stride_k = st.stride_k, .stride_nb = st.stride_nb, .pre = true };
+    } else try weights(o, h, proj.k, proj.n, m);
     const args: ptw1.DenseHcArgs = .{
         .xq = xq,
         .x_scale = x_scale,

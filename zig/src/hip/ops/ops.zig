@@ -15,6 +15,7 @@ const draw = @import("draw.zig");
 const tp = @import("tp.zig");
 pub const mamba = @import("mamba.zig");
 pub const exl3 = @import("exl3.zig");
+pub const f1 = @import("exl3_f1.zig");
 /// The DFlash2 drafter's ops (tap gathers, key ring, dynamic conv, block attention).
 pub const draft = @import("draft.zig");
 

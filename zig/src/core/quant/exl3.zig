@@ -15,6 +15,9 @@ pub const Matrix = struct {
     mul24: bool = false,
     /// True when mul24 trellis words are packed as [N/128, K/16, 8_tiles, 4*halves] u32 bursts.
     packed_nb: bool = false,
+    /// F1 (TF_R1_F1=1): device address of a load-time uint8 prepack copy (1 B a weight, `trellis` order), 0 = none.
+    /// Read only by prefill rows 17..511 outside windows; decode and verify keep `trellis`.
+    int8_pre: u64 = 0,
 };
 
 /// The bits of a stored trellis from its tile's last dimension (16 a bit), null for a half-bit or odd width.
