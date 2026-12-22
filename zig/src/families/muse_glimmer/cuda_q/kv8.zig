@@ -12,7 +12,7 @@ pub const max_segs: usize = 8;
 pub const pattn_rows: usize = 16;
 pub const pattn_heads: usize = 4;
 pub const pattn_threads: usize = 128;
-pub const pattn_smem: u32 = 64 * 128 * 2 + 64 * 128 + 2 * 64 * 4;
+pub const pattn_smem: u32 = 2 * (64 * 128 + 64 * 4);
 pub const scale: f32 = 1.0 / @sqrt(@as(f32, c.head_dim));
 
 /// TF_MG_CUDA_KV: global NoPE KV cache format on CUDA (default i8_wht).
@@ -143,6 +143,6 @@ test "kv8 format default, shared bytes, and AttnSegsI8 ABI size" {
     try std.testing.expectEqual(KvFmt.i8_wht, selectKvFmt(null));
     try std.testing.expectEqual(KvFmt.bf16, selectKvFmt(0));
     try std.testing.expectEqual(KvFmt.i8_wht, selectKvFmt(1));
-    try std.testing.expectEqual(@as(u32, 25088), pattn_smem);
+    try std.testing.expectEqual(@as(u32, 16896), pattn_smem);
     try std.testing.expectEqual(@as(usize, 432), @sizeOf(AttnSegsI8));
 }

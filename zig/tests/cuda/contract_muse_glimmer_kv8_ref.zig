@@ -16,7 +16,7 @@ pub const kv_width: usize = kv_heads * head_dim;
 pub const page_tokens: usize = 512;
 pub const gate_ld: usize = 2 * q_width;
 pub const attn_scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
-pub const pattn_smem: u32 = 64 * 128 * 2 + 64 * 128 + 2 * 64 * 4;
+pub const pattn_smem: u32 = 2 * (64 * 128 + 64 * 4);
 pub const layer_page_bytes: usize = page_tokens * (kv_width * 2 + kv_heads * 2 * 4);
 const wht_scale_f64: f64 = 1.0 / @sqrt(@as(f64, head_dim));
 
@@ -61,8 +61,46 @@ fn noSums(_: c.Shape) usize {
     return 0;
 }
 
+const key_tile: usize = 64;
+
+/// A prompt row's query as the kernel reads it: s8 codes, rounded in fp32, times the row's scale.
+fn int8Query(q: []const u16, out: *[head_dim]f64) void {
+    var m: f32 = 0.0;
+    for (q) |x| {
+        const a = @abs(@as(f32, @floatCast(c.fromBf16(x))));
+        m = if (std.math.isNan(a) or std.math.isNan(m)) std.math.nan(f32) else @max(m, a);
+    }
+    if (!std.math.isFinite(m)) return for (out) |*o| {
+        o.* = std.math.nan(f64);
+    };
+    const inv: f32 = if (m > 0.0) 127.0 / m else 0.0;
+    for (q, out) |x, *o| {
+        const magic: f32 = 12582912.0;
+        const code = @mulAdd(f32, @floatCast(c.fromBf16(x)), inv, magic) - magic;
+        o.* = @as(f64, code) * @as(f64, m) / 127.0;
+    }
+}
+
+/// Prompt weights times value scales as the kernel's UINT8 codes: each 64-key tile rounds to 1/255 of its largest.
+fn uint8Weights(w: []f64) void {
+    var at: usize = 0;
+    while (at < w.len) : (at += key_tile) {
+        const tile = w[at..@min(w.len, at + key_tile)];
+        var m: f64 = 0.0;
+        for (tile) |x| m = if (std.math.isNan(x) or std.math.isNan(m)) std.math.nan(f64) else @max(m, x);
+        if (!std.math.isFinite(m)) {
+            @memset(tile, m);
+        } else if (m > 0.0) {
+            for (tile) |*x| x.* = @round(x.* * 255.0 / m) * m / 255.0;
+        }
+    }
+}
+
+pub const Codes = enum { exact, int8 };
+
 /// FP64 reference for causal attention over i8_wht K/V + inverse WHT-128 (+ optional sigmoid gate).
 pub fn refAttnRow(
+    codes: Codes,
     q_row: []const u16,
     kc: []const i8,
     vc: []const i8,
@@ -78,7 +116,10 @@ pub fn refAttnRow(
     for (0..q_heads) |h| {
         const hk = h / group;
         var qv: [head_dim]f64 = undefined;
-        for (0..head_dim) |d| qv[d] = c.fromBf16(q_row[h * head_dim + d]);
+        const q = q_row[h * head_dim ..][0..head_dim];
+        if (codes == .int8) int8Query(q, &qv) else for (&qv, q) |*x, b| {
+            x.* = c.fromBf16(b);
+        }
         var max_s: f64 = -std.math.inf(f64);
         var scores_buf: [2048]f64 = undefined;
         const scores = scores_buf[0..limit];
@@ -97,10 +138,13 @@ pub fn refAttnRow(
         var den: f64 = 0.0;
         var out: [head_dim]f64 = @splat(0.0);
         var amag: [head_dim]f64 = @splat(0.0);
-        for (0..limit) |k| {
-            const p = @exp(scores[k] - max_s);
+        for (scores, 0..) |*s, k| {
+            const p = @exp(s.* - max_s);
             den += p;
-            const pv = p * @as(f64, vs[k * kv_heads + hk]);
+            s.* = p * @as(f64, vs[k * kv_heads + hk]);
+        }
+        if (codes == .int8) uint8Weights(scores);
+        for (scores, 0..) |pv, k| {
             const vbase = (k * kv_heads + hk) * head_dim;
             for (0..head_dim) |d| {
                 const term = pv * @as(f64, @floatFromInt(vc[vbase + d]));
@@ -131,13 +175,14 @@ pub fn refAttnRow(
     }
 }
 
-/// Gate 4 stress K/V fill: identical keys (all p=1) and mirrored BF16-exact V cancellation over `n_vis` keys.
-pub fn fillStressKv(n_vis: usize, kc: []i8, vc: []i8, ks: []f32, vs: []f32) void {
+/// Gate 4 stress K/V fill: identical keys (all p=1) and mirrored V cancellation over `n_vis` keys, exact in `codes`.
+pub fn fillStressKv(codes: Codes, n_vis: usize, kc: []i8, vc: []i8, ks: []f32, vs: []f32) void {
     @memset(kc, 0);
     @memset(ks, 1.0);
     @memset(vc, 0);
     @memset(vs, 0.0);
     const h = n_vis / 2;
+    const top: f32 = if (codes == .int8) 63.75 else 64.0;
     for (0..h) |i| {
         for (0..kv_heads) |kh| {
             const p0 = i * kv_heads + kh;
@@ -149,8 +194,8 @@ pub fn fillStressKv(n_vis: usize, kc: []i8, vc: []i8, ks: []f32, vs: []f32) void
                 @memset(vc[p1 * head_dim ..][0..head_dim], -2);
             } else {
                 const code: i8 = @intCast(65 + 2 * (i % 31));
-                vs[p0] = 64.0;
-                vs[p1] = 64.0;
+                vs[p0] = top;
+                vs[p1] = top;
                 @memset(vc[p0 * head_dim ..][0..head_dim], code);
                 @memset(vc[p1 * head_dim ..][0..head_dim], -code);
             }
@@ -160,6 +205,7 @@ pub fn fillStressKv(n_vis: usize, kc: []i8, vc: []i8, ks: []f32, vs: []f32) void
 
 /// Gate 4 simulator for uniform-score (p=1) stress rows in accumulator `acc` and summation `order`.
 pub fn simAttnRow(
+    codes: Codes,
     vc: []const i8,
     vs: []const f32,
     gate_row: ?[]const u16,
@@ -177,8 +223,12 @@ pub fn simAttnRow(
     const den = rows_.sumIn(acc, order, ones);
     for (0..kv_heads) |kh| {
         var vec: [head_dim]f64 = undefined;
+        var w_buf: [2048]f64 = undefined;
+        const w = w_buf[0..limit];
+        for (w, 0..) |*x, k| x.* = vs[k * kv_heads + kh];
+        if (codes == .int8) uint8Weights(w);
         for (0..head_dim) |d| {
-            for (0..limit) |k| terms[k] = @as(f64, @floatFromInt(vc[(k * kv_heads + kh) * head_dim + d])) * @as(f64, vs[k * kv_heads + kh]);
+            for (0..limit) |k| terms[k] = @as(f64, @floatFromInt(vc[(k * kv_heads + kh) * head_dim + d])) * w[k];
             vec[d] = rows_.sumIn(acc, order, terms) / den;
         }
         wht128(&vec);

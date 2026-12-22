@@ -94,7 +94,7 @@ pub const PattnI8Wht = struct {
         if (fill == .stress) {
             @memset(self.q, 0);
             @memset(self.gate, 0);
-            ref.fillStressKv(shape.k + 1, self.kc, self.vc, self.ks, self.vs);
+            ref.fillStressKv(.int8, shape.k + 1, self.kc, self.vc, self.ks, self.vs);
         } else {
             for (self.q) |*x| x.* = c.toBf16(rng.floatNorm(f32) * 0.5);
             for (self.gate) |*x| x.* = c.toBf16(rng.floatNorm(f32) * 1.2);
@@ -161,7 +161,7 @@ pub const PattnI8Wht = struct {
     pub fn reference(self: *PattnI8Wht, want: []f64, mag: []f64) !void {
         for (0..self.shape.rows) |r| {
             const gr: ?[]const u16 = if (self.gated) self.gate[r * gate_ld ..][0..q_width] else null;
-            ref.refAttnRow(self.q[r * q_width ..][0..q_width], self.kc, self.vc, self.ks, self.vs, gr, self.shape.k + r + 1, want[r * q_width ..][0..q_width], mag[r * q_width ..][0..q_width]);
+            ref.refAttnRow(.int8, self.q[r * q_width ..][0..q_width], self.kc, self.vc, self.ks, self.vs, gr, self.shape.k + r + 1, want[r * q_width ..][0..q_width], mag[r * q_width ..][0..q_width]);
         }
     }
 
@@ -173,7 +173,7 @@ pub const PattnI8Wht = struct {
     pub fn simulate(self: *PattnI8Wht, acc: c.Accum, order: g.Order, out: []f64) !void {
         for (0..self.shape.rows) |r| {
             const gr: ?[]const u16 = if (self.gated) self.gate[r * gate_ld ..][0..q_width] else null;
-            ref.simAttnRow(self.vc, self.vs, gr, self.shape.k + r + 1, acc, order, out[r * q_width ..][0..q_width]);
+            ref.simAttnRow(.int8, self.vc, self.vs, gr, self.shape.k + r + 1, acc, order, out[r * q_width ..][0..q_width]);
         }
     }
 };
@@ -245,7 +245,7 @@ pub const DecodeI8Wht = struct {
         self.vs = try a.alloc(f32, total * kv_heads);
         if (fill == .stress) {
             @memset(self.q, 0);
-            ref.fillStressKv(shape.k + 1, self.kc, self.vc, self.ks, self.vs);
+            ref.fillStressKv(.exact, shape.k + 1, self.kc, self.vc, self.ks, self.vs);
         } else {
             for (self.q) |*x| x.* = c.toBf16(rng.floatNorm(f32) * 0.5);
             for (self.kc) |*x| x.* = @intCast(rng.intRangeAtMost(i32, -127, 127));
@@ -316,13 +316,13 @@ pub const DecodeI8Wht = struct {
 
     pub fn reference(self: *DecodeI8Wht, want: []f64, mag: []f64) !void {
         for (0..self.shape.rows) |r| {
-            ref.refAttnRow(self.q[r * q_width ..][0..q_width], self.kc, self.vc, self.ks, self.vs, null, self.shape.k + r + 1, want[r * q_width ..][0..q_width], mag[r * q_width ..][0..q_width]);
+            ref.refAttnRow(.exact, self.q[r * q_width ..][0..q_width], self.kc, self.vc, self.ks, self.vs, null, self.shape.k + r + 1, want[r * q_width ..][0..q_width], mag[r * q_width ..][0..q_width]);
         }
     }
 
     pub fn simulate(self: *DecodeI8Wht, acc: c.Accum, order: g.Order, out: []f64) !void {
         for (0..self.shape.rows) |r| {
-            ref.simAttnRow(self.vc, self.vs, null, self.shape.k + r + 1, acc, order, out[r * q_width ..][0..q_width]);
+            ref.simAttnRow(.exact, self.vc, self.vs, null, self.shape.k + r + 1, acc, order, out[r * q_width ..][0..q_width]);
         }
     }
 };
