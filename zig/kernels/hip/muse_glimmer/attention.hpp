@@ -279,7 +279,7 @@ __device__ __forceinline__ void store_row(__bf16* out, int o_ld, const __bf16* g
 }
 
 // grid (ceil(rows / 8), 2), 256 threads: a wave a row's 16 heads, each K page staged once for the block's 8 rows.
-template <class F, CacheFmt C, bool WHT = false>
+template <class F, CacheFmt C>
 __device__ __forceinline__ void prefill(const PrefillArgs& a) {
     __shared__ u32x4 sK[1024];
     __shared__ u32x4 sS[C != CacheFmt::Bf16 ? 32 : 1];
@@ -315,7 +315,7 @@ __device__ __forceinline__ void prefill(const PrefillArgs& a) {
         if (!live || k0 + 63 < lo || t > tl) continue;
         lds_tile<C, F>(a, qf, o, m, l, k0, lo, P, sK, vbase, sS);
     }
-    if (live) store_row<WHT>(a.out, a.o_ld, a.gate, a.g_ld, row, kvh, o, l);
+    if (live) store_row(a.out, a.o_ld, a.gate, a.g_ld, row, kvh, o, l);
 }
 
 // A chunk's partial (m * scale_log2, l over both half-waves, o) at the row's slot j.

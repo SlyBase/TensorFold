@@ -492,6 +492,44 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
     mg_attn::prefill_f8mm<TfCtlMgDropPScale>(a);
 #endif
 }
+#include "muse_glimmer/attention_i8mm.hpp"
+
+struct TfCtlMgSignedP : mg_attn::ExactI8 {
+    static constexpr bool signed_p = true;
+};
+struct TfCtlMgDropQLow : mg_attn::ExactI8 {
+    static constexpr bool drop_q_low = true;
+};
+struct TfCtlMgMaskedP : mg_attn::ExactI8 {
+    static constexpr bool keep_masked_p = true;
+};
+struct TfCtlMgDropTileI8 : mg_attn::ExactI8 {
+    static constexpr bool drop_last_tile = true;
+};
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_i8mm_signed_p(
+    mg_attn::PrefillArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_attn::prefill_i8mm<TfCtlMgSignedP>(a);
+#endif
+}
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_i8mm_drop_q_low(
+    mg_attn::PrefillArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_attn::prefill_i8mm<TfCtlMgDropQLow>(a);
+#endif
+}
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_i8mm_keep_masked_p(
+    mg_attn::PrefillArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_attn::prefill_i8mm<TfCtlMgMaskedP>(a);
+#endif
+}
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_i8mm_drop_last_tile(
+    mg_attn::PrefillArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    mg_attn::prefill_i8mm<TfCtlMgDropTileI8>(a);
+#endif
+}
 extern "C" __global__ __launch_bounds__(128) void tf_ctl_mg_decode_fp8_drop_last_tile(mg_attn::DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
     mg_attn::decode<TfCtlMgDropTile, mg_attn::CacheFmt::Fp8>(a);

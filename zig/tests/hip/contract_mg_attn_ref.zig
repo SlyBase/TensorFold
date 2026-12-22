@@ -14,16 +14,23 @@ const q_row = mg.q_width;
 const nan = std.math.nan(f64);
 const inf = std.math.inf(f64);
 
+/// The products a prefill runs: BF16, FP8 over the FP8 cache (f8mm) or INT8 over the WHT INT8 cache (i8mm).
+pub const Math = enum { bf16, f8mm, i8mm };
+
 /// The softmax scale the rows run at: 1 / sqrt(128) in fp32.
 pub const scale: f32 = 1.0 / @sqrt(@as(f32, d));
 /// Stress inputs: q and k zero, so each visible key weighs one; every row sees all of its sequence's nonzero V.
 const stress_v = 255;
 
-/// Stress V `i` keys into the shared span: 255, 253, 251 (f8mm: 225, 195, 169) in turn, negated in turn, then 1.
-fn stressV(i: usize, len: usize, f8mm: bool) f64 {
+/// Stress V `i` keys into the shared span: 255, 253, 251 (f8mm: 225, 195, 169; i8mm: 255), negated in turn, then 1.
+fn stressV(i: usize, len: usize, math: Math) f64 {
     const n = (len - 1) / 6 * 6;
     if (i >= n) return if (i == n) 1 else 0;
-    const cycle: [3]f64 = if (f8mm) .{ 225, 195, 169 } else .{ stress_v, stress_v - 2, stress_v - 4 };
+    const cycle: [3]f64 = switch (math) {
+        .bf16 => .{ stress_v, stress_v - 2, stress_v - 4 },
+        .f8mm => .{ 225, 195, 169 },
+        .i8mm => @splat(stress_v), // uint8 P is exact where a tile's V scales are equal
+    };
     return if (i < n / 2) cycle[i % 3] else -cycle[(i + 1) % 3];
 }
 
@@ -57,8 +64,8 @@ pub const Fixture = struct {
     vbytes: []u8 = &.{},
     kscale: []f32 = &.{},
     vscale: []f32 = &.{},
-    /// The f8mm prefill reads this cache with Q and P at e4m3.
-    f8mm: bool = false,
+    /// f8mm reads the FP8 cache with Q and P at e4m3, i8mm the INT8 one with Q at int16 and P at uint8.
+    math: Math = .bf16,
 
     /// Element e of key p's K (or V) for KV head h as the kernels read it: BF16, or byte x scale.
     pub fn elem(f: *const Fixture, comptime which: enum { k, v }, s: usize, p: usize, h: usize, e: usize) f64 {
@@ -142,12 +149,12 @@ fn odd(i: usize) f64 {
 }
 
 /// The pages, tables and values of `meta`'s sequences: masked keys hold non-finite values when fill is nonfinite.
-pub fn build(a: std.mem.Allocator, meta: []mg.RowMeta, window: u32, cache: mg.Cache, f8mm: bool, gated: bool, fill: g.Fill, seed: u64) !Fixture {
+pub fn build(a: std.mem.Allocator, meta: []mg.RowMeta, window: u32, cache: mg.Cache, math: Math, gated: bool, fill: g.Fill, seed: u64) !Fixture {
     var prng = std.Random.DefaultPrng.init(seed);
     const rng = prng.random();
     var nseq: usize = 0;
     for (meta) |m| nseq = @max(nseq, @as(usize, @intCast(m.seq)) + 1);
-    var f: Fixture = .{ .window = window, .cache = cache, .wrap = 0, .table_ld = 0, .count = 0, .fill = fill, .f8mm = f8mm, .meta = meta, .first = try a.alloc(u32, nseq), .held = try a.alloc(u32, nseq), .end = try a.alloc(u32, nseq), .k = try a.alloc([]u16, nseq), .v = try a.alloc([]u16, nseq), .q = &.{}, .gate = &.{}, .tables = &.{}, .kpool = &.{}, .vpool = &.{} };
+    var f: Fixture = .{ .window = window, .cache = cache, .wrap = 0, .table_ld = 0, .count = 0, .fill = fill, .math = math, .meta = meta, .first = try a.alloc(u32, nseq), .held = try a.alloc(u32, nseq), .end = try a.alloc(u32, nseq), .k = try a.alloc([]u16, nseq), .v = try a.alloc([]u16, nseq), .q = &.{}, .gate = &.{}, .tables = &.{}, .kpool = &.{}, .vpool = &.{} };
     var span: u32 = 1;
     @memset(f.end, 0);
     for (meta) |m| {
@@ -191,7 +198,7 @@ pub fn build(a: std.mem.Allocator, meta: []mg.RowMeta, window: u32, cache: mg.Ca
                 if (fill == .stress) {
                     f.k[s][j] = 0;
                     const inside = p >= shared_lo and p < shared_hi;
-                    f.v[s][j] = bits(if (inside) stressV(p - shared_lo, shared_hi - shared_lo, f8mm) else 0);
+                    f.v[s][j] = bits(if (inside) stressV(p - shared_lo, shared_hi - shared_lo, math) else 0);
                     continue;
                 }
                 const masked = p >= f.end[s] or (p < lo and p >= lo / page * page);
@@ -261,6 +268,16 @@ fn quantizeI8(x: []const f32, out: []u8) f32 {
     return amax / 127.0;
 }
 
+/// i8mm's Q row of one head: int16 at 127 * 256 / absmax, to nearest even by the kernel's own fp32 step; the step.
+fn quantizeQ(x: []const f32, out: []i16) f32 {
+    var amax: f32 = 0;
+    for (x) |v| amax = @max(amax, @abs(v));
+    const inv: f32 = if (amax > 0) 32512.0 / amax else 0;
+    const lift: f32 = 1.5 * 0x1p23;
+    for (x, out) |v, *b| b.* = @bitCast(@as(u16, @truncate(@as(u32, @bitCast(@mulAdd(f32, v, inv, lift))))));
+    return amax / 32512.0;
+}
+
 /// Each key's K and V as the 8-bit cache stores them; stress keys +-1 at scale |v| (f8mm: e4m3 factors); masked bad.
 fn quantizeAll(a: std.mem.Allocator, f: *Fixture, fill: g.Fill) !void {
     const n = f.seqs();
@@ -278,7 +295,7 @@ fn quantizeAll(a: std.mem.Allocator, f: *Fixture, fill: g.Fill) !void {
             for ([2][]u16{ f.k[s], f.v[s] }, [2][]u8{ f.k8[s], f.v8[s] }, [2][]f32{ f.ks[s], f.vs[s] }, 0..) |src, dst, sc, w| {
                 const x = src[j * d ..][0..d];
                 const out = dst[j * d ..][0..d];
-                if (fill == .stress and f.f8mm) {
+                if (fill == .stress and f.math == .f8mm) {
                     const v: f32 = @floatCast(c.fromBf16(x[0]));
                     const pair: [2]f32 = switch (@as(u32, @intFromFloat(@abs(v)))) {
                         225 => .{ 15, 15 },
@@ -361,6 +378,16 @@ const Job = struct {
         while (r < j.f.meta.len) : (r += j.jobs) j.row(r);
     }
 
+    /// Each head's largest weight x V scale over the tile's visible keys from p (score index i): i8mm's P range.
+    fn tilePeaks(j: *const Job, s: usize, h: usize, p: usize, pos: usize, i: usize, m: *const [16]f64, out: *[16]f64) void {
+        const f = j.f;
+        out.* = @splat(0);
+        for (p..@min(pos, p / page * page + page - 1) + 1, i..) |key, at| {
+            const vs: f64 = f.vs[s][(key - f.first[s]) * mg.kv_heads + h];
+            for (out, m, 0..) |*x, top, hh| x.* = @max(x.*, @exp(j.scores[at * 16 + hh] - top) * vs);
+        }
+    }
+
     fn row(j: *Job, r: usize) void {
         const f = j.f;
         const s: usize = @intCast(f.meta[r].seq);
@@ -373,13 +400,19 @@ const Job = struct {
             var qd: [16][d]f64 = undefined;
             for (0..16) |hh| {
                 const qh = q[(h * 16 + hh) * d ..][0..d];
-                if (!f.f8mm) {
+                if (f.math == .bf16) {
                     for (&qd[hh], qh) |*x, b| x.* = val(b);
                     continue;
                 }
                 var row32: [d]f32 = undefined;
                 var qb: [d]u8 = undefined;
                 for (&row32, qh) |*x, b| x.* = @floatCast(val(b));
+                if (f.math == .i8mm) {
+                    var qi: [d]i16 = undefined;
+                    const qs: f64 = quantizeQ(&row32, &qi);
+                    for (&qd[hh], qi) |*x, b| x.* = @as(f64, @floatFromInt(b)) * qs;
+                    continue;
+                }
                 const qs: f64 = fp8.quantize(&row32, &qb);
                 for (&qd[hh], qb) |*x, b| x.* = fp8.decode(b) * qs;
             }
@@ -409,17 +442,21 @@ const Job = struct {
             var ab: [16][d]f64 = @splat(@splat(0));
             var pq: [16][d]f64 = @splat(@splat(0));
             var inv_c: f64 = 1;
+            var tile_p: [16]f64 = @splat(0); // i8mm: the tile's largest weight x V scale, 255 steps of P
             for (0..span) |i| {
                 var v: [d]f64 = undefined;
                 for (&v, 0..) |*x, e| x.* = f.elem(.v, s, lo + i, h, e);
-                if (f.f8mm and (i == 0 or (lo + i) % page == 0)) inv_c = std.math.ldexp(@as(f64, 1), -f.lift(s, h, lo, pos, (lo + i) / page * page));
+                if (f.math == .f8mm and (i == 0 or (lo + i) % page == 0)) inv_c = std.math.ldexp(@as(f64, 1), -f.lift(s, h, lo, pos, (lo + i) / page * page));
+                if (f.math == .i8mm and (i == 0 or (lo + i) % page == 0)) j.tilePeaks(s, h, lo + i, pos, i, &m, &tile_p);
                 for (0..16) |hh| {
                     const w = @exp(j.scores[i * 16 + hh] - m[hh]);
                     l[hh] += w;
                     for (0..d) |e| {
                         o[hh][e] += w * v[e];
                         ab[hh][e] += w * @abs(v[e]);
-                        if (f.f8mm) pq[hh][e] += @max(0x1p-4 * w * @abs(v[e]), 0x1p-10 * @abs(fp8.decode(f.v8[s][f.at(s, lo + i, h) + e])) * inv_c);
+                        if (f.math == .f8mm) pq[hh][e] += @max(0x1p-4 * w * @abs(v[e]), 0x1p-10 * @abs(fp8.decode(f.v8[s][f.at(s, lo + i, h) + e])) * inv_c);
+                        // half a step of P, and the fp32 score's error in it
+                        if (f.math == .i8mm) pq[hh][e] += 0x1.02p-9 * tile_p[hh] * @abs(@as(f64, @floatFromInt(@as(i8, @bitCast(f.v8[s][f.at(s, lo + i, h) + e])))));
                     }
                 }
             }
@@ -430,6 +467,9 @@ const Job = struct {
                     var ab_sum: f64 = 0;
                     for (0..d) |e| ab_sum += ab[hh][e];
                     @memset(&ab[hh], ab_sum / @sqrt(@as(f64, d)));
+                    var pq_sum: f64 = 0;
+                    for (pq[hh]) |x| pq_sum += x;
+                    @memset(&pq[hh], pq_sum / @sqrt(@as(f64, d)));
                 }
                 const e_w = sc * gamma(24) * most[hh] + 0x1p-20 * (1 + top[hh]);
                 for (0..d) |e| {
@@ -437,7 +477,7 @@ const Job = struct {
                     const sig = if (f.gate.len > 0) 1 / (1 + @exp(-val(f.gate[i]))) else 1;
                     const want = o[hh][e] / l[hh] * sig;
                     const mag = ab[hh][e] / l[hh] * sig;
-                    const p_round = if (f.f8mm) pq[hh][e] / l[hh] * sig else mag * 0x1p-8;
+                    const p_round = if (f.math != .bf16) pq[hh][e] / l[hh] * sig else mag * 0x1p-8;
                     const work = mag * (4 * e_w + gm) + @abs(want) * (gm + 0x1p-20) + p_round;
                     j.want[i] = want;
                     j.mag[i] = mag;
@@ -487,7 +527,7 @@ fn stressSum(f: *const Fixture, r: usize, acc: c.Accum, order: g.Order, a: std.m
     const lo: usize = mg.rowLo(@intCast(pos), f.window);
     const terms = try a.alloc(f64, pos - lo + 1);
     defer a.free(terms);
-    for (terms, lo..) |*t, p| t.* = if (f.f8mm) f.liftedV(s, p, 0, 0, lo, pos) else f.elem(.v, s, p, 0, 0);
+    for (terms, lo..) |*t, p| t.* = if (f.math == .f8mm) f.liftedV(s, p, 0, 0, lo, pos) else f.elem(.v, s, p, 0, 0);
     return core.contract.rows.sumIn(acc, order, terms);
 }
 

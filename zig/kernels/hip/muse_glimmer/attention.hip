@@ -2,12 +2,13 @@
 
 #include "muse_glimmer/attention.hpp"
 #include "muse_glimmer/attention_f8mm.hpp"
+#include "muse_glimmer/attention_i8mm.hpp"
 
 using namespace mg_attn;
 
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_mg_attn_prefill_bf16(PrefillArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    prefill<Exact, CacheFmt::Bf16, false>(a);
+    prefill<Exact, CacheFmt::Bf16>(a);
 #endif
 }
 
@@ -32,7 +33,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_mg_kv_write_bf16(KvWriteArg
 // FP8 (e4m3) KV with per-key scales.
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_mg_attn_prefill_fp8(PrefillArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    prefill<Exact, CacheFmt::Fp8, false>(a);
+    prefill<Exact, CacheFmt::Fp8>(a);
 #endif
 }
 
@@ -54,10 +55,10 @@ extern "C" __global__ __launch_bounds__(256) void tf_mg_kv_write_fp8(KvWriteArgs
 #endif
 }
 
-// WHT-128 rotated symmetric INT8 KV with per-key f32 scales.
+// WHT-128 rotated symmetric INT8 KV with per-key f32 scales; the prefill multiplies its codes in INT8.
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_mg_attn_prefill_i8_wht(PrefillArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    prefill<Exact, CacheFmt::I8, true>(a);
+    prefill_i8mm<ExactI8>(a);
 #endif
 }
 
