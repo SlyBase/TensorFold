@@ -12,14 +12,16 @@ const g = core.contract.gates;
 const mg = hip.mg_prefill;
 
 pub const Layout = enum { native, records };
-/// The default-off byte checks: the exact bytes again after an opt-in FP8 run, or from the records layout.
-pub const Check = enum { untouched, layouts };
+/// The byte checks: the exact bytes again after an opt-in FP8 run, from the records layout, or from 256-row blocks.
+pub const Check = enum { untouched, layouts, short };
 
 /// A registration: arm, epilogue, layout, output, a byte baseline, and a control's symbol and gate.
 pub const Reg = struct {
     name: []const u8,
     arm: ref.Arm = .exact,
     pair: bool = false,
+    /// The 512-row block, which `gemm` and `swiglu` launch from 4096 rows; here at every shape.
+    tall: bool = false,
     layout: Layout = .native,
     f32_out: bool = false,
     bytes: bool = false,
@@ -45,6 +47,12 @@ pub const registrations = [_]Reg{
     .{ .name = base ++ "tf_mg_pre_gemm_bf16 (fp32 out): checkpoint layout == records bytes", .f32_out = true, .check = .layouts },
     .{ .name = base ++ "tf_mg_pre_gemm_bf16 (bf16 out): checkpoint layout == records bytes", .check = .layouts },
     .{ .name = base ++ "tf_mg_pre_swiglu_bf16: checkpoint layout == records bytes", .pair = true, .check = .layouts },
+    .{ .name = base ++ "tf_mg_pre_gemm_bf16_tall (checkpoint layout, fp32 out)", .tall = true, .f32_out = true },
+    .{ .name = base ++ "tf_mg_pre_gemm_bf16_tall (records, bf16 out)", .tall = true, .layout = .records },
+    .{ .name = base ++ "tf_mg_pre_swiglu_bf16_tall (records)", .tall = true, .pair = true, .layout = .records },
+    .{ .name = base ++ "tf_mg_pre_gemm_bf16_tall == gemm_bf16 bytes (records, fp32 out)", .tall = true, .layout = .records, .f32_out = true, .check = .short },
+    .{ .name = base ++ "tf_mg_pre_gemm_bf16_tall == gemm_bf16 bytes (checkpoint layout, bf16 out)", .tall = true, .check = .short },
+    .{ .name = base ++ "tf_mg_pre_swiglu_bf16_tall == swiglu_bf16 bytes (records)", .tall = true, .pair = true, .layout = .records, .check = .short },
     .{ .name = "control: mg_prefill gemm without its LDS barriers", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_unordered", .gate = .shapes } },
     .{ .name = "control: mg_prefill gemm without its last K step", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_short_tail", .gate = .shapes } },
     .{ .name = "control: mg_prefill gemm summed in bf16", .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_bf16_sums", .gate = .sums } },
@@ -54,6 +62,9 @@ pub const registrations = [_]Reg{
     .{ .name = "control: mg_prefill FP8 gemm without its last K step", .arm = .fp8, .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_fp8_short_tail", .gate = .shapes } },
     .{ .name = "control: mg_prefill exact gemm summing in bf16 after an FP8 run", .f32_out = true, .check = .untouched, .control = .{ .symbol = "tf_ctl_mg_pre_bf16_sums", .gate = .shapes } },
     .{ .name = "control: mg_prefill records gemm without its last K step", .check = .layouts, .control = .{ .symbol = "tf_ctl_mg_pre_short_tail", .gate = .shapes } },
+    .{ .name = "control: mg_prefill tall gemm without its last K step", .tall = true, .f32_out = true, .control = .{ .symbol = "tf_ctl_mg_pre_tall_short_tail", .gate = .shapes } },
+    .{ .name = "control: mg_prefill tall swiglu without its last K step", .tall = true, .pair = true, .layout = .records, .control = .{ .symbol = "tf_ctl_mg_pre_tall_swiglu_short_tail", .gate = .shapes } },
+    .{ .name = "control: mg_prefill 256-row baseline without its last K step", .tall = true, .layout = .records, .check = .short, .control = .{ .symbol = "tf_ctl_mg_pre_short_tail", .gate = .shapes } },
 };
 
 /// The `mg_prefill` contract entry (contract_families.zig): every registration, then the controls.
@@ -130,6 +141,7 @@ fn spec(reg: Reg, profile: Profile) c.Spec {
         .replaces = if (reg.check) |ch| switch (ch) {
             .untouched => "its re-run (after tf_mg_pre_quant_rows and the FP8 kernel on the same inputs)",
             .layouts => "its run (records layout)",
+            .short => "tf_mg_pre_gemm_bf16 or tf_mg_pre_swiglu_bf16 (256-row blocks)",
         } else if (reg.bytes) "tf_mg_pre_gemm_bf16 (gate, up) then tf_silu_mul (bf16)" else null,
         .served = served(reg, profile),
         .tiles = .{ .{ .size = 256 }, .{ .size = n_unit, .step = n_unit, .min = n_unit }, k_tile },
@@ -164,7 +176,7 @@ pub const Case = struct {
     }
 
     fn mode(t: *const Case) mg.Mode {
-        return .{ .pair = t.reg.pair, .fp8 = t.reg.arm == .fp8 };
+        return .{ .pair = t.reg.pair, .fp8 = t.reg.arm == .fp8, .tall = t.reg.tall };
     }
 
     pub fn prepare(t: *Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
@@ -215,10 +227,7 @@ pub const Case = struct {
         const fns = t.fns;
         const a = t.args;
         if (t.reg.arm == .fp8) try fns.quantRows(t.rig.r, t.x, a.ldx, a.m, a.k, t.q, t.sc, h);
-        const served_f = if (t.reg.pair)
-            (if (t.reg.arm == .fp8) fns.swiglu_fp8 else fns.swiglu_bf16)
-        else
-            (if (t.reg.arm == .fp8) fns.gemm_fp8 else fns.gemm_bf16);
+        const served_f = fns.function(t.mode());
         // a byte check's control is planted in its baseline run (again)
         const f = if (t.reg.check != null) served_f else t.planted orelse served_f;
         try fns.with(t.rig.r, f, a, t.mode(), h);
@@ -294,9 +303,12 @@ pub const Case = struct {
                 a.rec = 1;
                 for (a.seg[0..nseg], t.rec_w[0..nseg]) |*sg, w| sg.* = .{ .w = w, .s2 = sg.s2, .y = 0, .ldy = sg.ldy, .n0 = sg.n0, .n = sg.n };
             },
+            .short => {},
         }
+        var base_mode = t.mode();
+        if (check == .short) base_mode.tall = false;
         try t.scratchOutputs(&a);
-        try fns.with(t.rig.r, t.planted orelse fns.function(t.mode()), a, t.mode(), h);
+        try fns.with(t.rig.r, t.planted orelse fns.function(base_mode), a, base_mode, h);
         var out: std.ArrayList(u8) = .empty;
         for (a.seg[0..if (t.reg.pair) 1 else nseg]) |sg| try out.appendSlice(t.arena.allocator(), try t.rig.bytes(sg.y, t.outLen(sg)));
         return out.items;

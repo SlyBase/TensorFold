@@ -22,6 +22,18 @@ extern "C" __global__ __launch_bounds__(THREADS) TF_MG_PRE_WAVES void tf_mg_pre_
 #endif
 }
 
+extern "C" __global__ __launch_bounds__(32 * TALL) TF_MG_PRE_WAVES void tf_mg_pre_gemm_bf16_tall(Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    gemm<false, false, Exact, TALL>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(32 * TALL) TF_MG_PRE_WAVES void tf_mg_pre_swiglu_bf16_tall(Args a) {
+#if TF_DEVICE_WMMA_GFX12
+    gemm<true, false, Exact, TALL>(a);
+#endif
+}
+
 extern "C" __global__ __launch_bounds__(THREADS) TF_MG_PRE_WAVES void tf_mg_pre_gemm_fp8(Args a) {
 #if TF_DEVICE_WMMA_GFX12
     gemm<false, true>(a);

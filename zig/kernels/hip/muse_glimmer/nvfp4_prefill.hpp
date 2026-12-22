@@ -45,8 +45,9 @@ static_assert(sizeof(Seg) == 48 && sizeof(Args) == 240, "launches/mg_prefill.zig
 // 256 x 128 outputs a block of 8 waves, <=192 VGPRs and <=32 KiB LDS so 2 blocks fit per gfx12 CU (16 waves/CU).
 // Weights: K steps of 64; each thread reads 16 code bytes (u32x4) + 2 scale bytes (u16) and dequantises 4 words into
 // conflict-free fragment-order LDS ws[2][4][8][32] (BF16: 32 KiB, FP8: 16 KiB), interleaved with WMMA compute.
-constexpr int BM = 256, BN = 128, NW = 8, THREADS = 32 * NW;
-constexpr int KS = 64, NK = 4, BAND = 4;
+// The exact arm's tall blocks take 512 rows on 16 waves: twice the products a weight unpacked, 2 words a thread.
+constexpr int BN = 128, NW = 8, THREADS = 32 * NW, TALL = 16;
+constexpr int KS = 64, NK = 4;
 
 __device__ __forceinline__ float e4m3f(uint32_t b) { return __builtin_amdgcn_cvt_f32_fp8(b, 0); }
 
@@ -106,10 +107,13 @@ __device__ __forceinline__ void lds_sync() {
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
         __builtin_amdgcn_s_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+    } else if (threadIdx.x & 128) {
+        __builtin_amdgcn_s_sleep(127);  // half the waves stage late, so the control is red on every run
     }
 }
 
 // Block (x, y) in launch order takes tile (bx, by): bands of BAND row blocks share each column block's weights.
+template <int BAND>
 __device__ __forceinline__ void band(int& bx, int& by) {
     const int cols = gridDim.x, rows = gridDim.y;
     const int b = blockIdx.y * cols + blockIdx.x;
@@ -133,12 +137,25 @@ struct Operand<true> {
     using s_t = u32x2;
 };
 
+// The code words a thread reads a step: both scale groups of its 32 K, or one (tall blocks).
+template <bool WHOLE>
+struct Codes {
+    using type = u32x4;
+};
+template <>
+struct Codes<false> {
+    using type = u32x2;
+};
+
 // 8x1 waves (TM=2, TN=8): BF16 double-buffers X, FP8 single-buffers X; all 4 GEMMs <=192 VGPRs, 0 spills, 2 WG/CU.
 // PAIR: seg[0] gate and seg[1] up of BN / 2 features a block, out = bf16(bf16(silu(g)) * u) with g and u the bf16
 // products (ops/elementwise.hpp's tf_silu_mul on bf16 operands). F8: the FP8 arm.
-template <bool PAIR, bool F8, bool REC, class Fault>
+template <bool PAIR, bool F8, bool REC, class Fault, int NW>
 __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s_t (*ws)[NK * 8 * 32]) {
+    static_assert(NW == 8 || (NW == TALL && !F8));
+    constexpr bool WHOLE = NW == 8;  // a thread unpacks both scale groups of its 32 K, or one of them
     constexpr int WN = 1;
+    constexpr int BM = 32 * NW, BAND = WHOLE ? 4 : 1;
     constexpr bool DBLX = !F8;
     constexpr int WM = NW / WN;
     constexpr int TM = BM / WM / 16;
@@ -150,7 +167,7 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
     using BV = typename Operand<F8>::b_t;
 
     int bx, by;
-    band(bx, by);
+    band<BAND>(bx, by);
     const int m0 = by * BM, n0 = bx * BN;
     const int tid = threadIdx.x, lane = tid & 31;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -170,7 +187,8 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
     // BU = 1: thread tid reads 16 code bytes (32 nibbles = 4 words) + 2 scale bytes for column c = tid & 127,
     // half_k = tid >> 7 (0: k 0..31, 1: k 32..63). In REC mode sptr = wptr + sdelta avoids a second 64-bit pointer.
     const int c = tid & 127;
-    const int hk = tid >> 7;
+    const int hk = WHOLE ? tid >> 7 : (tid >> 7) & 1;
+    const int part = WHOLE ? 0 : tid >> 8;  // tall blocks: which 16 of the 32 K, a scale byte each
     const Seg* wp = &sg;
     int wcol = n0 - sg.n0 + c;
     if constexpr (PAIR) {
@@ -188,8 +206,8 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
         sptr = wp->s + static_cast<long long>(wcol) * (K / 16) + hk * 2;
     }
     const float cfold = F8 ? (1.0f / wp->c[wcol]) : 1.0f;
-    // Fragment-order LDS index for word 0: (kk=2*hk)*256 + (nb=c>>4)*32 + (cn=c&15); zero bank conflicts on store & load.
-    const int w_lds0 = (2 * hk) * 256 + ((c >> 4) * 32) + (c & 15);
+    // Fragment-order LDS index of word 0: (kk=2*hk+part)*256 + (nb=c>>4)*32 + (cn=c&15); no bank conflicts either way.
+    const int w_lds0 = (2 * hk + part) * 256 + ((c >> 4) * 32) + (c & 15);
     auto nb_of = [&](int j) -> int {
         if constexpr (PAIR && WN == 2) return (j & 1) + wn * 2 + (j >= 2 ? 4 : 0);
         else return wn * TN + j;
@@ -202,7 +220,8 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
         xrow[i] = a.x + static_cast<long long>(r < a.m ? r : a.m - 1) * a.ldx * E + (KK / 2) * (lane >> 4);
     }
 
-    u32x4 rw;
+    using RW = typename Codes<WHOLE>::type;
+    RW rw;
     uint32_t rs;
     auto wfetch_rel = [&](int rel) {
         if constexpr (REC) {
@@ -210,16 +229,22 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
             const int sub = rel & 3;
             const int wo = (sub == 0) ? 0 : (sub == 1) ? 1024 : (sub == 2) ? 256 : 1280;
             const int so = (sub == 0) ? 0 : (sub == 1) ? 4 : (sub == 2) ? 128 : 132;
-            rw = *reinterpret_cast<const u32x4*>(wptr + rb + wo);
+            rw = *reinterpret_cast<const RW*>(wptr + rb + wo + 8 * part);
             rs = *reinterpret_cast<const uint16_t*>(wptr + rb + sdelta + so);
         } else {
-            rw = *reinterpret_cast<const u32x4*>(wptr + static_cast<long long>(rel) * 32);
+            rw = *reinterpret_cast<const RW*>(wptr + static_cast<long long>(rel) * 32 + 8 * part);
             rs = *reinterpret_cast<const uint16_t*>(sptr + static_cast<long long>(rel) * 4);
         }
     };
     auto stash_w = [&](int buf, int idx, unsigned word, float sc) {
         if constexpr (F8) ws[buf][idx] = dq8_fp8(word, sc);
         else ws[buf][idx] = dq8_bf16(word, sc);
+    };
+    auto scale0 = [&]() { return e4m3f((WHOLE ? rs : rs >> (8 * part)) & 0xffu) * cfold; };
+    auto scale1 = [&]() { return WHOLE ? e4m3f(rs >> 8) * cfold : 0.f; };
+    // word h of the thread's second scale group; tall blocks leave it to the other 256 threads
+    auto stash_hi = [&](int buf, int h, float sc) {
+        if constexpr (WHOLE) stash_w(buf, w_lds0 + 256 + 16 * h, rw[2 + h], sc);
     };
 
     f32x8 acc[TM][TN];
@@ -232,12 +257,12 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
     if (steps > 0) {
         wfetch_rel(0);
         {
-            const float s0 = e4m3f(rs & 0xffu) * cfold;
-            const float s1 = e4m3f(rs >> 8) * cfold;
+            const float s0 = scale0();
+            const float s1 = scale1();
             stash_w(0, w_lds0, rw[0], s0);
             stash_w(0, w_lds0 + 16, rw[1], s0);
-            stash_w(0, w_lds0 + 256, rw[2], s1);
-            stash_w(0, w_lds0 + 272, rw[3], s1);
+            stash_hi(0, 0, s1);
+            stash_hi(0, 1, s1);
         }
         lds_sync<Fault>();
         if (1 < steps) wfetch_rel(1);
@@ -267,8 +292,8 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
             for (int kk = 0; kk < NK; ++kk) {
                 const int cur = DBLX ? (kk & 1) : 0;
                 if (kk == 1 && has_next) {
-                    s0 = e4m3f(rs & 0xffu) * cfold;
-                    s1 = e4m3f(rs >> 8) * cfold;
+                    s0 = scale0();
+                    s1 = scale1();
                 }
                 BV bv[2];
 #pragma unroll
@@ -277,10 +302,10 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
                     bv[1] = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb + 1) * 32 + lane]);
                     if (jb == 0 && has_next) {
                         if (kk == 1) stash_w(buf ^ 1, w_lds0, rw[0], s0);
-                        else if (kk == 2) stash_w(buf ^ 1, w_lds0 + 256, rw[2], s1);
+                        else if (kk == 2) stash_hi(buf ^ 1, 0, s1);
                     } else if (jb == 2 && has_next) {
                         if (kk == 1) stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
-                        else if (kk == 2) stash_w(buf ^ 1, w_lds0 + 272, rw[3], s1);
+                        else if (kk == 2) stash_hi(buf ^ 1, 1, s1);
                     }
 #pragma unroll
                     for (int i = 0; i < TM; ++i) {
@@ -329,8 +354,8 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
             const bool hw2 = (s + t + 2 < steps);
             float s0 = 0.f, s1 = 0.f;
             if (hn) {
-                s0 = e4m3f(rs & 0xffu) * cfold;
-                s1 = e4m3f(rs >> 8) * cfold;
+                s0 = scale0();
+                s1 = scale1();
             }
             for (int kk = 0; kk < NK; ++kk) {
                 const int cur = DBLX ? (kk & 1) : 0;
@@ -361,8 +386,8 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
             if (hn) {
                 stash_w(buf ^ 1, w_lds0, rw[0], s0);
                 stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
-                stash_w(buf ^ 1, w_lds0 + 256, rw[2], s1);
-                stash_w(buf ^ 1, w_lds0 + 272, rw[3], s1);
+                stash_hi(buf ^ 1, 0, s1);
+                stash_hi(buf ^ 1, 1, s1);
                 if (hw2) wfetch_rel(t + 2);
                 lds_sync<Fault>();
             }
@@ -423,11 +448,11 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
 }
 
 // The layout is a launch argument; each layout gets its own loop, both on the same LDS.
-template <bool PAIR, bool F8, class Fault = Exact>
+template <bool PAIR, bool F8, class Fault = Exact, int NW = mg_pre::NW>
 __device__ __forceinline__ void gemm(const Args& a) {
     __shared__ __attribute__((aligned(16))) typename Operand<F8>::s_t ws[2][NK * 8 * 32];
-    if (a.rec) gemm_body<PAIR, F8, true, Fault>(a, ws);
-    else gemm_body<PAIR, F8, false, Fault>(a, ws);
+    if (a.rec) gemm_body<PAIR, F8, true, Fault, NW>(a, ws);
+    else gemm_body<PAIR, F8, false, Fault, NW>(a, ws);
 }
 
 // The FP8 arm's activations: row r's e4m3 codes q = rne(x / sc[r]) with sc[r] = amax / 448 (1 for a zero row).

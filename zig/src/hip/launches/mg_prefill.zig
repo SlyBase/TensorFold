@@ -53,6 +53,10 @@ comptime {
 pub const block_n: c_int = 128;
 pub const block_m: c_int = 256;
 pub const threads: c_int = 256;
+/// The exact arm's tall block, for launches of `tall_from` rows or more in whole blocks: the same bytes, fewer unpacks.
+pub const tall_m: c_int = 512;
+pub const tall_threads: c_int = 512;
+pub const tall_from: c_int = 4096;
 /// Threads a row of `quantRows`.
 pub const quant_threads: c_int = 256;
 /// K a staged step, both arms; the decode lane's records hold 256 K a column tile.
@@ -60,15 +64,21 @@ pub const k_step: c_int = 64;
 pub const k_record: c_int = 256;
 
 /// Which arm and epilogue a launch runs; the default is the exact arm, and FP8 is reached only by asking for it.
-pub const Mode = struct { pair: bool = false, fp8: bool = false };
+pub const Mode = struct { pair: bool = false, fp8: bool = false, tall: bool = false };
 
-/// The modes of the exact launchers `gemm` and `swiglu`.
+/// The modes of the exact launchers `gemm` and `swiglu`, below `tall_from` rows.
 pub const gemm_mode: Mode = .{};
 pub const swiglu_mode: Mode = .{ .pair = true };
+
+/// The exact mode of a launch of `m` rows.
+pub fn exactMode(pair: bool, m: c_int) Mode {
+    return .{ .pair = pair, .tall = m >= tall_from and @rem(m, tall_m) == 0 };
+}
 
 /// The symbol a mode launches, which `Kernels.load` resolves it from.
 pub fn symbol(mode: Mode) [:0]const u8 {
     if (mode.fp8) return if (mode.pair) "tf_mg_pre_swiglu_fp8" else "tf_mg_pre_gemm_fp8";
+    if (mode.tall) return if (mode.pair) "tf_mg_pre_swiglu_bf16_tall" else "tf_mg_pre_gemm_bf16_tall";
     return if (mode.pair) "tf_mg_pre_swiglu_bf16" else "tf_mg_pre_gemm_bf16";
 }
 
@@ -88,10 +98,12 @@ pub const Refusal = error{
     ActivationStride,
     Fp8Scales,
     Fp8RowsOdd,
+    Fp8Tall,
 };
 
 /// Every rule of the kernel's shapes, before a launch.
 pub fn validate(a: Args, mode: Mode) Refusal!void {
+    if (mode.fp8 and mode.tall) return error.Fp8Tall;
     if (a.m < 1) return error.RowsBelowOne;
     if (a.n < block_n or @rem(a.n, block_n) != 0) return error.ColumnsNotTiles;
     if (a.k < k_step or @rem(a.k, k_step) != 0) return error.KNotSteps;
@@ -121,14 +133,17 @@ pub fn validate(a: Args, mode: Mode) Refusal!void {
     if (n0 != a.n) return error.SegmentsNotContiguous;
 }
 
-/// The launch's grid: a block a 128 columns (64 features of SwiGLU) by 256 rows.
-pub fn grid(a: Args) hl.Dim3 {
-    return .{ .x = @intCast(@divTrunc(a.n, block_n)), .y = @intCast(@divTrunc(a.m + block_m - 1, block_m)) };
+/// The launch's grid: a block a 128 columns (64 features of SwiGLU) by 256 rows, or 512 of a tall mode.
+pub fn grid(a: Args, mode: Mode) hl.Dim3 {
+    const rows = if (mode.tall) tall_m else block_m;
+    return .{ .x = @intCast(@divTrunc(a.n, block_n)), .y = @intCast(@divTrunc(a.m + rows - 1, rows)) };
 }
 
 pub const Kernels = struct {
     gemm_bf16: Function,
     swiglu_bf16: Function,
+    gemm_tall: Function,
+    swiglu_tall: Function,
     gemm_fp8: Function,
     swiglu_fp8: Function,
     quant_rows: Function,
@@ -141,6 +156,8 @@ pub const Kernels = struct {
         return .{
             .gemm_bf16 = try mod.function(symbol(gemm_mode)),
             .swiglu_bf16 = try mod.function(symbol(swiglu_mode)),
+            .gemm_tall = try mod.function(symbol(.{ .tall = true })),
+            .swiglu_tall = try mod.function(symbol(.{ .pair = true, .tall = true })),
             .gemm_fp8 = try mod.function(symbol(.{ .fp8 = true })),
             .swiglu_fp8 = try mod.function(symbol(.{ .pair = true, .fp8 = true })),
             .quant_rows = try mod.function("tf_mg_pre_quant_rows"),
@@ -151,17 +168,20 @@ pub const Kernels = struct {
     /// The function `symbol(mode)` loaded as.
     pub fn function(k: *const Kernels, mode: Mode) Function {
         if (mode.fp8) return if (mode.pair) k.swiglu_fp8 else k.gemm_fp8;
+        if (mode.tall) return if (mode.pair) k.swiglu_tall else k.gemm_tall;
         return if (mode.pair) k.swiglu_bf16 else k.gemm_bf16;
     }
 
     /// Exact arm: up to four projections of the rows, each into its own `Seg.y`.
     pub fn gemm(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
-        return k.with(r, k.function(gemm_mode), a, gemm_mode, s);
+        const mode = exactMode(false, a.m);
+        return k.with(r, k.function(mode), a, mode, s);
     }
 
     /// Exact arm: SwiGLU of seg[0] (gate) and seg[1] (up), `n` their columns together, bf16 out into seg[0].y.
     pub fn swiglu(k: *const Kernels, r: *const runtime.Runtime, a: Args, s: abi.Stream) (Refusal || Error)!void {
-        return k.with(r, k.function(swiglu_mode), a, swiglu_mode, s);
+        const mode = exactMode(true, a.m);
+        return k.with(r, k.function(mode), a, mode, s);
     }
 
     /// Opt-in, lossy: `gemm` on `quantRows`' e4m3 rows (`x`, `xsc`, ldx = k) and e4m3-folded weights (`Seg.c`).
@@ -195,7 +215,8 @@ pub const Kernels = struct {
         try validate(a, mode);
         var args: hl.Args = .{};
         try args.add(a);
-        try go(r, f, grid(a), .{ .x = @intCast(threads) }, s, &args);
+        const block = if (mode.tall) tall_threads else threads;
+        try go(r, f, grid(a, mode), .{ .x = @intCast(block) }, s, &args);
     }
 
     /// Launches on `s`; the counting stream runs nothing.
@@ -249,7 +270,8 @@ test "mg_prefill's SwiGLU takes gate and up of equal width, bf16 out" {
     var a = testArgs(&.{ 19968, 19968 }, 8192, 6656);
     for (&a.seg) |*s| s.n0 = 0;
     try validate(a, .{ .pair = true });
-    try std.testing.expectEqual(hl.Dim3{ .x = 312, .y = 32 }, grid(a));
+    try std.testing.expectEqual(hl.Dim3{ .x = 312, .y = 32 }, grid(a, .{ .pair = true }));
+    try std.testing.expectEqual(hl.Dim3{ .x = 312, .y = 16 }, grid(a, exactMode(true, a.m)));
     a.y_f32 = 1;
     try std.testing.expectError(error.PairOutputNotBf16, validate(a, .{ .pair = true }));
     a.y_f32 = 0;
@@ -259,7 +281,17 @@ test "mg_prefill's SwiGLU takes gate and up of equal width, bf16 out" {
 
 test "mg_prefill's grid is a block a 128 columns by 256 rows" {
     const a = testArgs(&.{ 4096, 256, 256, 4096 }, 8191, 6656);
-    try std.testing.expectEqual(hl.Dim3{ .x = 68, .y = 32 }, grid(a));
+    try std.testing.expectEqual(hl.Dim3{ .x = 68, .y = 32 }, grid(a, .{}));
+}
+
+test "mg_prefill's tall block takes whole 512-row launches from 4096 rows, exact arm only" {
+    for ([_]c_int{ 1, 512, 3584, 4095, 4097, 4352 }) |m| try std.testing.expect(!exactMode(false, m).tall);
+    for ([_]c_int{ 4096, 4608, 8192 }) |m| try std.testing.expect(exactMode(true, m).tall and !exactMode(true, m).fp8);
+    var a = testArgs(&.{128}, 4096, 256);
+    a.xsc = 1;
+    a.seg[0].c = 1;
+    try validate(a, .{ .tall = true });
+    try std.testing.expectError(error.Fp8Tall, validate(a, .{ .fp8 = true, .tall = true }));
 }
 
 test "mg_prefill's default path reaches only the exact symbols; FP8 takes an explicit opt-in" {
@@ -269,6 +301,7 @@ test "mg_prefill's default path reaches only the exact symbols; FP8 takes an exp
     try std.testing.expectEqualStrings("tf_mg_pre_swiglu_bf16", symbol(swiglu_mode));
     for ([_]bool{ false, true }) |pair| {
         try std.testing.expect(std.mem.indexOf(u8, symbol(.{ .pair = pair }), "fp8") == null);
+        try std.testing.expect(std.mem.indexOf(u8, symbol(exactMode(pair, tall_from)), "fp8") == null);
         try std.testing.expect(std.mem.indexOf(u8, symbol(.{ .pair = pair, .fp8 = true }), "fp8") != null);
     }
     // function(mode) and load agree field for field, so a launcher's mode is the symbol it runs
@@ -277,6 +310,10 @@ test "mg_prefill's default path reaches only the exact symbols; FP8 takes an exp
     k.swiglu_bf16.handle = @ptrFromInt(2);
     k.gemm_fp8.handle = @ptrFromInt(3);
     k.swiglu_fp8.handle = @ptrFromInt(4);
+    k.gemm_tall.handle = @ptrFromInt(5);
+    k.swiglu_tall.handle = @ptrFromInt(6);
+    try std.testing.expectEqual(k.gemm_tall.handle, k.function(exactMode(false, tall_from)).handle);
+    try std.testing.expectEqual(k.swiglu_tall.handle, k.function(exactMode(true, tall_from)).handle);
     try std.testing.expectEqual(k.gemm_bf16.handle, k.function(gemm_mode).handle);
     try std.testing.expectEqual(k.swiglu_bf16.handle, k.function(swiglu_mode).handle);
     try std.testing.expectEqual(k.gemm_fp8.handle, k.function(.{ .fp8 = true }).handle);

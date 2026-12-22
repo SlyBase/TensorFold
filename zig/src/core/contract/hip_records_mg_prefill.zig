@@ -15,6 +15,9 @@ pub const records = [_]Record{
     // 256 x 128 outputs a 256-thread block, <=192 VGPRs, conflict-free LDS (32 KiB BF16 / 16 KiB FP8), 2 WG/CU
     launch("tf_mg_pre_gemm_bf16", 256, .{ 192, 33, 32768, 256 }),
     launch("tf_mg_pre_swiglu_bf16", 256, .{ 192, 40, 32768, 256 }),
+    // the exact arm's 512 rows on 16 waves, a block a WGP
+    launch("tf_mg_pre_gemm_bf16_tall", 512, .{ 186, 33, 32768, 512 }),
+    launch("tf_mg_pre_swiglu_bf16_tall", 512, .{ 192, 40, 32768, 512 }),
     launch("tf_mg_pre_gemm_fp8", 256, .{ 187, 32, 16384, 256 }),
     launch("tf_mg_pre_swiglu_fp8", 256, .{ 191, 42, 16384, 256 }),
     // the FP8 arm's activations: a 256-thread block a row, eight wave maxima in LDS
