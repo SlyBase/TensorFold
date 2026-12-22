@@ -60,6 +60,8 @@ pub const Hip = struct {
     store: pc.Store,
     /// The drafter's tap rings, when --drafter loaded one.
     taps: ?*mdraft.Taps = null,
+    /// Disk prompt-cache identity facts captured after sizing.
+    disk_facts: [6]u64,
     const Shared = glue.Backend(Hip);
     pub const backend = Shared.backend;
 
@@ -68,7 +70,7 @@ pub const Hip = struct {
         errdefer a.destroy(h);
         const taken = try a.alloc(bool, e.streams());
         @memset(taken, false);
-        h.* = .{ .gpa = a, .e = e, .streams = .init(a), .tp = .{ .gpa = a }, .taken = taken, .store = pc.Store.init(a, .{ .ptr = h, .vtable = &snapshots }, cacheRules(e.chunk), e.cache_bytes) };
+        h.* = .{ .gpa = a, .e = e, .streams = .init(a), .tp = .{ .gpa = a }, .taken = taken, .store = pc.Store.init(a, .{ .ptr = h, .vtable = &snapshots }, cacheRules(e.chunk), e.cache_bytes), .disk_facts = disk.facts() };
         if (e.cache_slots > 0) h.store.most = e.cache_slots;
         return h;
     }
@@ -318,11 +320,9 @@ pub const Hip = struct {
         return @ptrCast(try snap.blank(h.gpa, &h.e.driver, at));
     }
 
-    const disk_facts = disk.facts();
-
     /// The disk tier's view of the cache (--prompt-cache-disk).
     pub fn kept(h: *Hip) serve.Kept {
-        return .{ .ctx = h, .image = &image, .facts = &disk_facts, .longest = @intCast(h.e.window), .save = keptSave, .drop = snapDrop };
+        return .{ .ctx = h, .image = &image, .facts = &h.disk_facts, .longest = @intCast(h.e.window), .save = keptSave, .drop = snapDrop };
     }
 
     fn keptSave(ptr: *anyopaque, s: *lanes.Stream, at: u32) anyerror!pc.Saved {

@@ -224,7 +224,7 @@ __device__ __forceinline__ void prefill_f8mm(const PrefillArgs& a) {
         if (live && k0 + 63 >= lo && t <= tl) {
             const uint2* k2 = reinterpret_cast<const uint2*>(sK[buf]);
             const auto kf = [&](int b, int s) { return k2[(8 * b + s) * 32 + lane]; };
-            const auto vf = [&](int b, int j) { return page_frag<true>(a.vpool, vbase, 4 * j + b); };
+            const auto vf = [&](int b, int j) { return page_frag<CacheFmt::Fp8>(a.vpool, vbase, 4 * j + b); };
             if (k0 >= lo && k0 + 63 <= P) tile8_step<false, F>(qf, o, m, l, lc, k0, lo, P, sl, sS[buf], kf, vf);
             else tile8_step<true, F>(qf, o, m, l, lc, k0, lo, P, sl, sS[buf], kf, vf);
         }

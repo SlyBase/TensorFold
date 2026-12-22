@@ -440,33 +440,33 @@ struct TfCtlMgPlainV : mg_attn::Exact {
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_keep_masked_v(
     mg_attn::PrefillArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    mg_attn::prefill<TfCtlMgKeepV, false>(a);
+    mg_attn::prefill<TfCtlMgKeepV, mg_attn::CacheFmt::Bf16>(a);
 #endif
 }
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_drop_last_tile(
     mg_attn::PrefillArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    mg_attn::prefill<TfCtlMgDropTile, false>(a);
+    mg_attn::prefill<TfCtlMgDropTile, mg_attn::CacheFmt::Bf16>(a);
 #endif
 }
 extern "C" __global__ __launch_bounds__(128) void tf_ctl_mg_decode_keep_masked_v(mg_attn::DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    mg_attn::decode<TfCtlMgKeepV, false>(a);
+    mg_attn::decode<TfCtlMgKeepV, mg_attn::CacheFmt::Bf16>(a);
 #endif
 }
 extern "C" __global__ __launch_bounds__(128) void tf_ctl_mg_decode_drop_last_tile(mg_attn::DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    mg_attn::decode<TfCtlMgDropTile, false>(a);
+    mg_attn::decode<TfCtlMgDropTile, mg_attn::CacheFmt::Bf16>(a);
 #endif
 }
 extern "C" __global__ __launch_bounds__(512) void tf_ctl_mg_verify_keep_masked_v(mg_attn::DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    mg_attn::verify<TfCtlMgKeepV, false>(a);
+    mg_attn::verify<TfCtlMgKeepV, mg_attn::CacheFmt::Bf16>(a);
 #endif
 }
 extern "C" __global__ __launch_bounds__(512) void tf_ctl_mg_verify_drop_last_tile(mg_attn::DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    mg_attn::verify<TfCtlMgDropTile, false>(a);
+    mg_attn::verify<TfCtlMgDropTile, mg_attn::CacheFmt::Bf16>(a);
 #endif
 }
 extern "C" __global__ __launch_bounds__(512) void tf_ctl_mg_merge_drop_last(mg_attn::MergeArgs a) {
@@ -478,7 +478,7 @@ extern "C" __global__ __launch_bounds__(256) void tf_ctl_mg_kv_write_plain_v(mg_
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_ctl_mg_prefill_fp8_keep_masked_v(
     mg_attn::PrefillArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    mg_attn::prefill<TfCtlMgKeepV, true>(a);
+    mg_attn::prefill<TfCtlMgKeepV, mg_attn::CacheFmt::Fp8>(a);
 #endif
 }
 #include "muse_glimmer/attention_f8mm.hpp"
@@ -494,12 +494,12 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
 }
 extern "C" __global__ __launch_bounds__(128) void tf_ctl_mg_decode_fp8_drop_last_tile(mg_attn::DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    mg_attn::decode<TfCtlMgDropTile, true>(a);
+    mg_attn::decode<TfCtlMgDropTile, mg_attn::CacheFmt::Fp8>(a);
 #endif
 }
 extern "C" __global__ __launch_bounds__(512) void tf_ctl_mg_verify_fp8_keep_masked_v(mg_attn::DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    mg_attn::verify<TfCtlMgKeepV, true>(a);
+    mg_attn::verify<TfCtlMgKeepV, mg_attn::CacheFmt::Fp8>(a);
 #endif
 }
 // The served fp8 kv_write, then each row's KV head 0 K scale one ulp high (the thread that stored it).

@@ -138,6 +138,7 @@ pub const Engine = struct {
         if (e.sized) return error.Invalid;
         if (o.window == 0 or o.streams == 0 or o.chunk < round_rows) return error.Invalid;
         try e.ctx.makeCurrent();
+        kv.full_cache = try parseFullCache();
         const free = (try e.ctx.memInfo()).free -| reserve -| o.spare;
         // kept prompt states live in pinned host memory (snap.zig): the device gives them nothing
         const room = free;
@@ -264,22 +265,49 @@ pub const Engine = struct {
         const kind = kv.kindOf(li);
         const pool = e.kv.pool(li, at != null);
         const cfg = &e.w.config;
-        try e.ops.qkKv(e.stream, .{
-            .q = d.q,
-            .k = d.k,
-            .v = d.v,
-            .meta = d.meta,
-            .inv = inv,
-            .q_out = d.qn,
-            .tables = if (at) |slot| e.kv.promptRow(kind, slot) else e.kv.table(kind),
-            .kpool = pool.k,
-            .vpool = pool.v,
-            .qk_scale = cfg.qk_scale_factor,
-            .eps = cfg.rms_norm_eps,
-            .table_ld = @intCast(if (at != null and kind == .ring) e.kv.plan.wide else e.kv.plan.ld(kind)),
-            .wrap = @intCast(pool.wrap),
-            .count = pool.count,
-        }, rows);
+        const tables = if (at) |slot| e.kv.promptRow(kind, slot) else e.kv.table(kind);
+        const table_ld: c_int = @intCast(if (at != null and kind == .ring) e.kv.plan.wide else e.kv.plan.ld(kind));
+        switch (pool.cache) {
+            .bf16 => return e.ops.qkKv(e.stream, .{
+                .q = d.q,
+                .k = d.k,
+                .v = d.v,
+                .meta = d.meta,
+                .inv = inv,
+                .q_out = d.qn,
+                .tables = tables,
+                .kpool = pool.k,
+                .vpool = pool.v,
+                .qk_scale = cfg.qk_scale_factor,
+                .eps = cfg.rms_norm_eps,
+                .table_ld = table_ld,
+                .wrap = @intCast(pool.wrap),
+                .count = pool.count,
+            }, rows),
+            .i8_wht => return e.ops.qkKvI8Wht(e.stream, .{
+                .q = d.q,
+                .k = d.k,
+                .v = d.v,
+                .meta = d.meta,
+                .inv = inv,
+                .q_out = d.qn,
+                .tables = tables,
+                .kpool = pool.k,
+                .vpool = pool.v,
+                .kscale = pool.kscale,
+                .vscale = pool.vscale,
+                .qk_scale = cfg.qk_scale_factor,
+                .eps = cfg.rms_norm_eps,
+                .table_ld = table_ld,
+                .wrap = @intCast(pool.wrap),
+                .count = pool.count,
+            }, rows),
+            .fp8 => {
+                try e.ops.qk(e.stream, d.q, d.k, d.pos, inv, cfg.qk_scale_factor, cfg.rms_norm_eps, d.qn, d.k, rows);
+                const w: attn.Write = .{ .k = d.k, .v = d.v, .meta = d.meta, .tables = tables, .table_ld = @intCast(e.kv.plan.ld(kind)), .rows = @intCast(rows) };
+                return attn.kvWrite(&e.launcher, pool, w, e.stream.handle);
+            },
+        }
     }
 
     /// Prefill (a prompt chunk, in the wide ring) or decode/verify and merge over the pages qkKv filled.
@@ -307,7 +335,7 @@ pub const Engine = struct {
             if (p.g1 - p.g0 < p.r1 - p.r0) {
                 try attn.verify(&e.launcher, pool, r, d.groups + @as(u64, p.g0) * 8, p.g1 - p.g0, p.supers[k], softmax_scale, s);
             } else try attn.decode(&e.launcher, pool, r, softmax_scale, s);
-            try attn.merge(&e.launcher, r, .{ .gate = d.g + q, .out = d.att + q }, s);
+            try attn.mergeFor(&e.launcher, pool.cache, r, .{ .gate = d.g + q, .out = d.att + q }, s);
         }
     }
 
@@ -426,6 +454,12 @@ pub const Engine = struct {
         return if (heads == 0) null else e.scratch.logits;
     }
 };
+
+/// The global KV cache format TF_MG_HIP_KV names (i8_wht when unset).
+fn parseFullCache() !attn.Cache {
+    const at = try @import("sys").environment.read(u32, "TF_MG_HIP_KV", 2);
+    return ([_]attn.Cache{ .bf16, .fp8, .i8_wht })[at];
+}
 
 /// The prompt cache's pinned host bytes when --prompt-cache-gib is not given: a 450K-position state and short ones.
 const default_cache: usize = 8 << 30;

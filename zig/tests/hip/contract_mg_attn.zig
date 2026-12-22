@@ -37,6 +37,12 @@ pub const cases = [_]Case{
     .{ .name = "hip mg_attn decode fp8 then merge (window 2048)", .path = .decode, .window = 2048, .gated = false, .cache = .fp8 },
     .{ .name = "hip mg_attn verify fp8 then merge (full, gate)", .path = .verify, .window = 0, .gated = true, .cache = .fp8 },
     .{ .name = "hip mg_attn verify fp8 then merge (window 2048)", .path = .verify, .window = 2048, .gated = false, .cache = .fp8 },
+    .{ .name = "hip mg_attn prefill i8_wht (full, gate)", .path = .prefill, .window = 0, .gated = true, .cache = .i8_wht },
+    .{ .name = "hip mg_attn prefill i8_wht (window 2048)", .path = .prefill, .window = 2048, .gated = false, .cache = .i8_wht },
+    .{ .name = "hip mg_attn decode i8 then merge_wht (full, gate)", .path = .decode, .window = 0, .gated = true, .cache = .i8_wht },
+    .{ .name = "hip mg_attn decode i8 then merge_wht (window 2048)", .path = .decode, .window = 2048, .gated = false, .cache = .i8_wht },
+    .{ .name = "hip mg_attn verify i8 then merge_wht (full, gate)", .path = .verify, .window = 0, .gated = true, .cache = .i8_wht },
+    .{ .name = "hip mg_attn verify i8 then merge_wht (window 2048)", .path = .verify, .window = 2048, .gated = false, .cache = .i8_wht },
     .{ .name = "control: mg_attn prefill keeps masked keys' V", .path = .prefill, .window = 2048, .gated = true, .plant = .{ .symbol = "tf_ctl_mg_prefill_keep_masked_v", .slot = .attend, .gate = .nonfinite } },
     .{ .name = "control: mg_attn prefill drops each row's last tile", .path = .prefill, .window = 0, .gated = false, .plant = .{ .symbol = "tf_ctl_mg_prefill_drop_last_tile", .slot = .attend, .gate = .shapes } },
     .{ .name = "control: mg_attn decode keeps masked keys' V", .path = .decode, .window = 2048, .gated = false, .plant = .{ .symbol = "tf_ctl_mg_decode_keep_masked_v", .slot = .attend, .gate = .nonfinite } },
@@ -98,7 +104,11 @@ pub fn spec(case: Case) c.Spec {
         .depth = depth,
         .ops = 8,
         .out = .bf16,
-        .replaces = if (case.path != .verify) null else if (case.cache == .fp8) "tf_mg_attn_decode_fp8 then tf_mg_attn_merge" else "tf_mg_attn_decode_bf16 then tf_mg_attn_merge",
+        .replaces = if (case.path != .verify) null else switch (case.cache) {
+            .bf16 => "tf_mg_attn_decode_bf16 then tf_mg_attn_merge",
+            .fp8 => "tf_mg_attn_decode_fp8 then tf_mg_attn_merge",
+            .i8_wht => "tf_mg_attn_decode_i8 then tf_mg_attn_merge_wht",
+        },
         .served = served(case.path, case.window),
     };
 }
@@ -155,7 +165,7 @@ pub const Attn = struct {
         self.pool = if (f.cache == .bf16)
             .{ .k = try self.input(f.kpool), .v = try self.input(f.vpool), .count = f.count, .wrap = f.wrap }
         else
-            .{ .k = try self.input(f.kbytes), .v = try self.input(f.vbytes), .count = f.count, .wrap = f.wrap, .cache = .fp8, .kscale = try self.input(f.kscale), .vscale = try self.input(f.vscale) };
+            .{ .k = try self.input(f.kbytes), .v = try self.input(f.vbytes), .count = f.count, .wrap = f.wrap, .cache = f.cache, .kscale = try self.input(f.kscale), .vscale = try self.input(f.vscale) };
         const q = try self.input(f.q);
         const gate = if (f.gate.len > 0) try self.input(f.gate) else 0;
         const tables = try self.input(f.tables);
@@ -196,19 +206,36 @@ pub const Attn = struct {
     pub fn run(self: *Attn) !void {
         const k = self.l.mg_attention;
         const st = self.rig.s.handle;
-        const q8 = self.case.cache == .fp8;
         switch (self.case.path) {
             .prefill => {
-                const served_fn = if (self.case.f8mm) k.prefill_f8mm else if (q8) k.prefill8 else k.prefill;
+                const served_fn = if (self.case.f8mm) k.prefill_f8mm else switch (self.case.cache) {
+                    .bf16 => k.prefill,
+                    .fp8 => k.prefill8,
+                    .i8_wht => k.prefill_i8_wht,
+                };
                 try mg.prefillWith(self.l, self.pick(.attend, served_fn), self.pool, self.chunk, ref.scale, st);
             },
-            .decode => try mg.decodeWith(self.l, self.pick(.attend, if (q8) k.decode8 else k.decode), self.pool, self.rows, ref.scale, st),
+            .decode => {
+                const served_fn = switch (self.case.cache) {
+                    .bf16 => k.decode,
+                    .fp8 => k.decode8,
+                    .i8_wht => k.decode_i8,
+                };
+                try mg.decodeWith(self.l, self.pick(.attend, served_fn), self.pool, self.rows, ref.scale, st);
+            },
             .verify => {
-                const f = self.pick(.attend, if (q8) k.verify8 else k.verify);
-                try mg.verifyWith(self.l, f, self.pool, self.rows, self.groups, self.group_count, self.supers, ref.scale, st);
+                const served_fn = switch (self.case.cache) {
+                    .bf16 => k.verify,
+                    .fp8 => k.verify8,
+                    .i8_wht => k.verify_i8,
+                };
+                try mg.verifyWith(self.l, self.pick(.attend, served_fn), self.pool, self.rows, self.groups, self.group_count, self.supers, ref.scale, st);
             },
         }
-        if (self.case.path != .prefill) try mg.mergeWith(self.l, self.pick(.merge, k.merge), self.rows, self.to, st);
+        if (self.case.path != .prefill) {
+            const merge_fn = if (self.case.cache == .i8_wht) k.merge_wht else k.merge;
+            try mg.mergeWith(self.l, self.pick(.merge, merge_fn), self.rows, self.to, st);
+        }
         try self.rig.s.synchronize();
     }
 
@@ -218,8 +245,14 @@ pub const Attn = struct {
         const st = self.rig.s.handle;
         var to = self.to;
         to.out = self.base;
-        try mg.decodeWith(self.l, if (self.case.cache == .fp8) k.decode8 else k.decode, self.pool, self.rows, ref.scale, st);
-        try mg.mergeWith(self.l, k.merge, self.rows, to, st);
+        const dec_fn = switch (self.case.cache) {
+            .bf16 => k.decode,
+            .fp8 => k.decode8,
+            .i8_wht => k.decode_i8,
+        };
+        const merge_fn = if (self.case.cache == .i8_wht) k.merge_wht else k.merge;
+        try mg.decodeWith(self.l, dec_fn, self.pool, self.rows, ref.scale, st);
+        try mg.mergeWith(self.l, merge_fn, self.rows, to, st);
         return self.rig.bytes(self.base, self.count() * 2);
     }
 
@@ -253,8 +286,9 @@ const kv_names = [2][2][]const u8{
 };
 
 pub fn kvSpec(cache: mg.Cache, planted: bool) c.Spec {
+    const idx: usize = if (cache == .bf16) 0 else 1;
     return .{
-        .name = kv_names[@backingInt(cache)][@intFromBool(planted)],
+        .name = kv_names[idx][@intFromBool(planted)],
         .accum = .none,
         .depth = none,
         .out = .bf16,

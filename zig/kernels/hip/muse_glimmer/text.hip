@@ -367,3 +367,106 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_softcap(B* x, long 
     const long long i = static_cast<long long>(blockIdx.x) * kThreads + threadIdx.x;
     if (i < n) x[i] = B(cap * tanhf(float(x[i]) / cap));
 }
+
+// Orthonormal 128-point Sylvester Walsh-Hadamard transform across a 128-thread block.
+__device__ __forceinline__ float fwht128(float x, int t, float* s) {
+#pragma unroll
+    for (int step = 1; step < 32; step <<= 1) {
+        const float y = __shfl_xor(x, step, 32);
+        x = (t & step) ? (y - x) : (x + y);
+    }
+    s[t] = x;
+    __syncthreads();
+    {
+        const float y = s[t ^ 32];
+        x = (t & 32) ? (y - x) : (x + y);
+    }
+    __syncthreads();
+    s[t] = x;
+    __syncthreads();
+    {
+        const float y = s[t ^ 64];
+        x = (t & 64) ? (y - x) : (x + y);
+    }
+    __syncthreads();
+    return x * 0.08838834764831844f;  // 1 / sqrt(128)
+}
+
+// Max |v| across a 128-thread block (4 waves), returned to every thread.
+__device__ __forceinline__ float block_amax(float v, float* red, int t) {
+    float m = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+    __syncthreads();
+    if ((t & 31) == 0) red[t >> 5] = m;
+    __syncthreads();
+    return fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+}
+
+// tf_mg_qk, WHT-128 on Q/K/V, then symmetric INT8 K and V into the pages with per-key f32 scales; grid (rows, 34).
+struct QkKvI8Args {
+    const B* q;
+    const B* k;
+    const B* v;
+    const int2* meta;  // (pos, seq) a row
+    const float* inv;
+    B* q_out;
+    const unsigned* tables;
+    int8_t* kpool;
+    int8_t* vpool;
+    float* kscale;
+    float* vscale;
+    float qk_scale, eps;
+    int table_ld, wrap;
+    unsigned count;
+    int pad;
+};
+
+extern "C" __global__ void __launch_bounds__(kHeadDim) tf_mg_qk_kv_i8_wht(QkKvI8Args a) {
+    __shared__ float red[4];
+    __shared__ float smem[kHeadDim];
+    const int row = blockIdx.x, head = blockIdx.y, t = threadIdx.x;
+    const bool is_q = head < 32;
+    const int kvh = head - 32;
+    const long long at = is_q ? static_cast<long long>(row) * 32 * kHeadDim + head * kHeadDim + t
+                              : static_cast<long long>(row) * kKvHeads * kHeadDim + kvh * kHeadDim + t;
+    const int2 mt = a.meta[row];
+    const float x = is_q ? float(a.q[at]) : float(a.k[at]);
+    float sq = x * x;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o, 32);
+    if ((t & 31) == 0) red[t >> 5] = sq;
+    __syncthreads();
+    const float total = red[0] + red[1] + red[2] + red[3];
+    const float scaled = x * rsqrtf(total / kHeadDim + a.eps) * (is_q ? a.qk_scale : 1.f);
+    float out = scaled;
+    if (a.inv) {
+        smem[t] = scaled;
+        __syncthreads();
+        const float f = static_cast<float>(mt.x) * a.inv[t & 63];
+        const float c = cosf(f), s = sinf(f);
+        out = t < 64 ? scaled * c - smem[t + 64] * s : scaled * c + smem[t - 64] * s;
+        __syncthreads();
+    }
+    out = fwht128(out, t, smem);
+    if (is_q) {
+        a.q_out[at] = B(out);
+        return;
+    }
+    int page = mt.x >> 6;
+    if (a.wrap > 0) page %= a.wrap;
+    const unsigned pg = a.tables[static_cast<long long>(mt.y) * a.table_ld + page];
+    const long long base = (static_cast<long long>(kvh) * a.count + pg) * (64 * kHeadDim);
+    const int slot = mt.x & 63;
+
+    const float kamax = block_amax(out, red, t);
+    const float kinv = kamax > 0.f ? 127.f / kamax : 0.f;
+    a.kpool[base + kv_k_at(slot, t)] = static_cast<int8_t>(static_cast<int>(rintf(fminf(fmaxf(out * kinv, -127.f), 127.f))));
+    if (t == 0) a.kscale[base / kHeadDim + slot] = kamax / 127.f;
+
+    const float vv = fwht128(float(a.v[at]), t, smem);
+    const float vamax = block_amax(vv, red, t);
+    const float vinv = vamax > 0.f ? 127.f / vamax : 0.f;
+    a.vpool[base + kv_v_at(slot, t)] = static_cast<int8_t>(static_cast<int>(rintf(fminf(fmaxf(vv * vinv, -127.f), 127.f))));
+    if (t == 0) a.vscale[base / kHeadDim + slot] = vamax / 127.f;
+}

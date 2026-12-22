@@ -129,17 +129,21 @@ comptime {
     std.debug.assert(@offsetOf(KvWriteArgs, "ld") == 64 and @offsetOf(KvWriteArgs, "rows") == 80);
 }
 
-/// The BF16, FP8 and f8mm entry points; `served` is false off gfx12, whose bodies are empty, and every launch refuses.
+/// The BF16, FP8, INT8 and f8mm entries; `served` is false off gfx12, whose bodies are empty, and every launch refuses.
 pub const Kernels = struct {
     prefill: Function,
     decode: Function,
     verify: Function,
     merge: Function,
+    merge_wht: Function,
     kv_write: Function,
     prefill8: Function,
     decode8: Function,
     verify8: Function,
     kv_write8: Function,
+    prefill_i8_wht: Function,
+    decode_i8: Function,
+    verify_i8: Function,
     prefill_f8mm: Function,
     served: bool,
 
@@ -149,19 +153,31 @@ pub const Kernels = struct {
             .decode = try m.function("tf_mg_attn_decode_bf16"),
             .verify = try m.function("tf_mg_attn_verify_bf16"),
             .merge = try m.function("tf_mg_attn_merge"),
+            .merge_wht = try m.function("tf_mg_attn_merge_wht"),
             .kv_write = try m.function("tf_mg_kv_write_bf16"),
             .prefill8 = try m.function("tf_mg_attn_prefill_fp8"),
             .decode8 = try m.function("tf_mg_attn_decode_fp8"),
             .verify8 = try m.function("tf_mg_attn_verify_fp8"),
             .kv_write8 = try m.function("tf_mg_kv_write_fp8"),
+            .prefill_i8_wht = try m.function("tf_mg_attn_prefill_i8_wht"),
+            .decode_i8 = try m.function("tf_mg_attn_decode_i8"),
+            .verify_i8 = try m.function("tf_mg_attn_verify_i8"),
             .prefill_f8mm = try m.function("tf_mg_attn_prefill_f8mm"),
             .served = if (caps.Caps.of(kernels.arch)) |c| c.matrix == .wmma12 else false,
         };
     }
 };
 
-/// A cache's element: BF16, or e4m3 bytes whose value is byte x its key's f32 scale (opt-in, not bit-exact to BF16).
-pub const Cache = enum { bf16, fp8 };
+/// A cache's element: BF16, FP8 e4m3, or WHT-128 rotated symmetric INT8 (both 8-bit modes carry a per-key f32 scale).
+pub const Cache = enum {
+    bf16,
+    fp8,
+    i8_wht,
+
+    pub fn is8Bit(c: Cache) bool {
+        return c != .bf16;
+    }
+};
 
 /// Pools [2 KV heads][count][page] for K and V; p's page is table[p / 64], in a ring table[(p / 64) % wrap].
 pub const Pool = struct {
@@ -170,14 +186,14 @@ pub const Pool = struct {
     count: u32,
     wrap: u32 = 0,
     cache: Cache = .bf16,
-    /// FP8 only: f32 [2 KV heads][count][64] at (kvh * count + page) * 64 + slot, 32-byte aligned.
+    /// 8-bit caches only: f32 [2 KV heads][count][64] at (kvh * count + page) * 64 + slot, 32-byte aligned.
     kscale: u64 = 0,
     vscale: u64 = 0,
 };
 
-/// One pool's bytes (K or V): 16 KiB a page and KV head for BF16, 8 KiB for FP8.
+/// One pool's bytes (K or V): 16 KiB a page and KV head for BF16, 8 KiB for 8-bit caches.
 pub fn poolBytes(count: usize, cache: Cache) usize {
-    return kv_heads * count * page_elems * @as(usize, if (cache == .fp8) 1 else 2);
+    return kv_heads * count * page_elems * @as(usize, if (cache.is8Bit()) 1 else 2);
 }
 
 /// One FP8 scale array's bytes (kscale or vscale): an f32 a key.
@@ -304,7 +320,12 @@ fn chunkOk(pool: Pool, c: Chunk) bool {
 pub fn prefill(l: *const Launcher, pool: Pool, c: Chunk, scale: f32, s: S) Error!void {
     if (!l.mg_attention.served or !chunkOk(pool, c)) return invalid("mg_attention prefill");
     const k = l.mg_attention;
-    try prefillWith(l, if (pool.cache == .fp8) k.prefill8 else k.prefill, pool, c, scale, s);
+    const f = switch (pool.cache) {
+        .bf16 => k.prefill,
+        .fp8 => k.prefill8,
+        .i8_wht => k.prefill_i8_wht,
+    };
+    try prefillWith(l, f, pool, c, scale, s);
 }
 
 /// Opt-in lossy prefill over the FP8 cache with FP8 QK and PV products (Q and P at e4m3): needs the KL gate.
@@ -386,7 +407,12 @@ fn decodeArgs(pool: Pool, r: Rows, groups: u64, scale: f32) DecodeArgs {
 pub fn decode(l: *const Launcher, pool: Pool, r: Rows, scale: f32, s: S) Error!void {
     if (!l.mg_attention.served) return invalid("mg_attention decode");
     const k = l.mg_attention;
-    try decodeWith(l, if (pool.cache == .fp8) k.decode8 else k.decode, pool, r, scale, s);
+    const f = switch (pool.cache) {
+        .bf16 => k.decode,
+        .fp8 => k.decode8,
+        .i8_wht => k.decode_i8,
+    };
+    try decodeWith(l, f, pool, r, scale, s);
 }
 
 /// `decode` on another kernel of the same ABI.
@@ -401,7 +427,12 @@ pub fn decodeWith(l: *const Launcher, f: Function, pool: Pool, r: Rows, scale: f
 pub fn verify(l: *const Launcher, pool: Pool, r: Rows, groups: u64, group_count: u32, supers: u32, scale: f32, s: S) Error!void {
     if (!l.mg_attention.served) return invalid("mg_attention verify");
     const k = l.mg_attention;
-    try verifyWith(l, if (pool.cache == .fp8) k.verify8 else k.verify, pool, r, groups, group_count, supers, scale, s);
+    const f = switch (pool.cache) {
+        .bf16 => k.verify,
+        .fp8 => k.verify8,
+        .i8_wht => k.verify_i8,
+    };
+    try verifyWith(l, f, pool, r, groups, group_count, supers, scale, s);
 }
 
 /// `verify` on another kernel of the same ABI; `supers` is verifySupers of the rows.
@@ -420,6 +451,13 @@ pub const Merge = struct { gate: u64 = 0, g_ld: u32 = q_width, out: u64, o_ld: u
 pub fn merge(l: *const Launcher, r: Rows, m: Merge, s: S) Error!void {
     if (!l.mg_attention.served) return invalid("mg_attention merge");
     try mergeWith(l, l.mg_attention.merge, r, m, s);
+}
+
+/// `merge` for `cache`: applies inverse WHT-128 before gating when `cache == .i8_wht`.
+pub fn mergeFor(l: *const Launcher, cache: Cache, r: Rows, m: Merge, s: S) Error!void {
+    if (!l.mg_attention.served) return invalid("mg_attention merge");
+    const f = if (cache == .i8_wht) l.mg_attention.merge_wht else l.mg_attention.merge;
+    try mergeWith(l, f, r, m, s);
 }
 
 /// `merge` on another kernel of the same ABI.
@@ -448,7 +486,12 @@ pub const Write = struct { k: u64, v: u64, ld: u32 = kv_width, meta: u64, tables
 pub fn kvWrite(l: *const Launcher, pool: Pool, w: Write, s: S) Error!void {
     if (!l.mg_attention.served) return invalid("mg_attention kv_write");
     const k = l.mg_attention;
-    try kvWriteWith(l, if (pool.cache == .fp8) k.kv_write8 else k.kv_write, pool, w, s);
+    const f = switch (pool.cache) {
+        .bf16 => k.kv_write,
+        .fp8 => k.kv_write8,
+        .i8_wht => return invalid("mg_attention kv_write"),
+    };
+    try kvWriteWith(l, f, pool, w, s);
 }
 
 /// `kvWrite` on another kernel of the same ABI.

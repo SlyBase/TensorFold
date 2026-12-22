@@ -7,48 +7,69 @@ using namespace mg_attn;
 
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_mg_attn_prefill_bf16(PrefillArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    prefill<Exact, false>(a);
+    prefill<Exact, CacheFmt::Bf16, false>(a);
 #endif
 }
 
 extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_bf16(DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    decode<Exact, false>(a);
+    decode<Exact, CacheFmt::Bf16>(a);
 #endif
 }
 
 extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_bf16(DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    verify<Exact, false>(a);
+    verify<Exact, CacheFmt::Bf16>(a);
 #endif
 }
 
-extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_merge(MergeArgs a) { merge<Exact>(a); }
+extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_merge(MergeArgs a) { merge<Exact, false>(a); }
+
+extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_merge_wht(MergeArgs a) { merge<Exact, true>(a); }
 
 extern "C" __global__ __launch_bounds__(256) void tf_mg_kv_write_bf16(KvWriteArgs a) { kv_write<Exact>(a); }
 
-// FP8 (e4m3) KV with per-key scales: opt-in for long contexts.
+// FP8 (e4m3) KV with per-key scales.
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_mg_attn_prefill_fp8(PrefillArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    prefill<Exact, true>(a);
+    prefill<Exact, CacheFmt::Fp8, false>(a);
 #endif
 }
 
 extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_fp8(DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    decode<Exact, true>(a);
+    decode<Exact, CacheFmt::Fp8>(a);
 #endif
 }
 
 extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_fp8(DecodeArgs a) {
 #if TF_DEVICE_WMMA_GFX12
-    verify<Exact, true>(a);
+    verify<Exact, CacheFmt::Fp8>(a);
 #endif
 }
 
 extern "C" __global__ __launch_bounds__(256) void tf_mg_kv_write_fp8(KvWriteArgs a) {
 #if TF_DEVICE_WMMA_GFX12
     kv_write_fp8<Exact>(a);
+#endif
+}
+
+// WHT-128 rotated symmetric INT8 KV with per-key f32 scales.
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(6, 6))) void tf_mg_attn_prefill_i8_wht(PrefillArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    prefill<Exact, CacheFmt::I8, true>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_decode_i8(DecodeArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    decode<Exact, CacheFmt::I8>(a);
+#endif
+}
+
+extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_verify_i8(DecodeArgs a) {
+#if TF_DEVICE_WMMA_GFX12
+    verify<Exact, CacheFmt::I8>(a);
 #endif
 }
 

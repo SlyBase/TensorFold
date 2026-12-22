@@ -83,11 +83,16 @@ const nv4_rows = [_]Row{
     .{ .symbol = "tf_topk_join", .usage = .{ .vgprs = 76, .sgprs = 106, .lds = 2604, .private = 0, .wave = 64, .bound = 256 }, .agprs = 0 },
 };
 
-// Group 29 (muse_glimmer/text.hip) launches after the pinned TSV, measured the same way: qk_kv, the tails' traps.
+// Group 29 (muse_glimmer/text.hip) and group 31 (attention.hip) launches after the pinned TSV, measured the same way.
 const mg_text_rows = [_]Row{
     .{ .symbol = "tf_mg_qk_kv", .usage = .{ .vgprs = 24, .sgprs = 43, .lds = 528, .private = 0, .wave = 64, .bound = 128 }, .agprs = 0 },
+    .{ .symbol = "tf_mg_qk_kv_i8_wht", .usage = .{ .vgprs = 30, .sgprs = 58, .lds = 528, .private = 0, .wave = 64, .bound = 128 }, .agprs = 0 },
+    .{ .symbol = "tf_mg_attn_merge_wht", .usage = .{ .vgprs = 16, .sgprs = 30, .lds = 2080, .private = 0, .wave = 64, .bound = 512 }, .agprs = 0 },
     affineTrap("tf_mg_nv4_tail_r16", 128),
     affineTrap("tf_mg_nv4_tail_r32", 256),
+    affineTrap("tf_mg_attn_prefill_i8_wht", 256),
+    affineTrap("tf_mg_attn_decode_i8", 128),
+    affineTrap("tf_mg_attn_verify_i8", 512),
 };
 
 pub fn find(symbol: []const u8) ?*const Row {
@@ -162,10 +167,13 @@ pub const unserved = [_][]const u8{
     "tf_mg_attn_decode_fp8",
     "tf_mg_attn_verify_fp8",
     "tf_mg_kv_write_fp8",
+    "tf_mg_attn_prefill_i8_wht",
+    "tf_mg_attn_decode_i8",
+    "tf_mg_attn_verify_i8",
     nv4_rows[5].symbol,
     nv4_rows[6].symbol,
-    mg_text_rows[1].symbol,
-    mg_text_rows[2].symbol,
+    mg_text_rows[3].symbol,
+    mg_text_rows[4].symbol,
 };
 
 pub const Architecture = struct { name: []const u8, wave: u32, vector_total: u32, lds: u32, threads: u32 };

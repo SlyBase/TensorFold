@@ -45,6 +45,27 @@ pub const QkKvArgs = extern struct {
     pad: c_int = 0,
 };
 
+/// tf_mg_qk_kv_i8_wht's launch argument (text.hip QkKvI8Args).
+pub const QkKvI8Args = extern struct {
+    q: u64,
+    k: u64,
+    v: u64,
+    meta: u64,
+    inv: u64,
+    q_out: u64,
+    tables: u64,
+    kpool: u64,
+    vpool: u64,
+    kscale: u64,
+    vscale: u64,
+    qk_scale: f32,
+    eps: f32,
+    table_ld: c_int,
+    wrap: c_int,
+    count: u32,
+    pad: c_int = 0,
+};
+
 /// tf_mg_nv4_tail_r*'s second argument (text.hip TailArgs).
 pub const TailArgs = extern struct { h: u64, pw: u64, nw: u64, x: u64, ticket: u64, peps: f32, neps: f32 };
 /// The row width text.hip's tail keeps in registers (kHidden); its grid, 52 workgroups, stays resident.
@@ -52,6 +73,7 @@ pub const tail_width: usize = 6656;
 
 comptime {
     std.debug.assert(@sizeOf(QkKvArgs) == 96);
+    std.debug.assert(@sizeOf(QkKvI8Args) == 112);
     std.debug.assert(@sizeOf(TailArgs) == 48);
 }
 
@@ -62,6 +84,7 @@ pub const Ops = struct {
     post_add: Function,
     qk_fn: Function,
     qk_kv_fn: Function,
+    qk_kv_i8_wht_fn: Function,
     softcap_fn: Function,
     /// tf_mg_nv4_tail_r16 and _r32: the NVFP4 projection with tf_mg_post_add_rms inside.
     tail_fns: [2]Function,
@@ -79,6 +102,7 @@ pub const Ops = struct {
             .post_add = try module.function("tf_mg_post_add_rms"),
             .qk_fn = try module.function("tf_mg_qk"),
             .qk_kv_fn = try module.function("tf_mg_qk_kv"),
+            .qk_kv_i8_wht_fn = try module.function("tf_mg_qk_kv_i8_wht"),
             .softcap_fn = try module.function("tf_mg_softcap"),
             .tail_fns = .{ try module.function("tf_mg_nv4_tail_r16"), try module.function("tf_mg_nv4_tail_r32") },
         };
@@ -125,6 +149,12 @@ pub const Ops = struct {
     pub fn qkKv(o: *const Ops, s: Stream, a: QkKvArgs, rows: usize) !void {
         if (rows == 0 or a.count == 0 or a.table_ld <= 0 or a.meta % 8 != 0 or a.tables % 4 != 0) return error.Invalid;
         try go(o.qk_kv_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{a});
+    }
+
+    /// `qk` with WHT-128 and symmetric INT8 K/V + per-key f32 scales written into the KV pages.
+    pub fn qkKvI8Wht(o: *const Ops, s: Stream, a: QkKvI8Args, rows: usize) !void {
+        if (rows == 0 or a.count == 0 or a.table_ld <= 0 or a.meta % 8 != 0 or a.tables % 4 != 0 or a.kscale == 0 or a.vscale == 0) return error.Invalid;
+        try go(o.qk_kv_i8_wht_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{a});
     }
 
     /// out = x . W^T for `part` (bf16, n = ldo = tail_width), then postAddRms on its rows, in one launch.

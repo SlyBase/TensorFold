@@ -22,8 +22,7 @@ pub fn span(kind: kv.Kind, at: usize) Span {
 
 /// Device bytes of a state at `at` over every layer.
 pub fn bytes(at: usize) u64 {
-    const pages = c.slidingLayers() * span(.ring, at).n + c.fullLayers() * span(.full, at).n;
-    return @as(u64, pages) * kv.page_bytes;
+    return @as(u64, c.slidingLayers() * span(.ring, at).n) * kv.layerPageBytes(.ring) + @as(u64, c.fullLayers() * span(.full, at).n) * kv.layerPageBytes(.full);
 }
 
 /// Consecutive pages of a span: `count` state pages from `index` (within the span) lie in pool pages from `page`.
@@ -74,15 +73,17 @@ pub fn each(k: *const kv.Kv, slot: usize, at: usize, ctx: anytype, comptime f: f
         if (s.n == 0) continue;
         if (s.n > row.len) return if (kind == .full) error.PastPages else error.RingTooShort;
         const count: u64 = k.plan.count(kind);
-        for (0..planes) |p| {
-            const plane = @as(u64, p) * count * plane_page;
+        var plane: u64 = 0;
+        for (0..kv.planeCount(kind)) |p| {
+            const pb = kv.planeBytes(kind, p);
             var i: usize = 0;
             while (i < s.n) {
                 const r = runAt(kind, row, s, i);
-                try f(ctx, .{ .layer = li, .pool = plane + @as(u64, r.page) * plane_page, .off = off + r.index * plane_page, .len = r.count * plane_page });
+                try f(ctx, .{ .layer = li, .pool = plane + @as(u64, r.page) * pb, .off = off + r.index * pb, .len = r.count * pb });
                 i += r.count;
             }
-            off += s.n * plane_page;
+            off += s.n * pb;
+            plane += count * pb;
         }
     }
 }
@@ -152,7 +153,7 @@ test "muse_glimmer hip snap: sliding layers keep the pages of the 2047 positions
     try testing.expectEqual(Span{ .first = 1, .n = 33 }, span(.ring, 2113));
     try testing.expectEqual(Span{ .first = 0, .n = 512 }, span(.full, 32768));
     try testing.expectEqual(Span{ .first = 0, .n = 513 }, span(.full, 32769));
-    try testing.expectEqual(@as(u64, (39 * 33 + 13 * 40) * kv.page_bytes), bytes(2500));
+    try testing.expectEqual(@as(u64, 39 * 33 * kv.page_bytes + 13 * 40 * kv.layerPageBytes(.full)), bytes(2500));
     try testing.expect(most_runs >= span(.ring, 100000).n + 1);
 }
 

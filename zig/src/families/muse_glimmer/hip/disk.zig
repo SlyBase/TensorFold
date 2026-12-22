@@ -23,14 +23,16 @@ pub fn parts(at: u32, out: *std.ArrayList(Part), a: Allocator) !void {
         const kind = kv.kindOf(li);
         const n = snap.span(kind, at).n;
         if (n == 0) continue;
-        const part: Part = if (kind == .full) .{ .bytes = n * snap.plane_page, .row = snap.plane_page, .per = hip.mg_attention.page } else .{ .bytes = n * snap.plane_page };
-        for (0..snap.planes) |_| try out.append(a, part);
+        for (0..kv.planeCount(kind)) |p| {
+            const pb = kv.planeBytes(kind, p);
+            try out.append(a, if (kind == .full) .{ .bytes = n * pb, .row = @intCast(pb), .per = hip.mg_attention.page } else .{ .bytes = n * pb });
+        }
     }
 }
 
-/// What the disk image reads beyond its bytes: the layer split, a plane page, the sliding window and the page.
-pub fn facts() [5]u64 {
-    return .{ c.slidingLayers(), c.fullLayers(), snap.plane_page, c.sliding_window, hip.mg_attention.page };
+/// What the disk image reads past its bytes: layer split, plane page, sliding window, page and global cache format.
+pub fn facts() [6]u64 {
+    return .{ c.slidingLayers(), c.fullLayers(), snap.plane_page, c.sliding_window, hip.mg_attention.page, @backingInt(kv.full_cache) };
 }
 
 /// Copies between the image's `ranges` and `host` (back to back): out of the state, or into it.
@@ -60,6 +62,8 @@ pub fn copy(stream: hip.Stream, st: *snap.Saved, ranges: []const Range, host: []
 
 test "muse_glimmer hip disk: the parts sum to the state's bytes and only global pages are rows" {
     const a = std.testing.allocator;
+    kv.full_cache = .bf16;
+    defer kv.full_cache = .i8_wht;
     for ([_]u32{ 1, 63, 64, 2047, 2048, 2049, 5000, 32768 }) |at| {
         var list: std.ArrayList(Part) = .empty;
         defer list.deinit(a);
@@ -75,5 +79,23 @@ test "muse_glimmer hip disk: the parts sum to the state's bytes and only global 
         }
         try std.testing.expectEqual(words + snap.bytes(at), sum);
         try std.testing.expectEqual(@as(u64, c.fullLayers() * snap.planes) * snap.span(.full, at).n * snap.plane_page, row_bytes);
+    }
+}
+
+test "muse_glimmer hip disk: 8-bit global pages add their scale planes, change facts and still sum to the state's bytes" {
+    const a = std.testing.allocator;
+    const i8_facts = facts();
+    kv.full_cache = .bf16;
+    const bf16_facts = facts();
+    kv.full_cache = .i8_wht;
+    try std.testing.expect(!std.mem.eql(u64, &bf16_facts, &i8_facts));
+    try std.testing.expectEqual(@as(usize, 4 * 8192 + 4 * 256), kv.layerPageBytes(.full));
+    for ([_]u32{ 1, 64, 2049, 32768 }) |at| {
+        var list: std.ArrayList(Part) = .empty;
+        defer list.deinit(a);
+        try parts(at, &list, a);
+        var sum: u64 = 0;
+        for (list.items) |p| sum += p.bytes;
+        try std.testing.expectEqual(words + snap.bytes(at), sum);
     }
 }

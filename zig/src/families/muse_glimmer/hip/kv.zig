@@ -15,6 +15,25 @@ pub const page_bytes: usize = 2 * half_page;
 pub const plane_page: usize = attn.page_elems * 2;
 pub const planes = 2 * attn.kv_heads;
 
+/// The global layers' page element (defaults to WHT-128 symmetric INT8 with per-key f32 scales; set at sizing).
+pub var full_cache: attn.Cache = .i8_wht;
+
+/// Planes a layer of `kind` keeps: K and V per KV head, then (8-bit) K and V scales per KV head.
+pub fn planeCount(kind: Kind) usize {
+    return if (kind == .full and full_cache.is8Bit()) 2 * planes else planes;
+}
+
+/// Bytes of one page in plane `plane` of a layer of `kind`.
+pub fn planeBytes(kind: Kind, plane: usize) usize {
+    if (kind == .full and full_cache.is8Bit()) return if (plane < planes) attn.page_elems else attn.page * 4;
+    return plane_page;
+}
+
+/// Device bytes of one page of one layer of `kind`.
+pub fn layerPageBytes(kind: Kind) usize {
+    return if (kind == .full and full_cache.is8Bit()) planes * (attn.page_elems + attn.page * 4) else page_bytes;
+}
+
 /// The sliding layers' tables are rings of `wrap` pages; the global layers' are plain, one page a 64 positions.
 pub const Kind = enum { ring, full };
 
@@ -34,7 +53,7 @@ pub fn pagesFor(rows: usize) usize {
 
 /// Device bytes of one global page over every global layer.
 pub fn fullPageBytes() usize {
-    return c.fullLayers() * page_bytes;
+    return c.fullLayers() * layerPageBytes(.full);
 }
 
 /// The pages: a ring of `wrap` a stream, the prompt's `wide` ring, a `full` entry table row a stream, `pages` shared.
@@ -175,7 +194,7 @@ pub const Kv = struct {
         var made: usize = 0;
         errdefer for (kv.pools[0..made]) |*b| b.free();
         for (&kv.pools, 0..) |*b, li| {
-            b.* = try DeviceBuffer.alloc(r, @as(usize, p.count(kindOf(li))) * page_bytes);
+            b.* = try DeviceBuffer.alloc(r, @as(usize, p.count(kindOf(li))) * layerPageBytes(kindOf(li)));
             made += 1;
         }
         return kv;
@@ -196,6 +215,11 @@ pub const Kv = struct {
         const n = kv.plan.count(kind);
         const k = kv.pools[layer].base();
         const wrap = if (kind == .full) 0 else if (wide) kv.plan.wide else kv.plan.wrap;
+        if (kind == .full and full_cache.is8Bit()) {
+            const half = @as(u64, n) * (planes / 2) * attn.page_elems;
+            const scales = @as(u64, n) * (planes / 2) * attn.page * 4;
+            return .{ .k = k, .v = k + half, .count = n, .cache = full_cache, .kscale = k + 2 * half, .vscale = k + 2 * half + scales };
+        }
         return .{ .k = k, .v = k + @as(u64, n) * half_page, .count = n, .wrap = wrap };
     }
 
@@ -328,6 +352,9 @@ test "muse_glimmer hip kv: rings hold a forward past the window and the global r
     try std.testing.expectEqual(@as(u32, 100), p.count(.full));
     try std.testing.expectEqual(39 * 34 * page_bytes, p.streamBytes());
     try std.testing.expectEqual(@as(usize, 64 << 10), page_bytes);
+    try std.testing.expectEqual(@as(usize, 13 * (4 * 8192 + 4 * 256)), fullPageBytes());
+    full_cache = .bf16;
+    defer full_cache = .i8_wht;
     try std.testing.expectEqual(@as(usize, 13 * (64 << 10)), fullPageBytes());
     try std.testing.expectEqual(@as(u32, 513), Plan.of(32769, 2048, 32, 1, 1).full);
     try std.testing.expectEqual(@as(u32, 16384), Plan.of(1 << 20, 4096, 32, 16, 1).full);
