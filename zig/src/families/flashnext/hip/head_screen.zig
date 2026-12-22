@@ -2,6 +2,7 @@
 const std = @import("std");
 const hip = @import("hip");
 const model = @import("model.zig");
+const head_ref = @import("head_ref.zig");
 
 const exl3 = hip.launches.exl3;
 const sl = exl3.mm16.screen;
@@ -154,6 +155,11 @@ pub fn stageK(e: anytype, reqs: anytype) void {
     e.drawer.full_round = false;
     e.drawer.greedy_round = false;
     if (!takes(&e.weights.model, reqs.len)) return;
+    // TF_R1_HEADREF=1: wide rounds take the full head (same bits on every column the screen guarantees)
+    if (head_ref.useFullHead(head_ref.get(), reqs.len)) {
+        e.drawer.full_round = true;
+        return;
+    }
     const dst = e.drawer.screenK(reqs.len);
     var all_greedy = reqs.len > 0;
     for (reqs, dst) |r, *k| {
