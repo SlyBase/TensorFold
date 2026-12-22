@@ -60,6 +60,12 @@ zig build -Dgpu=gfx1201 -Dhipcc=/opt/rocm/bin/hipcc
 ./zig-out/native-hip/bin/tensorfold-native serve /path/to/model --name local-model --host 127.0.0.1 --port 8080
 ```
 
+> **Qwen4 EXL3 `mul24` (RDNA4 / `gfx1201`):** Serving
+> [`slybase/Qwen4-35B-A3B-EXL3-4bpw-v2`](https://huggingface.co/slybase/Qwen4-35B-A3B-EXL3-4bpw-v2)
+> (and [`v1`](https://huggingface.co/slybase/Qwen4-35B-A3B-EXL3-4bpw)) requires this fork's `mul24`
+> HIP/INT8 kernels (upstream refuses `mul24`). See [docs/qwen4-exl3-mul24.md](docs/qwen4-exl3-mul24.md)
+> for the build command, serve flags, BF16 vision-splice note, and quality/speed summary.
+
 ### Windows with an NVIDIA GPU
 
 From the x64 Native Tools Command Prompt with Zig 0.17.0 and CUDA 13.0 installed, pick `-Dsm` for the GPU as the

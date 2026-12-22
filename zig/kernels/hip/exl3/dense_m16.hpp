@@ -289,4 +289,3 @@ __device__ __forceinline__ void dense_512_m16_body(const void* x_or_xh, int x_ki
             sm, is_last, x_or_xh, x_kind, suh, T, stride_k, stride_nb, svh, y, z, flags, y_kind, M, K, N, nb, split, SK);
     }
 }
-
