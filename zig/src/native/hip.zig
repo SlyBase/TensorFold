@@ -9,6 +9,7 @@ const nemotron = @import("nemotron");
 const serve = @import("hip_serve");
 const glm_ocr = @import("glm_ocr");
 const qwen3 = @import("qwen3");
+const muse_glimmer = @import("muse_glimmer");
 const dots = @import("dots_mocr");
 const parse = @import("nemotron_parse");
 const lighton = @import("lighton_ocr");
@@ -19,7 +20,7 @@ const admission = hip.admission;
 const modelContext = admission.modelContext;
 
 /// The HIP families: namespaces with `model_type`, `formats`, `default_context`, `prefill_step`, `open` and `follow`.
-const registry = .{ qwen35.native, qwen35.native_moe, flashnext.native, nemotron.native, glm_ocr.native, qwen3.native, dots.native, parse, lighton.native };
+const registry = .{ qwen35.native, qwen35.native_moe, flashnext.native, nemotron.native, glm_ocr.native, qwen3.native, dots.native, parse, lighton.native, muse_glimmer.native };
 
 pub const backends: []const []const u8 = &.{"hip"};
 /// No per-thread alternate signal stack: its thread-local leaves RCCL's and HIP's threads too little stack to start.
@@ -420,6 +421,7 @@ test "every registered family is listed for capabilities" {
     try std.testing.expect(!families[7].raw_text);
     try std.testing.expectEqualStrings("mistral3", families[8].model_type);
     try std.testing.expectEqualStrings("lighton_ocr", families[9].model_type);
+    try std.testing.expectEqualStrings("muse_glimmer", families[10].model_type);
     try std.testing.expect(fam.reads(lighton.native, "lighton_ocr") and !fam.reads(lighton.native, "mistral"));
     try std.testing.expect(!reasoning(lighton.native)); // LightOnOCR-3 1B replies carry no reasoning block
     try std.testing.expect(reasoning(qwen35.native)); // the 0.8B and 4B share Qwen3.5, which can reason

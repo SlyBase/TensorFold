@@ -42,4 +42,5 @@ pub const groups = [_]Source{
     .{ .path = "exl3/exl3_dense_fp8.hip" },
     .{ .path = "exl3/exl3_rows.hip" },
     .{ .path = "exl3/exl3_mul24.hip" },
+    .{ .path = "muse_glimmer/muse_glimmer.hip", .strict = true },
 };

@@ -59,6 +59,7 @@ pub const exl3_w4a8_ptw1 = @import("launches/exl3_w4a8_ptw1.zig");
 pub const exl3_fp8 = @import("launches/exl3_fp8.zig");
 pub const exl3_rows = @import("launches/exl3_rows.zig");
 pub const exl3_mul24 = @import("launches/exl3_mul24.zig");
+pub const muse_glimmer = @import("launches/muse_glimmer.zig");
 pub const dsv41 = @import("launches/dsv41.zig");
 pub const tfq6 = @import("launches/tfq6.zig");
 pub const gdn_wy = @import("launches/gdn_wy.zig");
@@ -160,6 +161,7 @@ pub const Launcher = struct {
     exl3_rows: exl3_rows.Fns,
     /// EXL3-INT8 (mul24 = 0x00DCD12D, RDNA4 WMMA B-fragment) kernels (exl3_mul24.hip).
     exl3_mul24: exl3_mul24.Fns,
+    muse_glimmer: muse_glimmer.Fns,
     /// Load-time bound EXL3 FP8 prefill adapter (off by default; opts into FP8 WMMA on gfx1201).
     exl3_fp8_adapter: exl3_fp8.Adapter = .{},
     /// Bound at load: true when opt-in FP8 WMMA sparse union8 QSA prefill is enabled on gfx1201 (`qsa_fp8=on`).
@@ -400,6 +402,7 @@ pub const Launcher = struct {
         l.exl3_fp8 = try exl3_fp8.Fns.load(l.mods[@backingInt(kernels.Group.exl3_dense_fp8)]);
         l.exl3_rows = try exl3_rows.Fns.load(l.mods[@backingInt(kernels.Group.exl3_rows)]);
         l.exl3_mul24 = try exl3_mul24.Fns.load(l.mods[@backingInt(kernels.Group.exl3_mul24)]);
+        l.muse_glimmer = try muse_glimmer.Fns.load(l.mods[@backingInt(kernels.Group.muse_glimmer)]);
         try l.exl3.initFlags(r);
         errdefer l.exl3.deinitFlags(r);
         l.dsv41 = try dsv41.Fns.load(l.mods[@backingInt(kernels.Group.dsv41)], l.mods[@backingInt(kernels.Group.dsv41_route)]);

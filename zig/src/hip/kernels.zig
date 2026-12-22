@@ -41,6 +41,7 @@ pub const Group = enum {
     exl3_dense_fp8,
     exl3_rows,
     exl3_mul24,
+    muse_glimmer,
 };
 pub const group_count = @typeInfo(Group).@"enum".field_names.len;
 

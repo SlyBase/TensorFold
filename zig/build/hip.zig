@@ -218,6 +218,9 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     const qwen3_host = b.addRunArtifact(b.addTest(.{ .root_module = host.qwen3 }));
     test_step.dependOn(&qwen3_host.step);
     b.step("test-qwen3-hip-host", "Qwen3 dense config, checkpoint prefix and lm_head rows on the CPU").dependOn(&qwen3_host.step);
+    const mg_host = b.addRunArtifact(b.addTest(.{ .root_module = host.muse_glimmer }));
+    test_step.dependOn(&mg_host.step);
+    b.step("test-muse-glimmer-hip-host", "Muse-Glimmer EXL3 config, norm loader and KV math on the CPU").dependOn(&mg_host.step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = host.serve })).step);
     const draft_tree_host = b.addRunArtifact(b.addTest(.{ .root_module = host.serve, .filters = &.{ "treeFn and chancesFn", "fixedStepMs", "context.stage honors max_depth", "Draft.treeNodesFor" } }));
     draft_tree_host.has_side_effects = true;
@@ -342,6 +345,7 @@ pub const Engine = struct {
     flashnext: *std.Build.Module,
     nemotron: *std.Build.Module,
     qwen3: *std.Build.Module,
+    muse_glimmer: *std.Build.Module,
     parse: *std.Build.Module,
     lighton: *std.Build.Module,
     native: *std.Build.Module,
@@ -413,6 +417,19 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
     });
     const ocr_kernels = b.createModule(.{ .root_source_file = b.addWriteFiles().add("glm_ocr_kernels.zig", "const hip = @import(\"hip\"); pub const arch = hip.kernels.arch; pub const bytes = hip.kernels.images[@intFromEnum(hip.kernels.Group.glm_ocr)];\n"), .imports = &.{.{ .name = "hip", .module = hip }} });
     const glm_ocr = b.createModule(.{ .root_source_file = b.path("zig/src/families/glm_ocr/hip.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "hip", .module = hip }, .{ .name = "core", .module = core }, .{ .name = "lanes", .module = lanes }, .{ .name = "engine_api", .module = api }, .{ .name = "hip_serve", .module = serve }, .{ .name = "glm_ocr_kernels", .module = ocr_kernels } } });
+    const muse_glimmer = b.createModule(.{
+        .root_source_file = b.path("zig/src/families/muse_glimmer/hip.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "hip", .module = hip },
+            .{ .name = "core", .module = core },
+            .{ .name = "lanes", .module = lanes },
+            .{ .name = "engine_api", .module = api },
+            .{ .name = "hip_serve", .module = serve },
+        },
+    });
     const qwen3 = b.createModule(.{
         .root_source_file = b.path("zig/src/families/qwen3/qwen3.zig"),
         .target = target,
@@ -452,6 +469,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
             .{ .name = "glm_ocr", .module = glm_ocr },
             .{ .name = "hip_serve", .module = serve },
             .{ .name = "qwen3", .module = qwen3 },
+            .{ .name = "muse_glimmer", .module = muse_glimmer },
             .{ .name = "dots_mocr", .module = dots },
             .{ .name = "nemotron_parse", .module = parse },
             .{ .name = "lighton_ocr", .module = lighton },
@@ -466,6 +484,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
         .flashnext = flashnext,
         .nemotron = nemotron,
         .qwen3 = qwen3,
+        .muse_glimmer = muse_glimmer,
         .parse = parse,
         .lighton = lighton,
         .native = native,
