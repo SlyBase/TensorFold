@@ -300,7 +300,11 @@ pub const Fx = struct {
         const drafts = s.drafts and f.drafts > 0 and m.taps.n == 0;
         var head: ?cache.Caches = if (m.mtp) |*h| (if (drafts) try head_mod.cachesPolicy(f.gpa, &e.driver, h, total, e.act, e.eos, e.o.policy) else null) else null;
         errdefer if (head) |*h| h.deinit(f.gpa);
-        var vreq: ?vision.Request = if (s.images.len > 0) try vision.Request.initCancelable(e.vision orelse return error.VisionDisabled, s.images, prompt, s.cancel_check) else null;
+        // TF_R1_VCACHE=1 (0023 port): image streams resume the prompt cache, and their vision request is built after
+        // the resume point is known. Any other value keeps the base order: request first, prompt cache for text only.
+        const prefix = vision.vcacheMode() == .prefix;
+        if (prefix and s.images.len > 0 and e.vision == null) return error.VisionDisabled;
+        var vreq: ?vision.Request = if (s.images.len > 0 and !prefix) try vision.Request.initCancelable(e.vision orelse return error.VisionDisabled, s.images, prompt, s.cancel_check) else null;
         errdefer if (vreq) |*v| v.deinit();
         var streams = try hip.DeviceBuffer.alloc(&e.driver, cache.max_window * m.dims.wide() * m.act.size());
         errdefer streams.free();
@@ -310,7 +314,10 @@ pub const Fx = struct {
         gop.value_ptr.* = lane;
         if (f.link != null) try f.send(&.{ @backingInt(worker.Op.begin), lane.id, slot });
         const fill = &lane.fill.?;
-        if (s.images.len == 0) {
+        if (prefix) {
+            states.begin(f, s, lane, prompt, fill);
+            if (s.images.len > 0) lane.vision = try vision.Request.initCancelableFrom(e.vision.?, s.images, prompt, fill.at, s.cancel_check);
+        } else if (s.images.len == 0) {
             if (f.store) |*st| {
                 var arena: std.heap.ArenaAllocator = .init(f.gpa);
                 defer arena.deinit();

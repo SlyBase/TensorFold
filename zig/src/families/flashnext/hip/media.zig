@@ -12,7 +12,7 @@ pub const MediaView = struct {
 
     /// Replaces image placeholder rows in `out` (repeated `copies` times per row) with encoded features.
     pub fn inject(m: MediaView, s: hip.Stream, out: u64, at: usize, rows: usize, copies: usize) !void {
-        if (at >= m.n or rows == 0 or m.width == 0 or copies == 0) return;
+        if (m.features == 0 or at >= m.n or rows == 0 or m.width == 0 or copies == 0) return;
         const gy = (m.width * copies + 255) / 256;
         var args: hip.launch.Args = .{};
         try args.add(m.features);
