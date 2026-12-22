@@ -139,17 +139,14 @@ pub const Engine = struct {
         if (o.window == 0 or o.streams == 0 or o.chunk < round_rows) return error.Invalid;
         try e.ctx.makeCurrent();
         const free = (try e.ctx.memInfo()).free -| reserve -| o.spare;
-        const asked = try cacheAsked(o.cache_gib);
-        if (asked) |b| if (b >= free) return error.MuseGlimmerPromptCacheDoesNotFit;
-        const room = free - (asked orelse 0);
+        // kept prompt states live in pinned host memory (snap.zig): the device gives them nothing
+        const room = free;
         const chunk = plan.pickChunk(room, o.window, o.streams, o.chunk, o.narrow, o.stream_spare);
         const fit = plan.fitStreams(room, o.window, o.streams, chunk, o.stream_spare);
         if (fit == 0 or (o.fixed and fit != o.streams)) return error.MuseGlimmerCachesDoNotFit;
         const left = room - plan.fixedBytes(o.window, fit, chunk, o.stream_spare);
-        const least = plan.minPages(chunk) * kv.fullPageBytes();
-        const cache = asked orelse @min(default_cache, left - least);
-        // an asked cache has already left `room`; the default one comes out of what the streams leave
-        const pages = @min((left - if (asked == null) cache else 0) / kv.fullPageBytes(), fit * kv.pagesFor(o.window), plan.max_pages);
+        const cache = try cacheAsked(o.cache_gib) orelse default_cache;
+        const pages = @min(left / kv.fullPageBytes(), fit * kv.pagesFor(o.window), plan.max_pages);
         e.chunk = chunk;
         e.window = o.window;
         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
@@ -168,7 +165,7 @@ pub const Engine = struct {
         const free = (try e.ctx.memInfo()).free;
         const fit = e.kv.plan.streams;
         const most = @min(fit * kv.pagesFor(e.window), plan.max_pages);
-        const extra = (free -| reserve -| floor -| keep -| e.cache_bytes) / kv.fullPageBytes();
+        const extra = (free -| reserve -| floor -| keep) / kv.fullPageBytes();
         const pages = @min(e.kv.plan.pages + extra, most);
         if (pages <= e.kv.plan.pages) return 0;
         const had = e.kv.plan.pages;
@@ -430,8 +427,8 @@ pub const Engine = struct {
     }
 };
 
-/// The prompt cache when --prompt-cache-gib is not given: at most this much of what the streams leave.
-const default_cache: usize = 1 << 30;
+/// The prompt cache's pinned host bytes when --prompt-cache-gib is not given: a 450K-position state and short ones.
+const default_cache: usize = 8 << 30;
 
 /// The bytes --prompt-cache-gib asks for (null: not given).
 pub fn cacheAsked(gib: ?f64) !?usize {

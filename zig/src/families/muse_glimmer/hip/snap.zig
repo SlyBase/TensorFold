@@ -1,4 +1,4 @@
-//! Muse Glimmer prompt-cache states on HIP: the whole pages a cut at `at` reads, copied out of and into a stream.
+//! Muse Glimmer prompt-cache states on HIP: the whole pages a cut at `at` reads, kept in pinned host memory.
 const std = @import("std");
 const hip = @import("hip");
 const c = @import("muse_glimmer_config");
@@ -52,10 +52,10 @@ pub fn runs(kind: kv.Kind, row: []const u32, at: usize, out: []Run) ![]Run {
 /// Most runs any span can split into: one a page.
 pub const most_runs = @max(attn.ringPages(c.sliding_window, attn.page), 1) + 1;
 
-/// A kept state: the pages of every layer at `at`, each layer's four planes of `span(kind, at).n` pages in turn.
+/// A kept state in pinned host memory (none of the device's): every layer's pages at `at`, plane by plane.
 pub const Saved = struct {
     at: u32,
-    buf: hip.DeviceBuffer,
+    buf: hip.HostBuffer,
 };
 
 /// Where a copy goes: out of the pools into a state (`save`), or back (`restore`).
@@ -101,26 +101,29 @@ fn runAt(kind: kv.Kind, row: []const u32, s: Span, i: usize) Run {
     return .{ .index = i, .page = page, .count = n };
 }
 
-const Device = struct { buf: hip.DeviceBuffer, way: Way, stream: hip.Stream, pools: *const kv.Kv };
+const Host = struct { buf: hip.HostBuffer, way: Way, stream: hip.Stream, pools: *const kv.Kv };
 
-fn copyOne(d: Device, cp: Copy) anyerror!void {
+fn copyOne(d: Host, cp: Copy) anyerror!void {
+    if (cp.off + cp.len > d.buf.bytes.len) return error.PastSaved;
+    const dev: hip.abi.DevicePtr = @ptrFromInt(d.pools.pools[cp.layer].base() + cp.pool);
+    const host = d.buf.bytes[cp.off..].ptr;
     switch (d.way) {
-        .save => try d.buf.copyFromAsync(cp.off, d.pools.pools[cp.layer].base() + cp.pool, cp.len, d.stream),
-        .restore => try d.pools.pools[cp.layer].copyFromAsync(cp.pool, d.buf.base() + cp.off, cp.len, d.stream),
+        .save => try hip.runtime.check(d.buf.r.api.hipMemcpyDtoHAsync(host, dev, cp.len, d.stream.handle)),
+        .restore => try hip.runtime.check(d.buf.r.api.hipMemcpyHtoDAsync(dev, host, cp.len, d.stream.handle)),
     }
 }
 
-/// A new state holding slot `slot`'s pages at `at`, copied on `stream` (in order before the slot's next chunk).
+/// Slot `slot`'s pages at `at`, copied on `stream`; its host bytes are whole once that stream passes the copies.
 pub fn save(gpa: std.mem.Allocator, r: *const hip.Runtime, stream: hip.Stream, k: *const kv.Kv, slot: usize, at: u32) !*Saved {
     const saved = try blank(gpa, r, at);
     errdefer drop(gpa, saved);
-    try each(k, slot, at, Device{ .buf = saved.buf, .way = .save, .stream = stream, .pools = k }, copyOne);
+    try each(k, slot, at, Host{ .buf = saved.buf, .way = .save, .stream = stream, .pools = k }, copyOne);
     return saved;
 }
 
 /// An empty state at `at`, for the disk tier to fill before it restores.
 pub fn blank(gpa: std.mem.Allocator, r: *const hip.Runtime, at: u32) !*Saved {
-    var buf = try hip.DeviceBuffer.alloc(r, @max(bytes(at), 256));
+    var buf = try hip.HostBuffer.alloc(r, @max(bytes(at), 256));
     errdefer buf.free();
     const saved = try gpa.create(Saved);
     saved.* = .{ .at = at, .buf = buf };
@@ -129,9 +132,10 @@ pub fn blank(gpa: std.mem.Allocator, r: *const hip.Runtime, at: u32) !*Saved {
 
 /// The state's pages into slot `slot` on `stream`: each page to the slot's page of the same position.
 pub fn restore(stream: hip.Stream, k: *const kv.Kv, slot: usize, saved: *const Saved) !void {
-    try each(k, slot, saved.at, Device{ .buf = saved.buf, .way = .restore, .stream = stream, .pools = k }, copyOne);
+    try each(k, slot, saved.at, Host{ .buf = saved.buf, .way = .restore, .stream = stream, .pools = k }, copyOne);
 }
 
+/// The state freed; copies into or out of it on any stream have finished.
 pub fn drop(gpa: std.mem.Allocator, saved: *Saved) void {
     saved.buf.free();
     gpa.destroy(saved);
@@ -220,4 +224,10 @@ test "muse_glimmer hip snap: a wrapped ring splits into two runs" {
     try testing.expectEqual(@as(usize, 2), got.len);
     try testing.expectEqual(Run{ .index = 0, .page = 17, .count = 30 }, got[0]);
     try testing.expectEqual(Run{ .index = 30, .page = 10, .count = 3 }, got[1]);
+}
+
+test "muse_glimmer hip snap: host copies compile for the device" {
+    _ = &save;
+    _ = &restore;
+    _ = &blank;
 }

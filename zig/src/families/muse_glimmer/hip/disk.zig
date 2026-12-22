@@ -51,7 +51,8 @@ pub fn copy(stream: hip.Stream, st: *snap.Saved, ranges: []const Range, host: []
             len -= n;
         }
         if (len == 0) continue;
-        if (out) try st.buf.download(off - words, host[o..][0..len]) else try st.buf.upload(off - words, host[o..][0..len]);
+        const kept = st.buf.bytes[off - words ..][0..len];
+        if (out) @memcpy(host[o..][0..len], kept) else @memcpy(kept, host[o..][0..len]);
         o += len;
     }
     if (!out and w.at != st.at) return error.KeptWordsDiffer;

@@ -117,7 +117,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
         h.tower = t;
     }
     const plan = e.kv.plan;
-    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}; KV pool {d} pages of 64 positions ({d} positions, {d:.2} GiB) shared by every stream, sliding rings {d:.2} GiB each; prompt chunks of {d} rows; prompt cache {d:.2} GiB{s}{s}", .{
+    const startup = try std.fmt.allocPrint(gpa, "Muse Glimmer 1.5 NVFP4 (W4A16) on HIP {s}, device {d}; weights {d:.2} GiB; {d} streams at context {d}; KV pool {d} pages of 64 positions ({d} positions, {d:.2} GiB) shared by every stream, sliding rings {d:.2} GiB each; prompt chunks of {d} rows; prompt cache {d:.2} GiB of pinned host memory{s}{s}", .{
         hip.kernels.arch,
         dev.index,
         @as(f64, @floatFromInt(e.w.bytes)) / (1 << 30),

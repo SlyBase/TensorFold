@@ -282,7 +282,11 @@ pub const Hip = struct {
     }
 
     fn snapDrop(ptr: *anyopaque, saved: pc.Saved) void {
-        snap.drop(of(ptr).gpa, @ptrCast(@alignCast(saved)));
+        const h = of(ptr);
+        // a save or restore of it may still be on the stream
+        glue.bind(&h.e.ctx);
+        h.e.stream.synchronize() catch {};
+        snap.drop(h.gpa, @ptrCast(@alignCast(saved)));
     }
 
     const snapshots: pc.Snapshots.VTable = .{ .bytes = snapBytes, .save = snapSave, .restore = snapRestore, .drop = snapDrop, .rows = &image };
