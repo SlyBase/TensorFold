@@ -106,6 +106,8 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dev: hip.D
     errdefer if (d) |x| x.deinit();
     if (d) |x| try x.reserve(e.streams());
     if (d) |x| try x.timeHolds();
+    // the drafter's estimate sized the pages; what it measurably left beside the images' rows and the cache grows them
+    _ = e.grow(image_rows) catch |err| std.log.warn("muse_glimmer hip: the global pages stay as sized ({s})", .{@errorName(err)});
     const own = try gpa.create(Owned);
     errdefer gpa.destroy(own);
     own.* = .{ .gpa = gpa, .e = e, .h = h, .taps = taps, .draft = d, .startup = "" };

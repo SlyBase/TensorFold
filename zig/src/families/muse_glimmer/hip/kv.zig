@@ -254,6 +254,36 @@ pub const Kv = struct {
         try kv.book.coverRun(l, n, 1, .{ .ctx = &row, .write = Row.write });
     }
 
+    /// The pool remade at `count` global pages (before any lease): its layers' buffers and book; else as it was.
+    pub fn grow(kv: *Kv, a: std.mem.Allocator, r: *const hip.Runtime, count: u32) !void {
+        for (kv.leases) |l| if (l.ids.items.len != 0 or l.promised != 0) return error.SlotLeased;
+        if (count <= kv.plan.pages) return;
+        var p = kv.plan;
+        p.pages = count;
+        var book = try kv_pool.Pool.init(a, count, fullPageBytes());
+        errdefer book.deinit();
+        for (&kv.pools, 0..) |*b, li| if (kindOf(li) == .full) b.free();
+        allocFull(kv, r, p) catch |err| {
+            allocFull(kv, r, kv.plan) catch @panic("muse_glimmer hip: the global pages freed for growing cannot be had back");
+            return err;
+        };
+        kv.book.deinit();
+        kv.book = book;
+        kv.plan = p;
+    }
+
+    fn allocFull(kv: *Kv, r: *const hip.Runtime, p: Plan) !void {
+        var made: usize = 0;
+        errdefer for (&kv.pools, 0..) |*b, li| if (kindOf(li) == .full and made > 0) {
+            b.free();
+            made -= 1;
+        };
+        for (&kv.pools, 0..) |*b, li| if (kindOf(li) == .full) {
+            b.* = try DeviceBuffer.alloc(r, @as(usize, p.count(.full)) * page_bytes);
+            made += 1;
+        };
+    }
+
     /// `slot`'s global pages go back to the pool.
     pub fn close(kv: *Kv, slot: usize) void {
         kv.book.finish(&kv.leases[slot]);
@@ -380,4 +410,8 @@ test "muse_glimmer hip kv: a lease covers its positions' pages and gives them ba
     kv.close(0);
     try std.testing.expectEqual(@as(usize, 0), kv.covered(0));
     try std.testing.expect(kv.fits(100 * 64));
+}
+
+test "muse_glimmer hip kv: growing the pool compiles for the device" {
+    _ = &Kv.grow;
 }

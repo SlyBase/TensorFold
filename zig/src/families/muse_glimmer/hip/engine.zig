@@ -22,6 +22,8 @@ pub const round_rows = 256;
 pub const default_chunk: usize = 4096;
 /// Device bytes kept free past the planned buffers.
 const reserve: usize = 768 << 20;
+/// What `grow` leaves free past the reserve: a full load's transients (prefill, drafts, images) still leave this much.
+const floor: usize = 256 << 20;
 
 /// Rows of one stream in a forward: its page table row, its tokens and the position of the first.
 pub const Segment = struct {
@@ -146,7 +148,8 @@ pub const Engine = struct {
         const left = room - plan.fixedBytes(o.window, fit, chunk, o.stream_spare);
         const least = plan.minPages(chunk) * kv.fullPageBytes();
         const cache = asked orelse @min(default_cache, left - least);
-        const pages = @min((left - cache) / kv.fullPageBytes(), fit * kv.pagesFor(o.window), plan.max_pages);
+        // an asked cache has already left `room`; the default one comes out of what the streams leave
+        const pages = @min((left - if (asked == null) cache else 0) / kv.fullPageBytes(), fit * kv.pagesFor(o.window), plan.max_pages);
         e.chunk = chunk;
         e.window = o.window;
         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
@@ -158,6 +161,23 @@ pub const Engine = struct {
         e.cache_slots = o.cache_slots;
         e.kv = try kv.Kv.init(e.gpa, &e.driver, kv.Plan.of(o.window, chunk, round_rows, fit, pages));
         e.sized = true;
+    }
+
+    /// Once all else has loaded: the free bytes past `keep`, the reserve and the floor become more pages.
+    pub fn grow(e: *Engine, keep: usize) !usize {
+        const free = (try e.ctx.memInfo()).free;
+        const fit = e.kv.plan.streams;
+        const most = @min(fit * kv.pagesFor(e.window), plan.max_pages);
+        const extra = (free -| reserve -| floor -| keep -| e.cache_bytes) / kv.fullPageBytes();
+        const pages = @min(e.kv.plan.pages + extra, most);
+        if (pages <= e.kv.plan.pages) return 0;
+        const had = e.kv.plan.pages;
+        try e.stream.synchronize();
+        try e.kv.grow(e.gpa, &e.driver, @intCast(pages));
+        // captured graphs hold the old pages' addresses
+        e.graphs.deinit();
+        e.graphs = Graphs.init(e.gpa);
+        return pages - had;
     }
 
     pub fn deinit(e: *Engine) void {
