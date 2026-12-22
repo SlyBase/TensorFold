@@ -71,9 +71,10 @@ pub const Model = struct {
     w: *const wts.Weights,
     context: usize,
     slots: usize,
+    kv_fmt: kern.KvFmt = .i8_wht,
     paged: bool = false,
     pages: usize = 0,
-    arena: u64 = 0, // [pages][full_layer][K, V][512][kv_width] bf16
+    arena: u64 = 0, // [pages][full_layer] global KV pages (bf16 or i8_wht)
     table: u64 = 0, // i32 [slots][perSlot]
     rings: u64 = 0, // [sliding_layer][K, V][slots][ring][kv_width] bf16
     ids: []u32 = &.{},
@@ -92,6 +93,29 @@ pub const Model = struct {
         return full_layers * 2 * kern.page * m.w.kv_width;
     }
 
+    pub fn rowBytesFor(kv_w: usize, kv_h: usize, fmt: kern.KvFmt) usize {
+        return switch (fmt) {
+            .bf16 => kv_w * 2 * 2,
+            .i8_wht => kv_w * 2 + kv_h * 2 * 4,
+        };
+    }
+
+    pub fn layerPageBytesFor(kv_w: usize, kv_h: usize, fmt: kern.KvFmt) usize {
+        return kern.page * rowBytesFor(kv_w, kv_h, fmt);
+    }
+
+    pub fn pageBytesFor(kv_w: usize, kv_h: usize, fmt: kern.KvFmt) usize {
+        return full_layers * layerPageBytesFor(kv_w, kv_h, fmt);
+    }
+
+    pub fn pageBytes(m: *const Model) usize {
+        return pageBytesFor(m.w.kv_width, m.w.kv_heads, m.kv_fmt);
+    }
+
+    pub fn layerPageBytes(m: *const Model) usize {
+        return layerPageBytesFor(m.w.kv_width, m.w.kv_heads, m.kv_fmt);
+    }
+
     pub fn ringElems(m: *const Model) usize {
         return sliding_layers * 2 * ring * m.w.kv_width;
     }
@@ -100,10 +124,10 @@ pub const Model = struct {
         return m.ringElems() * 2;
     }
 
-    pub fn streamBytesFor(context: usize, kv_w: usize) usize {
-        const pe = full_layers * 2 * kern.page * kv_w;
+    pub fn streamBytesFor(context: usize, kv_w: usize, kv_h: usize, fmt: kern.KvFmt) usize {
+        const pb = pageBytesFor(kv_w, kv_h, fmt);
         const re = sliding_layers * 2 * ring * kv_w;
-        return positions(context) / kern.page * pe * 2 + re * 2;
+        return positions(context) / kern.page * pb + re * 2;
     }
 
     pub fn perSlot(m: *const Model) usize {
@@ -117,12 +141,12 @@ pub const Model = struct {
     pub const fixed_bytes: usize = ring_elems * 2;
 
     pub fn streamBytes(context: usize) usize {
-        return positions(context) / kern.page * page_elems * 2 + fixed_bytes;
+        return streamBytesFor(context, kv_width, c.kv_heads, .i8_wht);
     }
 
     pub fn layout(m: *const Model) kv.Layout {
         return kv.Layout.ofRows(
-            .{ .kind = .full, .row = m.w.kv_width * 2 * 2, .layers = full_layers },
+            .{ .kind = .full, .row = rowBytesFor(m.w.kv_width, m.w.kv_heads, m.kv_fmt), .layers = full_layers },
             kern.page,
             m.fixedBytes() + m.perSlot() * 4,
             0,
@@ -162,6 +186,7 @@ pub const Model = struct {
             .w = w,
             .context = positions(context),
             .slots = if (paged) 1 else slots,
+            .kv_fmt = k.kv_fmt,
             .paged = paged,
         };
         errdefer m.deinit();
@@ -176,6 +201,7 @@ pub const Model = struct {
             .w = w,
             .context = positions(context),
             .slots = if (paged) 1 else slots,
+            .kv_fmt = k.kv_fmt,
             .paged = paged,
             .planned = 0,
         };
@@ -194,9 +220,9 @@ pub const Model = struct {
         m.caps = &.{};
         m.slots = extra + 1;
         m.pages = pool;
-        const pe = m.pageElems();
-        m.arena = try m.alloc(pool * pe * 2);
-        try m.d.check(m.d.api.cuMemsetD8Async(m.arena, 0, pool * pe * 2, s.handle), "cuMemsetD8Async");
+        const pb = m.pageBytes();
+        m.arena = try m.alloc(pool * pb);
+        try m.d.check(m.d.api.cuMemsetD8Async(m.arena, 0, pool * pb, s.handle), "cuMemsetD8Async");
         try m.makeSlots(s);
         m.clearGraphs();
         if (m.n_taps > 0) try m.allocTapBuf();
@@ -285,7 +311,7 @@ pub const Model = struct {
 
     fn build(m: *Model, s: Stream, k: *const kern.Kernels) !void {
         if (!m.paged) m.pages = m.slots * m.perSlot();
-        if (m.pages > 0) m.arena = try m.alloc(m.pages * m.pageElems() * 2);
+        if (m.pages > 0) m.arena = try m.alloc(m.pages * m.pageBytes());
         try m.makeSlots(s);
         m.inv = try m.alloc(c.head_dim / 2 * 4);
         const r = prompt_rows;
@@ -346,6 +372,15 @@ pub const Model = struct {
         return m.arena + ((2 * a + @intFromBool(value)) * kern.page * m.w.kv_width) * 2;
     }
 
+    pub const I8Planes = struct { kc: u64, vc: u64, ks: u64, vs: u64 };
+
+    pub fn cacheI8(m: *const Model, a: usize) I8Planes {
+        const base = m.arena + a * m.layerPageBytes();
+        const cb = kern.page * m.w.kv_width;
+        const sb = kern.page * m.w.kv_heads * 4;
+        return .{ .kc = base, .vc = base + cb, .ks = base + 2 * cb, .vs = base + 2 * cb + sb };
+    }
+
     pub fn ringOf(m: *const Model, l: usize, value: bool) u64 {
         return m.rings + (2 * l + @intFromBool(value)) * m.slots * ring * m.w.kv_width * 2;
     }
@@ -374,11 +409,12 @@ pub fn inverseFrequencies(theta: f64) [c.head_dim / 2]f32 {
 
 pub const forward = @import("forward.zig").forward;
 
-test "model sizes: 13 full layers (6.5 MiB page), 39 sliding layers (245.4 MB rings)" {
+test "model sizes: 13 full layers (6.5 MiB bf16 / 3.35 MiB i8_wht page), 39 sliding layers (245.4 MB rings)" {
     try std.testing.expectEqual(@as(usize, 13), full_layers);
     try std.testing.expectEqual(@as(usize, 39), sliding_layers);
     try std.testing.expectEqual(@as(usize, 6144), ring);
-    try std.testing.expectEqual(@as(usize, 13 * 2 * 512 * 256 * 2), page_elems * 2);
+    try std.testing.expectEqual(@as(usize, 13 * 2 * 512 * 256 * 2), Model.pageBytesFor(kv_width, c.kv_heads, .bf16));
+    try std.testing.expectEqual(@as(usize, 13 * 512 * 528), Model.pageBytesFor(kv_width, c.kv_heads, .i8_wht));
     try std.testing.expectEqual(@as(usize, 39 * 2 * 6144 * 256 * 2), Model.fixed_bytes);
     const inv = inverseFrequencies(c.rope_theta);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), inv[0], 1e-6);

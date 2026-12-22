@@ -13,11 +13,22 @@ pub const Target = be.Backend;
 pub const State = snap.Saved;
 pub const probe_seed: u64 = 0x6d67;
 
-/// As snap.each lays them: sliding ring tails K then V, full layers' rows from 0 K then V, then any tapped rows.
+/// As snap.each lays them: sliding ring tails K then V, full layers' rows from 0, then any tapped rows.
 pub fn parts(t: *const Target, at: u32, out: anytype, a: Allocator) !void {
     const row: u64 = t.m.w.kv_width * 2;
     for (0..2 * mdl.sliding_layers) |_| try out.append(a, .{ .bytes = snap.tail(at) * row });
-    for (0..2 * mdl.full_layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * row, .row = @intCast(row) });
+    if (t.m.kv_fmt == .bf16) {
+        for (0..2 * mdl.full_layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * row, .row = @intCast(row) });
+    } else {
+        const cb: u64 = t.m.w.kv_width;
+        const sb: u64 = t.m.w.kv_heads * 4;
+        for (0..mdl.full_layers) |_| {
+            try out.append(a, .{ .bytes = @as(u64, at) * cb, .row = @intCast(cb) });
+            try out.append(a, .{ .bytes = @as(u64, at) * cb, .row = @intCast(cb) });
+            try out.append(a, .{ .bytes = @as(u64, at) * sb, .row = @intCast(sb) });
+            try out.append(a, .{ .bytes = @as(u64, at) * sb, .row = @intCast(sb) });
+        }
+    }
     const tb = t.m.tapRowBytes();
     if (tb > 0) try out.append(a, .{ .bytes = snap.taps(at) * tb });
 }
@@ -46,9 +57,9 @@ pub fn drop(t: *Target, st: *State) void {
     t.dropState(st);
 }
 
-/// The KV form past what the probe shows: the layer split, a row, the sliding window, the page and a tapped row.
-pub fn facts(t: *const Target) [6]u64 {
-    return .{ mdl.sliding_layers, mdl.full_layers, t.m.w.kv_width, c.sliding_window, kern.page, t.m.tapRowBytes() };
+/// The KV form past what the probe shows: layer split, row width, window, page, tap row, and global KV format.
+pub fn facts(t: *const Target) [7]u64 {
+    return .{ mdl.sliding_layers, mdl.full_layers, t.m.w.kv_width, c.sliding_window, kern.page, t.m.tapRowBytes(), @intFromEnum(t.m.kv_fmt) };
 }
 
 const testing = std.testing;
@@ -65,6 +76,7 @@ const Ends = struct {
 test "Muse Glimmer disk: the parts are snap.each's runs in its order and sum to the state's bytes" {
     var w: @import("weights.zig").Weights = undefined;
     w.kv_width = mdl.kv_width;
+    w.kv_heads = c.kv_heads;
     var ids: [8]u32 = .{ 3, 1, 4, 0, 5, 2, 7, 6 };
     var caps = [_]usize{8 * kern.page};
     var m: mdl.Model = undefined;
@@ -79,18 +91,26 @@ test "Muse Glimmer disk: the parts are snap.each's runs in its order and sum to 
     m.tap_buf = null;
     var t: Target = undefined;
     t.m = &m;
-    for ([_]u32{ 1, 511, 512, 2047, 2048, 3000, 4000 }) |at| {
-        var list: std.ArrayList(Piece) = .empty;
-        defer list.deinit(testing.allocator);
-        try parts(&t, at, &list, testing.allocator);
-        var ends: std.ArrayList(u64) = .empty;
-        defer ends.deinit(testing.allocator);
-        try snap.each(&m, 0, at, Ends{ .list = &ends }, Ends.add);
-        var off: u64 = 0;
-        for (list.items) |p| {
-            off += p.bytes;
-            try testing.expect(std.mem.indexOfScalar(u64, ends.items, off) != null); // a part ends where a run does
+    for ([_]kern.KvFmt{ .bf16, .i8_wht }) |fmt| {
+        m.kv_fmt = fmt;
+        for ([_]u32{ 1, 511, 512, 2047, 2048, 3000, 4000 }) |at| {
+            var list: std.ArrayList(Piece) = .empty;
+            defer list.deinit(testing.allocator);
+            try parts(&t, at, &list, testing.allocator);
+            var ends: std.ArrayList(u64) = .empty;
+            defer ends.deinit(testing.allocator);
+            try snap.each(&m, 0, at, Ends{ .list = &ends }, Ends.add);
+            var off: u64 = 0;
+            for (list.items) |p| {
+                off += p.bytes;
+                try testing.expect(std.mem.indexOfScalar(u64, ends.items, off) != null); // a part ends where a run does
+            }
+            try testing.expectEqual(snap.bytesOf(&m, at), off);
         }
-        try testing.expectEqual(snap.bytesOf(&m, at), off);
     }
+    m.kv_fmt = .bf16;
+    const f_bf16 = facts(&t);
+    m.kv_fmt = .i8_wht;
+    const f_i8 = facts(&t);
+    try testing.expect(!std.mem.eql(u64, &f_bf16, &f_i8));
 }

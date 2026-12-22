@@ -2,6 +2,9 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const c = @import("config.zig");
+pub const kv8_mod = @import("kv8.zig");
+pub const KvFmt = kv8_mod.KvFmt;
+pub const AttnSegsI8 = kv8_mod.AttnSegsI8;
 
 const Args = cuda.Args;
 const Function = cuda.Function;
@@ -34,18 +37,14 @@ pub const AttnSegs = extern struct {
 
 const images = .{ "sample", "tree_round", "prefill_attention", "nemotron_attention", "muse_glimmer" };
 
-fn go(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args) !void {
-    return goDep(f, s, grid, block, smem, a, false);
-}
+fn go(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args) !void { return goDep(f, s, grid, block, smem, a, false); }
+
+fn int(x: usize) c_int { return @intCast(x); }
 
 /// go() as a dependent launch when `pdl`: the kernel waits on its predecessor itself (griddepcontrol.wait).
 fn goDep(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args, pdl: bool) !void {
     const g: cuda.Dim3 = .{ .x = @intCast(grid[0]), .y = @intCast(grid[1]), .z = @intCast(grid[2]) };
     try cuda.launch.launch(f, .{ .grid = g, .block = .{ .x = @intCast(block) }, .shared = smem, .pdl = pdl }, s, a);
-}
-
-fn int(x: usize) c_int {
-    return @intCast(x);
 }
 
 pub const Kernels = struct {
@@ -67,6 +66,8 @@ pub const Kernels = struct {
     chunk: Function,
     merge: Function,
     embed_nvfp4: Function,
+    kv8: kv8_mod.Kv8,
+    kv_fmt: KvFmt = .i8_wht,
     w4a4: ?W4a4 = null,
     frag: bool = false,
     down4: Down4 = .two, // TF_MG_DOWN4 at load: how prompt MLP down takes its rows
@@ -120,7 +121,10 @@ pub const Kernels = struct {
         k.qk.pdl = true;
         errdefer k.win.unload();
         k.w4a4 = if (cap_major == 12) try W4a4.loadImage(d, if (k.frag) cuda.kernels.muse_glimmer_w4a4_frag else cuda.kernels.muse_glimmer_w4a4) else null;
+        errdefer if (k.w4a4) |*q| q.mod.unload();
+        k.kv8 = try kv8_mod.Kv8.load(d);
         const env = @import("sys").environment;
+        k.kv_fmt = kv8_mod.selectKvFmt(try env.read(?u32, "TF_MG_CUDA_KV", null));
         const ffn = promptFfn(precision, try env.read(?u32, "TF_MG_MLP4", null), try env.read(?u32, "TF_MG_DOWN4", null));
         k.mlp4 = ffn.mlp4;
         k.down4 = ffn.down4;
@@ -129,6 +133,7 @@ pub const Kernels = struct {
     }
 
     pub fn deinit(k: *Kernels) void {
+        k.kv8.deinit();
         if (k.w4a4) |*q| q.mod.unload();
         k.win.unload();
         k.act.unload();
@@ -141,9 +146,7 @@ pub const Kernels = struct {
         for (&k.mods) |*m| m.unload();
     }
 
-    pub fn linear(k: *const Kernels) cuda.qlinear.Linear {
-        return .{ .lane = &k.lane, .nvfp4_prompt = &k.prompt16 };
-    }
+    pub fn linear(k: *const Kernels) cuda.qlinear.Linear { return .{ .lane = &k.lane, .nvfp4_prompt = &k.prompt16 }; }
 
     /// W4A16 NVFP4 embedding lookup: ids[rows] -> out[rows, d] bf16, d % 16 == 0.
     pub fn embedNvfp4(k: *const Kernels, s: Stream, ids: u64, codes: u64, scales: u64, scale2: f32, out: u64, rows: usize, d: usize) !void {
@@ -154,8 +157,7 @@ pub const Kernels = struct {
         a.add(scale2);
         a.add(out);
         a.add(int(d));
-        const ng = d / 16;
-        try go(k.embed_nvfp4, s, .{ rows, (ng + 255) / 256, 1 }, 256, 0, &a);
+        try go(k.embed_nvfp4, s, .{ rows, (d / 16 + 255) / 256, 1 }, 256, 0, &a);
     }
 
     /// Write rows of interleaved [k, v] (width 2 * kv_width) into paged KV caches.
@@ -333,9 +335,8 @@ pub const W4a4 = struct {
     /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
     pub const smem_decode: u32 = shared(3, 2);
 
-    pub fn load(d: *const cuda.Driver) !W4a4 {
-        return loadImage(d, cuda.kernels.muse_glimmer_w4a4);
-    }
+    /// Load the default muse_glimmer_w4a4 image.
+    pub fn load(d: *const cuda.Driver) !W4a4 { return loadImage(d, cuda.kernels.muse_glimmer_w4a4); }
 
     pub fn loadImage(d: *const cuda.Driver, image: []const u8) !W4a4 {
         var mod = try cuda.Module.load(d, image);
@@ -386,9 +387,7 @@ pub const W4a4 = struct {
     }
 
     /// Whether `w` takes two-term rows: NVFP4 qmm.pack, 64-input steps, 64-feature tiles.
-    pub fn eligible2(w: cuda.qmmf.Weight) bool {
-        return w.mode == .fp4 and w.k % 64 == 0 and w.n % 64 == 0;
-    }
+    pub fn eligible2(w: cuda.qmmf.Weight) bool { return w.mode == .fp4 and w.k % 64 == 0 and w.n % 64 == 0; }
 
     /// x [rows, k] bf16 to two-term per-token rows (hi + lo on one g) in gemm2's tiles; codes, sf: rows to 128 x k.
     pub fn quantize2(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
@@ -526,11 +525,11 @@ pub const W4a4 = struct {
 
     /// One GEMM launch over row tiles x column tiles of `cols` outputs (SwiGLU: gate and up features each).
     fn product(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize) !void {
-        return productDep(s, f, shared_bytes, cols, codes, sf, inv, w, alpha, w2, alpha2, out, rows, false);
+        return productTile(s, f, bm, threads, shared_bytes, cols, band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, false);
     }
 
     fn productDep(s: Stream, f: Function, shared_bytes: u32, cols: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
-        return productEx(s, f, threads, shared_bytes, cols, band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, pdl);
+        return productTile(s, f, bm, threads, shared_bytes, cols, band, codes, sf, inv, w, alpha, w2, alpha2, out, rows, pdl);
     }
 
     fn productEx(s: Stream, f: Function, block_threads: usize, shared_bytes: u32, cols: usize, grp_band: usize, codes: u64, sf: u64, inv: u64, w: cuda.qmmf.Weight, alpha: f32, w2: ?cuda.qmmf.Weight, alpha2: f32, out: u64, rows: usize, pdl: bool) !void {
@@ -586,9 +585,6 @@ test "W4A4 prompt tile shared bytes match muse_glimmer_w4a4.cu" {
     const W = W4a4;
     const got = [_]u32{ W.smem, W.smem_narrow, W.smem2, W.smem2_narrow, W.smem2_d16, W.smem2_d64, W.smem2_d16n, W.smem2_d64n, W.smem2_d256, W.smem_decode };
     try std.testing.expectEqualSlices(u32, &.{ 82992, 92224, 41520, 80720, 46144, 36928, 27712, 27712, 92224, 55344 }, &got);
-}
-
-test "attention geometry matches tf_pattn_gqa_128 and AttnSegs layout" {
     try std.testing.expectEqual(@as(usize, 16), c.query_heads / c.kv_heads);
     try std.testing.expectEqual(@as(usize, 304), @sizeOf(AttnSegs));
     try std.testing.expectEqual(@as(u32, 32768), pattn_smem);

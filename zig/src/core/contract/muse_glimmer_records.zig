@@ -85,6 +85,56 @@ pub const cuda = [_]R{
             .{ .regs = 248, .static = 0, .bound = 128 },
         },
     },
+    .{
+        .launch = .{ .name = "muse_glimmer_kv8 tf_mg_qk_kv_i8_wht", .image = "muse_glimmer_kv8", .symbol = "tf_mg_qk_kv_i8_wht", .threads = 128 },
+        .usage = .{
+            .{ .regs = 26, .static = 0, .bound = 128 },
+            .{ .regs = 29, .static = 0, .bound = 128 },
+            .{ .regs = 29, .static = 0, .bound = 128 },
+            .{ .regs = 28, .static = 0, .bound = 128 },
+            .{ .regs = 28, .static = 0, .bound = 128 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer_kv8 tf_mg_pattn_gqa_128_i8_wht", .image = "muse_glimmer_kv8", .symbol = "tf_mg_pattn_gqa_128_i8_wht", .threads = 128, .dynamic = 25088 },
+        .usage = .{
+            .{ .regs = 241, .static = 0, .bound = 128 },
+            .{ .regs = 239, .static = 0, .bound = 128 },
+            .{ .regs = 239, .static = 0, .bound = 128 },
+            .{ .regs = 255, .static = 0, .bound = 128 },
+            .{ .regs = 255, .static = 0, .bound = 128 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer_kv8 tf_mg_pattn_gqa_128_i8_wht_gate", .image = "muse_glimmer_kv8", .symbol = "tf_mg_pattn_gqa_128_i8_wht_gate", .threads = 128, .dynamic = 25088 },
+        .usage = .{
+            .{ .regs = 240, .static = 0, .bound = 128 },
+            .{ .regs = 237, .static = 0, .bound = 128 },
+            .{ .regs = 237, .static = 0, .bound = 128 },
+            .{ .regs = 255, .static = 0, .bound = 128 },
+            .{ .regs = 255, .static = 0, .bound = 128 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer_kv8 tf_mg_attn_chunk_segs_i8", .image = "muse_glimmer_kv8", .symbol = "tf_mg_attn_chunk_segs_i8", .threads = 256 },
+        .usage = .{
+            .{ .regs = 50, .static = 29440, .bound = 256 },
+            .{ .regs = 80, .static = 29440, .bound = 256 },
+            .{ .regs = 80, .static = 29440, .bound = 256 },
+            .{ .regs = 80, .static = 29440, .bound = 256 },
+            .{ .regs = 80, .static = 29440, .bound = 256 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer_kv8 tf_mg_attn_merge_segs_wht", .image = "muse_glimmer_kv8", .symbol = "tf_mg_attn_merge_segs_wht", .threads = 256 },
+        .usage = .{
+            .{ .regs = 32, .static = 0, .bound = 256 },
+            .{ .regs = 40, .static = 0, .bound = 256 },
+            .{ .regs = 40, .static = 0, .bound = 256 },
+            .{ .regs = 35, .static = 0, .bound = 256 },
+            .{ .regs = 35, .static = 0, .bound = 256 },
+        },
+    },
 };
 
 test "Muse Glimmer records: each launch fits every SM by its measured record" {

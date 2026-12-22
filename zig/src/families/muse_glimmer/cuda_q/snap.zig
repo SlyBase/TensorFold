@@ -20,19 +20,19 @@ pub fn taps(at: usize) usize {
 }
 
 /// A state's bytes; `tap_b` is a tapped row's (0 without a drafter).
-pub fn bytesFor(at: usize, kv_w: usize, tap_b: usize) u64 {
+pub fn bytesFor(at: usize, kv_w: usize, kv_h: usize, fmt: kern.KvFmt, tap_b: usize) u64 {
     const rb: u64 = kv_w * 2;
     const sliding_b: u64 = @as(u64, mdl.sliding_layers) * 2 * tail(at) * rb;
-    const full_b: u64 = @as(u64, mdl.full_layers) * 2 * at * rb;
+    const full_b: u64 = @as(u64, mdl.full_layers) * @as(u64, at) * mdl.Model.rowBytesFor(kv_w, kv_h, fmt);
     return sliding_b + full_b + @as(u64, taps(at)) * tap_b;
 }
 
 pub fn bytes(at: usize) u64 {
-    return bytesFor(at, mdl.kv_width, 0);
+    return bytesFor(at, mdl.kv_width, c.kv_heads, .bf16, 0);
 }
 
 pub fn bytesOf(m: *const mdl.Model, at: usize) u64 {
-    return bytesFor(at, m.w.kv_width, m.tapRowBytes());
+    return bytesFor(at, m.w.kv_width, m.w.kv_heads, m.kv_fmt, m.tapRowBytes());
 }
 
 pub fn each(m: *const mdl.Model, slot: usize, at: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), dev: u64, off: usize, len: usize) anyerror!void) !void {
@@ -55,20 +55,49 @@ pub fn each(m: *const mdl.Model, slot: usize, at: usize, ctx: anytype, comptime 
         }
     }
     // 2. Full layers: positions [0, at) through slot page table
-    const page_bytes = m.pageElems() * 2;
+    const page_bytes = m.pageBytes();
     const per = m.perSlot();
-    for (0..mdl.full_layers) |fl| {
-        for ([_]bool{ false, true }) |val| {
-            const layer_off = (2 * fl + @intFromBool(val)) * kern.page * rb;
-            var p: usize = 0;
-            while (p < at) {
-                const pg = m.ids[slot * per + p / kern.page];
-                const into = p % kern.page;
-                const run = @min(at - p, kern.page - into);
-                const dev = m.arena + @as(u64, pg) * page_bytes + layer_off + into * rb;
-                try f(ctx, dev, off, run * rb);
-                off += run * rb;
-                p += run;
+    if (m.kv_fmt == .bf16) {
+        for (0..mdl.full_layers) |fl| {
+            for ([_]bool{ false, true }) |val| {
+                const layer_off = (2 * fl + @intFromBool(val)) * kern.page * rb;
+                var p: usize = 0;
+                while (p < at) {
+                    const pg = m.ids[slot * per + p / kern.page];
+                    const into = p % kern.page;
+                    const run = @min(at - p, kern.page - into);
+                    const dev = m.arena + @as(u64, pg) * page_bytes + layer_off + into * rb;
+                    try f(ctx, dev, off, run * rb);
+                    off += run * rb;
+                    p += run;
+                }
+            }
+        }
+    } else {
+        const lpb = m.layerPageBytes();
+        const kvw = m.w.kv_width;
+        const sc_rb = m.w.kv_heads * 4;
+        const cb = kern.page * kvw;
+        const sb = kern.page * sc_rb;
+        const planes = [4]struct { off: usize, row: usize }{
+            .{ .off = 0, .row = kvw },
+            .{ .off = cb, .row = kvw },
+            .{ .off = 2 * cb, .row = sc_rb },
+            .{ .off = 2 * cb + sb, .row = sc_rb },
+        };
+        for (0..mdl.full_layers) |fl| {
+            for (planes) |pl| {
+                const base_off = fl * lpb + pl.off;
+                var p: usize = 0;
+                while (p < at) {
+                    const pg = m.ids[slot * per + p / kern.page];
+                    const into = p % kern.page;
+                    const run = @min(at - p, kern.page - into);
+                    const dev = m.arena + @as(u64, pg) * page_bytes + base_off + into * pl.row;
+                    try f(ctx, dev, off, run * pl.row);
+                    off += run * pl.row;
+                    p += run;
+                }
             }
         }
     }
@@ -125,5 +154,6 @@ pub fn drop(gpa: std.mem.Allocator, saved: *Saved) void {
 test "snapshot byte size matches run total" {
     const at: usize = 2500;
     try std.testing.expectEqual(@as(u64, 39 * 2 * 2047 * 512 + 13 * 2 * 2500 * 512), bytes(at));
-    try std.testing.expectEqual(bytes(at) + 2064 * 66560, bytesFor(at, mdl.kv_width, 66560));
+    try std.testing.expectEqual(bytes(at) + 2064 * 66560, bytesFor(at, mdl.kv_width, c.kv_heads, .bf16, 66560));
+    try std.testing.expectEqual(@as(u64, 39 * 2 * 2047 * 512 + 13 * 2500 * 528), bytesFor(at, mdl.kv_width, c.kv_heads, .i8_wht, 0));
 }

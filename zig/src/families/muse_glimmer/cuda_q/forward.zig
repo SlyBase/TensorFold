@@ -138,6 +138,56 @@ const Pass = struct {
             row0 += rows;
         }
     }
+
+    fn fullAttnI8Wht(p: Pass, idx: usize, src: cuda.qk_rows.Src, gate: ?u64, gate_ld: usize) !void {
+        const x = p.m.s;
+        const m = p.m;
+        const pb = m.pageBytes();
+        const qw = m.w.q_width;
+        const pl = m.cacheI8(idx);
+        var row0: usize = 0;
+        var at: usize = 0;
+        while (at < p.chains.len) : (at += kern.max_segs) {
+            const group = p.chains[at..@min(p.chains.len, at + kern.max_segs)];
+            var sg = std.mem.zeroes(kern.AttnSegsI8);
+            var rows: usize = 0;
+            for (group, 0..) |ch, j| {
+                sg.kc[j] = pl.kc;
+                sg.vc[j] = pl.vc;
+                sg.ks[j] = pl.ks;
+                sg.vs[j] = pl.vs;
+                sg.meta[j] = x.meta + (at + j) * 4;
+                sg.pt[j] = if (p.graphed) x.cur_pt else m.tableOf(ch.slot);
+                sg.row0[j] = @intCast(rows);
+                rows += ch.tokens.len;
+            }
+            sg.ps = @intCast(pb);
+            sg.n = @intCast(group.len);
+            const s_grp: cuda.qk_rows.Src = .{
+                .q = src.q + row0 * @as(usize, @intCast(src.q_ld)) * 2,
+                .q_ld = src.q_ld,
+                .q_hs = src.q_hs,
+                .k = src.k + row0 * @as(usize, @intCast(src.k_ld)) * 2,
+                .k_ld = src.k_ld,
+                .k_hs = src.k_hs,
+                .v = src.v + row0 * @as(usize, @intCast(src.v_ld)) * 2,
+                .v_ld = src.v_ld,
+                .v_hs = src.v_hs,
+            };
+            const qa = x.q + row0 * qw * 2;
+            try p.k.kv8.qkKv(p.s, s_grp, m.w.qk_norms, sg, qa, rows, m.w.q_heads, m.w.kv_heads, m.w.config.rms_norm_eps, !p.prompt);
+            const ya = (if (gate != null) x.y else x.att) + row0 * qw * 2;
+            if (p.prompt) {
+                if (gate) |g| {
+                    try p.k.kv8.promptGate(p.s, qa, pl.kc, pl.vc, pl.ks, pl.vs, g + row0 * gate_ld * 2, gate_ld, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pb);
+                } else try p.k.kv8.prompt(p.s, qa, pl.kc, pl.vc, pl.ks, pl.vs, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pb);
+            } else {
+                if (rows > mdl.attn_po_rows) return error.BadWindow;
+                try p.k.kv8.attend(p.s, sg, qa, x.po, x.pm, x.pl, ya, rows, m.w.q_heads, m.w.kv_heads, m.chunks(), m.chunkBlocks());
+            }
+            row0 += rows;
+        }
+    }
 };
 
 /// gate and up when they take two-term rows (TF_MG_MLP4=two): NVFP4, one shape.
@@ -349,7 +399,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             try p.projectMany(&.{ l.k, l.v }, x.x, &.{ k_raw, v_raw }, rows);
         }
 
-        // QK-norm (q * 3.87, k * 1.0) + RoPE (sliding) or NoPE (full) + sliding ring write
+        // QK-norm (q * 3.87, k * 1.0) + RoPE (sliding) or NoPE (full) + cache write + attention
         const src: cuda.qk_rows.Src = .{
             .q = at[0],
             .q_ld = @intCast(ld[0]),
@@ -361,35 +411,38 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             .v_ld = @intCast(ld[2]),
             .v_hs = c.head_dim,
         };
-        const qk_shape: cuda.qk_rows.Shape = .{
-            .norms = w.qk_norms,
-            .norms_bf16 = false,
-            .inv = if (l.sliding) m.inv else null,
-            .rot = if (l.sliding) c.head_dim else 0,
-            .eps = cfg.rms_norm_eps,
-            .round = false,
-        };
-        var qk_out: cuda.qk_rows.Out = .{
-            .q = x.q,
-            .k = x.kv,
-            .v = x.kv + kvw * 2,
-            .kv_ld = 2 * kvw,
-        };
-        if (l.sliding) {
-            qk_out.kc = m.ringOf(sliding_at, false);
-            qk_out.vc = m.ringOf(sliding_at, true);
-            qk_out.len = ring;
-        }
-        try k.qk.rowsFrom(s, src, .{ .h = w.q_heads, .hk = w.kv_heads, .dim = c.head_dim }, qk_shape, x.pos, x.slot, qk_out, rows);
-
-        // Attention (sliding or full paged); prompt rows fuse outputGate (* sigmoid(gate)) directly into x.y
         const ag: ?u64 = if (prompt) at[3] else null;
-        if (l.sliding) {
-            try p.slidingAttn(sliding_at, ag, ld[3]);
-            sliding_at += 1;
-        } else {
-            try p.fullAttn(full_at, ag, ld[3]);
+        if (!l.sliding and m.kv_fmt == .i8_wht) {
+            try p.fullAttnI8Wht(full_at, src, ag, ld[3]);
             full_at += 1;
+        } else {
+            const qk_shape: cuda.qk_rows.Shape = .{
+                .norms = w.qk_norms,
+                .norms_bf16 = false,
+                .inv = if (l.sliding) m.inv else null,
+                .rot = if (l.sliding) c.head_dim else 0,
+                .eps = cfg.rms_norm_eps,
+                .round = false,
+            };
+            var qk_out: cuda.qk_rows.Out = .{
+                .q = x.q,
+                .k = x.kv,
+                .v = x.kv + kvw * 2,
+                .kv_ld = 2 * kvw,
+            };
+            if (l.sliding) {
+                qk_out.kc = m.ringOf(sliding_at, false);
+                qk_out.vc = m.ringOf(sliding_at, true);
+                qk_out.len = ring;
+            }
+            try k.qk.rowsFrom(s, src, .{ .h = w.q_heads, .hk = w.kv_heads, .dim = c.head_dim }, qk_shape, x.pos, x.slot, qk_out, rows);
+            if (l.sliding) {
+                try p.slidingAttn(sliding_at, ag, ld[3]);
+                sliding_at += 1;
+            } else {
+                try p.fullAttn(full_at, ag, ld[3]);
+                full_at += 1;
+            }
         }
 
         // Elementwise sigmoid attention gate (decode only when fused) + o_proj + post-attention RMSNorm

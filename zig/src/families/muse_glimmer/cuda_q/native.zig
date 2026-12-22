@@ -173,7 +173,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         .backend = own.mb.backend(),
         .facts = facts,
         .rows = be.round_rows,
-        .stream_bytes = mdl.Model.streamBytesFor(own.m.context, own.w.kv_width),
+        .stream_bytes = mdl.Model.streamBytesFor(own.m.context, own.w.kv_width, own.w.kv_heads, own.m.kv_fmt),
         .free_streams = @intCast(streams),
         .ctx = own,
         .deinit = deinit,

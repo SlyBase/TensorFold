@@ -101,7 +101,7 @@ pub const Backend = struct {
 
     pub fn attach(x: *Backend, extra: u32, pages: usize) !void {
         if (x.pool != null) return error.BadAttach;
-        var pool = try kv.Pool.init(x.gpa, @intCast(pages), x.m.pageElems() * 2);
+        var pool = try kv.Pool.init(x.gpa, @intCast(pages), x.m.pageBytes());
         errdefer pool.deinit();
         try x.m.attach(x.s, extra, pages);
         x.pool = pool;
