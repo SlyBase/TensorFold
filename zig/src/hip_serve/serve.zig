@@ -27,6 +27,7 @@ test {
     _ = protocol;
     _ = prefix;
     _ = backend;
+    _ = @import("steps_test.zig");
     _ = costs;
     _ = @import("options.zig");
     _ = @import("offer.zig");

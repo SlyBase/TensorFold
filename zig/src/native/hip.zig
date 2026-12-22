@@ -118,10 +118,7 @@ fn ready(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.Open
     const plain = hip.Policy.resolve(o.policy, .current, &plain_notes) catch policy;
     const own_default = o.tp == 1 and plain.prefill_step != policy.prefill_step;
     const fallback_step: ?u32 = if (own_default) plain.prefill_step else null;
-    if (fallback_step) |s| notes.add("prefill_step {d} is this GPU's default, {d} when it admits fewer streams; ", .{
-        policy.prefill_step,
-        s,
-    });
+    if (fallback_step) |s| notes.add("prefill_step {d} is this GPU's default, {d} when it admits fewer streams; ", .{ policy.prefill_step, s });
     if (o.mtp_drafts) |n| policy.mtp.drafts = @intCast(n);
     policy.mtp.confidence = fam.confidenceFloor(F, o, rdna3_5Alone(caps, o.tp), policy.mtp.confidence);
     if (o.keep) |n| policy.slots = @intCast(@min(n, 1 << 16));
@@ -324,6 +321,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
         .context_window = @intCast(offer.window orelse r.options.window),
         .prefill_step = F.prefill_step,
         .decode_share = o.decode_share,
+        .default_decode_share = if (loaded.backend.chunk_invariant) 0.25 else null, // as CUDA's: long fills only
         .policy = offer.policy orelse h.policy_line,
         .startup = loaded.startup,
         .draft_sources = hip_drafter.draftSources(o, wrapped.drafted),

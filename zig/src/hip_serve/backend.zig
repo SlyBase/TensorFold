@@ -201,8 +201,11 @@ pub fn keepFor(h: anytype, lane: anytype, r: be.DraftRequest) !void {
 /// The lane core's backend over family `F`: its `streams`, `tp`, `e.ctx` and `F.Lane`, and the hooks `vtable` calls.
 pub fn Backend(comptime F: type) type {
     return struct {
+        /// Whether the family declares its prompt rows the same at any cut: its steps then take the host's row cap.
+        const cuts_anywhere = @hasDecl(F, "chunk_invariant") and F.chunk_invariant;
+
         pub fn backend(h: *F) be.Backend {
-            return .{ .ptr = h, .vtable = &vtable };
+            return .{ .ptr = h, .vtable = &vtable, .chunk_invariant = cuts_anywhere };
         }
 
         const vtable: be.Backend.VTable = .{
@@ -222,6 +225,7 @@ pub fn Backend(comptime F: type) type {
             .readout_finish = if (@hasDecl(F, "readoutFinish")) readoutFinishFn else null,
             .prepare_features = if (@hasDecl(F, "prepareFeatures")) prepareFeaturesFn else null,
             .features = if (@hasDecl(F, "features")) featuresFn else null,
+            .reports_fill = cuts_anywhere, // a drafted backend steps its prompts only over a target that reports them
         };
 
         /// The backend behind `ptr`, the calling thread bound to its GPU.
@@ -244,14 +248,15 @@ pub fn Backend(comptime F: type) type {
             try h.keepCut(lane, s.prompt(), f.at);
         }
 
-        /// One chunk of the prompt pass, ending on the next cut or the prompt's end; the last draws the first token.
-        fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, _: u32) anyerror!bool {
+        /// One chunk of the prompt pass, to the next cut, `max_rows` or the end; the last draws the first token.
+        fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, max_rows: u32) anyerror!bool {
             const h = of(ptr);
             if (s.isCancelled()) return error.Cancelled;
             const lane = if (h.streams.map.get(s)) |l| (if (l.fill != null) l else try h.begin(s)) else try h.begin(s);
             const prompt = s.prompt();
             const f = &lane.fill.?;
-            const to = try h.reach(lane, f.at, f.limit(prompt.len));
+            const end = f.limit(prompt.len);
+            const to = try h.reach(lane, f.at, if (cuts_anywhere and max_rows > 0) @min(end, f.at + max_rows) else end);
             try h.tp.fill(lane.id, to);
             // The hook reaches the engine, so a cancel arriving inside a long chunk stops between its layers.
             const cancel = h.cancelOf(s);
@@ -259,7 +264,7 @@ pub fn Backend(comptime F: type) type {
             if (comptime @hasDecl(F, "readoutPiece")) if (s.readout != null) {
                 try h.readoutPiece(lane, prompt, f.at, to, cancel);
                 f.at = to;
-                s.fill_at.store(@intCast(to), .monotonic); // a readout has no drafts, and HIP reports no fill: the trace's rows
+                s.fill_at.store(@intCast(to), .monotonic); // the trace's rows
                 _ = f.cut(to); // a cut passed keeps no state: a readout writes no snapshot
                 if (to < prompt.len) return false;
                 lane.fill = null;
@@ -280,10 +285,12 @@ pub fn Backend(comptime F: type) type {
                     cancel,
                 ));
                 lane.fill = null;
+                s.fill_at.store(@intCast(to), .monotonic);
                 return true;
             }
             try h.advance(lane, prompt, f.at, to, cancel);
             f.at = to;
+            s.fill_at.store(@intCast(to), .monotonic);
             if (f.cut(to)) h.keepCut(lane, prompt, to) catch |err| std.log.warn(
                 "prefix not kept: {s}",
                 .{@errorName(err)},

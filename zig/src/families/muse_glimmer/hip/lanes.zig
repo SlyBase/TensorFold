@@ -62,6 +62,8 @@ pub const Hip = struct {
     disk_facts: [7]u64 = @splat(0),
     const Shared = glue.Backend(Hip);
     pub const backend = Shared.backend;
+    /// Prompt products and attention give a row the same bits wherever its chunk was cut.
+    pub const chunk_invariant = true;
 
     pub fn init(a: std.mem.Allocator, e: *Engine) !*Hip {
         const h = try a.create(Hip);
