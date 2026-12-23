@@ -10,6 +10,23 @@ const Projection = hip.ops.Projection;
 
 pub const hot: usize = 32;
 pub const draft_hot: usize = 4;
+var draft_hot_cached: ?usize = null;
+
+pub fn parseDraftHot(raw: ?[]const u8) usize {
+    const s = raw orelse return draft_hot;
+    const v = std.fmt.parseInt(usize, s, 10) catch return draft_hot;
+    if (v >= 4 and v <= hot) return v;
+    return draft_hot;
+}
+
+/// Active draft_hot block count (TF_DRAFT_HOT env var, default 4, valid 4..32).
+pub fn draftHot() usize {
+    if (draft_hot_cached) |v| return v;
+    const raw: ?[]const u8 = if (std.c.getenv("TF_DRAFT_HOT")) |p| std.mem.span(p) else null;
+    const v = parseDraftHot(raw);
+    draft_hot_cached = v;
+    return v;
+}
 
 fn storedHead(h: anytype, k: usize, n: usize) exl3.Trellis {
     if (h.packed_nb) {
@@ -166,14 +183,15 @@ pub const Draft2b = struct {
             .k = @intCast(k),
             .n = @intCast(n),
         }, o.stream);
-        try sl.pick(o.l, sc.bmax.base(), sc.list.base(), rows, n / 128, draft_hot, o.stream);
+        const dh = draftHot();
+        try sl.pick(o.l, sc.bmax.base(), sc.list.base(), rows, n / 128, dh, o.stream);
         var r0: usize = 0;
         while (r0 < rows) : (r0 += 16) {
             const part = @min(16, rows - r0);
             const one: exl3.mm16.Member = .{ .suh = h.suh, .t = storedHead(h, k, n), .svh = h.svh, .y = y_ptr + r0 * n * 2, .n = n };
-            try sl.projectEx(o.l, xh + r0 * k * 2, one, 2, part, k, sc.list.base() + r0 * draft_hot * 4, part * draft_hot, h.mul24, o.stream);
+            try sl.projectEx(o.l, xh + r0 * k * 2, one, 2, part, k, sc.list.base() + r0 * dh * 4, part * dh, h.mul24, o.stream);
         }
-        try sl.draftTopk(o.l, y_ptr, sc.list.base(), rows, n, sc.active_vocab, draft_hot, topk, out_ids, out_vals, o.stream);
+        try sl.draftTopk(o.l, y_ptr, sc.list.base(), rows, n, sc.active_vocab, dh, topk, out_ids, out_vals, o.stream);
         return true;
     }
 };
@@ -190,4 +208,15 @@ test "Draft2b sizing fits Muse 6656x202112 at ~341 MiB without 1 GiB exact plane
     try std.testing.expectEqual(@as(usize, 21019648), sl.scaleBytes(k, n));
     try std.testing.expectEqual(@as(usize, 357334016), draft2bPlaneBytes(k, n));
     try std.testing.expectEqual(@as(usize, 357334016 + 32 * 1579 * 4 + 32 * 32 * 4), draft2bTotalBytes(k, n));
+}
+
+test "parseDraftHot accepts 4..32 and defaults to 4" {
+    try std.testing.expectEqual(@as(usize, 4), parseDraftHot(null));
+    try std.testing.expectEqual(@as(usize, 4), parseDraftHot("4"));
+    try std.testing.expectEqual(@as(usize, 8), parseDraftHot("8"));
+    try std.testing.expectEqual(@as(usize, 16), parseDraftHot("16"));
+    try std.testing.expectEqual(@as(usize, 32), parseDraftHot("32"));
+    try std.testing.expectEqual(@as(usize, 4), parseDraftHot("3"));
+    try std.testing.expectEqual(@as(usize, 4), parseDraftHot("33"));
+    try std.testing.expectEqual(@as(usize, 4), parseDraftHot("bad"));
 }
