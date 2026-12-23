@@ -278,7 +278,7 @@ test "TargetGraph captures, updates, re-instantiates on topology change, and rem
         }
     };
     var calls: usize = 0;
-    const ctx: Ctx = .{ .calls = &calls };
+    var ctx: Ctx = .{ .calls = &calls };
     _ = try tg.submit(u32, .{ .phase = .verify, .rows = 8 }, s, ctx, Ctx.body);
     try std.testing.expectEqual(@as(usize, 1), Mock.exec_n);
     try std.testing.expectEqual(@as(usize, 1), Mock.launches);
@@ -305,6 +305,7 @@ test "TargetGraph captures, updates, re-instantiates on topology change, and rem
     try std.testing.expectEqual(@as(usize, 1), calls);
     // Body error restores mark and propagates.
     Mock.end_fail = false;
+    ctx.fail = true;
     calls = 0;
     try std.testing.expectError(error.BodyFail, tg.submit(u32, .{ .phase = .verify, .rows = 4 }, s, ctx, Ctx.body));
     try std.testing.expectEqual(@as(usize, 0), calls);
