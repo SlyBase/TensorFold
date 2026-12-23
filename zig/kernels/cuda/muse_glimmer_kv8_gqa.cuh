@@ -154,11 +154,6 @@ __device__ __forceinline__ void mma_u8s8(int (&d)[4], const uint32_t (&a)[4], ui
 
 __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) { return __byte_perm(a, b, sel); }
 
-__device__ __forceinline__ void cp4z(void* dst, const void* src, bool read) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(tf_common::smem(dst)), "l"(src),
-                 "r"(read ? 4 : 0));
-}
-
 __device__ __forceinline__ float lo16(uint32_t w) { return __uint_as_float(w << 16); }
 __device__ __forceinline__ float hi16(uint32_t w) { return __uint_as_float(w & 0xffff0000u); }
 
@@ -239,10 +234,11 @@ __device__ __forceinline__ void wht128_out(float (&o)[8][2][4], int qd) {
                 }
 }
 
-constexpr int I8_CODES = tf_prefill_attention::BN * 8, I8_SLOT = I8_CODES + tf_prefill_attention::BN / 4;
-constexpr int I8_SMEM = 2 * I8_SLOT * 16;
+constexpr int I8_HEADS = 4, I8_CODES = tf_prefill_attention::BN * 8;  // uint4 units
+constexpr int I8_VSLOT = I8_CODES + tf_prefill_attention::BN / 2, I8_V0 = 2 * I8_CODES;
+constexpr int I8_SMEM = (I8_V0 + 2 * I8_VSLOT) * 16;
 
-// Prompt GQA on INT8 MMA: queries take s8 codes a row, weights times value scales u8 codes a row and tile.
+// Prompt GQA on INT8 MMA, u8 weights a row and tile: tile t + 1's key products run between tile t's softmax math.
 template <bool GATE>
 __device__ __forceinline__ void
 gqa_rows_i8_wht(const __nv_bfloat16* __restrict__ q, const int8_t* __restrict__ kc, const int8_t* __restrict__ vc,
@@ -250,32 +246,45 @@ gqa_rows_i8_wht(const __nv_bfloat16* __restrict__ q, const int8_t* __restrict__ 
                 int p0, int W, int H, int HK, int G, float scale, const int* __restrict__ PT, long long PS,
                 const __nv_bfloat16* __restrict__ gate = nullptr, int gate_ld = 0) {
     using namespace tf_prefill_attention;
-    constexpr int WARPS = 4, THREADS = 32 * WARPS;
+    constexpr int THREADS = 32 * I8_HEADS;
     extern __shared__ uint4 smem[];
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, qd = lane % 4, mt = lane / 8;
-    const int groups = G / WARPS, bid = blockIdx.x + gridDim.x * blockIdx.y;
+    const int tid = threadIdx.x, hw = tid / 32, lane = tid % 32, g = lane / 4, qd = lane % 4, mt = lane / 8;
+    const int groups = G / I8_HEADS, bid = blockIdx.x + gridDim.x * blockIdx.y;
     const int hy = bid % gridDim.y, rt = bid / gridDim.y;
-    const int hk = hy / groups, head = hk * G + (hy % groups) * WARPS + warp;
+    const int hk = hy / groups, head = hk * G + (hy % groups) * I8_HEADS + hw;
     const int row0 = (gridDim.x - 1 - rt) * 16, last = min(row0 + 16, W) - 1;
-    const int tiles = (p0 + last) / BN + 1, items = 2 * tiles, limit = p0 + W;
-
-    auto stage = [&](int item) {
-        const int key0 = (item / 2) * BN, into = key0 % PAGE;
-        const int64_t page = (PT ? static_cast<int64_t>(PT[key0 / PAGE]) : static_cast<int64_t>(key0 / PAGE)) * PS;
-        const char* codes = reinterpret_cast<const char*>((item & 1) ? vc : kc) + page;
-        const char* scales = reinterpret_cast<const char*>((item & 1) ? vs_ptr : ks_ptr) + page;
-        uint4* dst = smem + (item & 1) * I8_SLOT;
-#pragma unroll
-        for (int j = 0; j < I8_CODES / THREADS; ++j) {
-            const int i = threadIdx.x + j * THREADS, r = i / 8, u = i % 8;
-            cp16z(dst + sw<64>(r, u), codes + (static_cast<int64_t>(into + r) * HK + hk) * D + u * 16, key0 + r < limit);
-        }
-        if (threadIdx.x < BN)
-            cp4z(reinterpret_cast<float*>(dst + I8_CODES) + threadIdx.x,
-                 scales + (static_cast<int64_t>(into + threadIdx.x) * HK + hk) * 4, key0 + (int)threadIdx.x < limit);
-    };
-
+    const int tiles = (p0 + last) / BN + 1, whole = min(tiles, (p0 + row0) / BN);
     const int r0 = row0 + g, r1 = r0 + 8, pos0 = p0 + r0, pos1 = pos0 + 8;
+
+    // A tile sits in one page, whose rows past the prompt are masked: every copy reads the page whole.
+    const int cr = tid / 8, at = sw<64>(cr, tid % 8), sk = tid % BN;
+    const int64_t row = static_cast<int64_t>(HK) * D, code = cr * row + hk * D + (tid % 8) * 16;
+    const char* const kp = reinterpret_cast<const char*>(kc) + code;
+    const char* const vp = reinterpret_cast<const char*>(vc) + code;
+    const char* const sp =
+        reinterpret_cast<const char*>(tid < BN ? ks_ptr : vs_ptr) + (static_cast<int64_t>(sk) * HK + hk) * 4;
+    auto page_of = [&](int t) {
+        const int pg = min(t, tiles - 1) / (PAGE / BN);
+        return (PT ? static_cast<int64_t>(PT[pg]) : static_cast<int64_t>(pg)) * PS;
+    };
+    auto stage = [&](const char* src, uint4* dst, int t) {
+        src += (t % (PAGE / BN)) * (BN * row);
+#pragma unroll
+        for (int j = 0; j < I8_CODES / THREADS; ++j)
+            tf_common::cp16(dst + at + j * THREADS, src + j * (THREADS / 8) * row);
+    };
+    auto stage_keys = [&](int t, int64_t page) { stage(kp + page, smem + (t & 1) * I8_CODES, t); };
+    auto stage_values = [&](int t, int64_t page) {
+        uint4* dst = smem + I8_V0 + (t & 1) * I8_VSLOT;
+        stage(vp + page, dst, t);
+        if (tid < 2 * BN)
+            tf_common::cp4(reinterpret_cast<float*>(dst + I8_CODES) + tid,
+                           sp + page + (t % (PAGE / BN)) * (BN * HK * 4));
+    };
+    int64_t page1 = page_of(1), page2 = page_of(2);  // of tiles t + 1 and t + 2
+    stage_keys(0, page_of(0));
+    commit();
+
     uint32_t qa[4][4];
     float sq0, sq1;  // scores = int product * key scale * row scale
     {
@@ -307,56 +316,68 @@ gqa_rows_i8_wht(const __nv_bfloat16* __restrict__ q, const int8_t* __restrict__ 
 #pragma unroll
     for (int i = 0; i < 64; ++i) o[i / 8][(i / 4) % 2][i % 4] = 0.0f;
     float m0 = -1e30f, m1 = -1e30f, l0 = 0.0f, l1 = 0.0f;
-    stage(0);
-    commit();
-    auto take = [&](int it) -> const uint4* {
-        cp_wait<0>();
-        __syncthreads();
-        if (it + 1 < items) stage(it + 1);
-        commit();
-        return smem + (it & 1) * I8_SLOT;
+    int si[8][4];
+
+    // Products i = 0 .. 15 of a tile's keys: inputs 32 (i / 4) .. + 31 of keys 16 (i % 4) .. + 15.
+    auto keys = [&](const uint4* ks, int (&d)[8][4], int i) {
+        const int k = i / 4, n = 2 * (i % 4);
+        if (k == 0) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) d[n + e / 4][e % 4] = 0;
+        }
+        uint32_t b[4];
+        ldmatrix4(b, ks + sw<64>(8 * (n + mt / 2) + lane % 8, 2 * k + mt % 2));
+        mma_s8s8(d[n], qa[k], b[0], b[1]);
+        mma_s8s8(d[n + 1], qa[k], b[2], b[3]);
     };
+
+    cp_wait<0>();
+    __syncthreads();
+    stage_values(0, page_of(0));
+    if (1 < tiles) stage_keys(1, page1);
+    commit();
+#pragma unroll
+    for (int i = 0; i < 16; ++i) keys(smem, si, i);
 
     auto step = [&](int t, auto masked) {
         constexpr bool MASK = decltype(masked)::value;
+        cp_wait<0>();
+        __syncthreads();
+        if (t + 1 < tiles) stage_values(t + 1, page1);
+        if (t + 2 < tiles) stage_keys(t + 2, page2);
+        commit();
+        page1 = page2;
+        page2 = page_of(t + 3);
+
         const int kb = t * BN + 2 * qd;
-        const uint4* ks = take(2 * t);
-        const float* kf = reinterpret_cast<const float*>(ks + I8_CODES);
+        const uint4 *ks = smem + ((t + 1) & 1) * I8_CODES, *vs = smem + I8_V0 + (t & 1) * I8_VSLOT;
+        const float *kf = reinterpret_cast<const float*>(vs + I8_CODES), *vf = kf + BN;
+        int sn[8][4];
         float sc[8][4], tm0 = -INFINITY, tm1 = -INFINITY;
 #pragma unroll
-        for (int n = 0; n < 8; n += 2) {
-            int si[2][4] = {};
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                uint32_t b[4];
-                ldmatrix4(b, ks + sw<64>(8 * (n + mt / 2) + lane % 8, 2 * k + mt % 2));
-                mma_s8s8(si[0], qa[k], b[0], b[1]);
-                mma_s8s8(si[1], qa[k], b[2], b[3]);
-            }
-#pragma unroll
-            for (int u = 0; u < 2; ++u) {
-                const int c = 8 * (n + u);
-                const float s0 = kf[c + 2 * qd], s1 = kf[c + 2 * qd + 1];
-                float(&x)[4] = sc[n + u];
-                x[0] = !MASK || kb + c <= pos0 ? __fmul_rn(__fmul_rn((float)si[u][0], s0), sq0) : -INFINITY;
-                x[1] = !MASK || kb + c + 1 <= pos0 ? __fmul_rn(__fmul_rn((float)si[u][1], s1), sq0) : -INFINITY;
-                x[2] = !MASK || kb + c <= pos1 ? __fmul_rn(__fmul_rn((float)si[u][2], s0), sq1) : -INFINITY;
-                x[3] = !MASK || kb + c + 1 <= pos1 ? __fmul_rn(__fmul_rn((float)si[u][3], s1), sq1) : -INFINITY;
-                tm0 = fmaxf(tm0, fmaxf(x[0], x[1]));
-                tm1 = fmaxf(tm1, fmaxf(x[2], x[3]));
-            }
+        for (int n = 0; n < 8; ++n) {
+            if (n % 2 == 0 || n > 5) keys(ks, sn, n < 6 ? n / 2 : n - 3);
+            const int c = 8 * n;
+            const float s0 = kf[c + 2 * qd], s1 = kf[c + 2 * qd + 1];
+            float(&x)[4] = sc[n];
+            x[0] = !MASK || kb + c <= pos0 ? __fmul_rn(__fmul_rn((float)si[n][0], s0), sq0) : -INFINITY;
+            x[1] = !MASK || kb + c + 1 <= pos0 ? __fmul_rn(__fmul_rn((float)si[n][1], s1), sq0) : -INFINITY;
+            x[2] = !MASK || kb + c <= pos1 ? __fmul_rn(__fmul_rn((float)si[n][2], s0), sq1) : -INFINITY;
+            x[3] = !MASK || kb + c + 1 <= pos1 ? __fmul_rn(__fmul_rn((float)si[n][3], s1), sq1) : -INFINITY;
+            tm0 = fmaxf(tm0, fmaxf(x[0], x[1]));
+            tm1 = fmaxf(tm1, fmaxf(x[2], x[3]));
         }
+        keys(ks, sn, 5);
         const float n0 = fmaxf(m0, quad_fmax(tm0)), n1 = fmaxf(m1, quad_fmax(tm1));
         const float a0 = ex2(__fsub_rn(m0, n0)), a1 = ex2(__fsub_rn(m1, n1));
         m0 = n0;
         m1 = n1;
-
-        const uint4* vs = take(2 * t + 1);
-        const float* vf = reinterpret_cast<const float*>(vs + I8_CODES);
+        keys(ks, sn, 6);
         float p0s = 0.0f, p1s = 0.0f;
         uint32_t b0 = 0u, b1 = 0u;  // largest weight * value scale, as bits: weights are >= 0 and a NaN orders last
 #pragma unroll
         for (int n = 0; n < 8; ++n) {
+            if (n < 6) keys(ks, sn, 7 + n);
             const float s0 = vf[8 * n + 2 * qd], s1 = vf[8 * n + 2 * qd + 1];
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
@@ -369,6 +390,7 @@ gqa_rows_i8_wht(const __nv_bfloat16* __restrict__ q, const int8_t* __restrict__ 
                 b = max(b, __float_as_uint(w));
             }
         }
+        keys(ks, sn, 13);
         l0 = __fmaf_rn(l0, a0, quad_sum(p0s));
         l1 = __fmaf_rn(l1, a1, quad_sum(p1s));
         const float w0 = quad_umax(b0), w1 = quad_umax(b1);
@@ -376,7 +398,8 @@ gqa_rows_i8_wht(const __nv_bfloat16* __restrict__ q, const int8_t* __restrict__ 
         const float u0 = __fmul_rn(w0, 1.0f / 255.0f), u1 = __fmul_rn(w1, 1.0f / 255.0f);
         uint32_t pa[2][4];
 #pragma unroll
-        for (int j = 0; j < 2; ++j)
+        for (int j = 0; j < 2; ++j) {
+            keys(ks, sn, 14 + j);
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const float(&a)[4] = sc[4 * j + 2 * h];
@@ -384,6 +407,7 @@ gqa_rows_i8_wht(const __nv_bfloat16* __restrict__ q, const int8_t* __restrict__ 
                 pa[j][2 * h] = round4(a[0], a[1], b[0], b[1], i0);
                 pa[j][2 * h + 1] = round4(a[2], a[3], b[2], b[3], i1);
             }
+        }
         if (__any_sync(0xffffffffu, a0 != 1.0f || a1 != 1.0f)) {  // times 1 keeps the bits: a row never sees its block
 #pragma unroll
             for (int i = 0; i < 64; ++i) {
@@ -402,11 +426,12 @@ gqa_rows_i8_wht(const __nv_bfloat16* __restrict__ q, const int8_t* __restrict__ 
                 mma_u8s8(pv[1], pa[j], prmt(b[0], b[1], 0x7531u), prmt(b[2], b[3], 0x7531u));
             }
 #pragma unroll
-            for (int i = 0; i < 8; ++i) o[c][i / 4][i % 4] = __fmaf_rn((float)pv[i / 4][i % 4], i % 4 < 2 ? u0 : u1, o[c][i / 4][i % 4]);
+            for (int i = 0; i < 8; ++i)
+                o[c][i / 4][i % 4] = __fmaf_rn((float)pv[i / 4][i % 4], i % 4 < 2 ? u0 : u1, o[c][i / 4][i % 4]);
         }
+#pragma unroll
+        for (int i = 0; i < 32; ++i) si[i / 4][i % 4] = sn[i / 4][i % 4];
     };
-
-    const int whole = min(tiles, (p0 + row0) / BN);
     int t = 0;
     for (; t < whole; ++t) step(t, std::false_type{});
     for (; t < tiles; ++t) step(t, std::true_type{});

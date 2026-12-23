@@ -16,7 +16,7 @@ pub const kv_width: usize = kv_heads * head_dim;
 pub const page_tokens: usize = 512;
 pub const gate_ld: usize = 2 * q_width;
 pub const attn_scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
-pub const pattn_smem: u32 = 2 * (64 * 128 + 64 * 4);
+pub const pattn_smem: u32 = 4 * (64 * 128 + 64 * 4);
 pub const layer_page_bytes: usize = page_tokens * (kv_width * 2 + kv_heads * 2 * 4);
 const wht_scale_f64: f64 = 1.0 / @sqrt(@as(f64, head_dim));
 
