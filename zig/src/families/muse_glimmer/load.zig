@@ -128,8 +128,8 @@ fn loadExl3(a: Allocator, up: *hip.Upload, ck: *Checkpoint, stem: []const u8, ex
     if (k != expect_k or n < min_n) return error.UnexpectedExl3Tensor;
     if (!hip.launches.exl3.fits(1, k, n)) return error.UnexpectedExl3Tensor;
     const suh_name = try std.fmt.bufPrint(&buf, "{s}.suh", .{stem});
-    const svh_name = try std.fmt.bufPrint(&buf, "{s}.svh", .{stem});
     const suh = try ck.get(suh_name);
+    const svh_name = try std.fmt.bufPrint(&buf, "{s}.svh", .{stem});
     const svh = try ck.get(svh_name);
     if (suh.dtype != .f16 or suh.numel() != k or svh.dtype != .f16 or svh.numel() != n) return error.UnexpectedExl3Tensor;
 
