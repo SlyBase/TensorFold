@@ -66,9 +66,10 @@ pub const Fns = struct {
     dyn_conv: Function,
     mask_rows: Function,
     attn_partial: Function,
+    attn_partial_wmma: Function,
     attn_merge: Function,
 
-    pub fn load(m: Module) Error!Fns {
+    pub fn load(m: Module, wmma: Module) Error!Fns {
         return .{
             .gather = try m.function("tf_draft_gather"),
             .gather_batch = try m.function("tf_draft_gather_batch"),
@@ -77,6 +78,7 @@ pub const Fns = struct {
             .dyn_conv = try m.function("tf_draft_dyn_conv"),
             .mask_rows = try m.function("tf_draft_mask_rows"),
             .attn_partial = try m.function("tf_draft_attn_partial"),
+            .attn_partial_wmma = try wmma.function("tf_draft_attn_partial_wmma"),
             .attn_merge = try m.function("tf_draft_attn_merge"),
         };
     }
@@ -168,7 +170,8 @@ pub fn dynConv(l: *const Launcher, x: u64, dyn: u64, base: u64, res: u64, out: u
     try a.add(@as(c_int, @intCast(group)));
     try a.add(@as(c_int, @intCast(branch)));
     try a.add(@as(c_int, @intCast(block_rows)));
-    try l.go(l.draft.dyn_conv, dim(rows, cdiv(d, 256), 1), dim(256, 1, 1), 0, s, &a);
+    const cols = if (kind == 2 and d % 8 == 0 and group % 8 == 0) d / 8 else d;
+    try l.go(l.draft.dyn_conv, dim(rows, cdiv(cols, 256), 1), dim(256, 1, 1), 0, s, &a);
 }
 
 /// maskRows' shapes: blocks of at least two rows, and a nonzero width.
@@ -228,8 +231,12 @@ pub fn attention(l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segmen
     try a.add(p.o);
     const streams = at.rows / at.block_rows;
     const gqa = at.heads / at.kv_heads;
-    const q_tiles = cdiv(at.block_rows * gqa, q_tile);
-    try l.go(l.draft.attn_partial, dim(streams * q_tiles, at.kv_heads, chunks), dim(128, 1, 1), 0, s, &a);
+    if (l.nvfp4_wmma.wmma12 and kind == 2 and at.block_rows == 16 and gqa == 4) {
+        try l.go(l.draft.attn_partial_wmma, dim(streams, at.kv_heads, chunks), dim(128, 1, 1), 0, s, &a);
+    } else {
+        const q_tiles = cdiv(at.block_rows * gqa, q_tile);
+        try l.go(l.draft.attn_partial, dim(streams * q_tiles, at.kv_heads, chunks), dim(128, 1, 1), 0, s, &a);
+    }
     var b: Args = .{};
     try b.add(p.m);
     try b.add(p.l);

@@ -27,25 +27,49 @@ constexpr int kRmsWidth = 8192;
 template <typename T>
 __global__ void __launch_bounds__(kRmsThreads) rms_kernel(const T* __restrict__ x, const float* __restrict__ weight,
                                                          T* __restrict__ y, int width, float eps) {
-    __shared__ float row_v[kRmsWidth];
     __shared__ float inv_s;
     const int row = blockIdx.x;
     const T* in = x + static_cast<long long>(row) * width;
-    for (int i = threadIdx.x; i < width; i += kRmsThreads) row_v[i] = widen(in[i]);
-    __syncthreads();
     if (threadIdx.x < 32) {
+        constexpr int kLoads = 16;
         float sum = 0.f;
-        for (int i = threadIdx.x; i < width; i += 32) sum += row_v[i] * row_v[i];
+        int i = threadIdx.x;
+        for (; i + (kLoads - 1) * 32 < width; i += kLoads * 32) {
+            float v[kLoads];
+#pragma unroll
+            for (int k = 0; k < kLoads; ++k) v[k] = widen(in[i + 32 * k]);
+#pragma unroll
+            for (int k = 0; k < kLoads; ++k) sum += v[k] * v[k];
+        }
+        for (; i < width; i += 32) {
+            const float v = widen(in[i]);
+            sum += v * v;
+        }
         const float inv = rsqrtf(warp_sum(sum) / static_cast<float>(width) + eps);
         if (threadIdx.x == 0) inv_s = inv;
     }
     __syncthreads();
     const float inv = inv_s;
     T* out = y + static_cast<long long>(row) * width;
-    for (int i = threadIdx.x; i < width; i += kRmsThreads) {
-        float value = row_v[i] * inv;
-        if (weight != nullptr) value *= weight[i];
-        narrow(value, out + i);
+    constexpr int kAhead = 8;
+    for (int base = threadIdx.x; base < width; base += kAhead * kRmsThreads) {
+        float xv[kAhead], wv[kAhead];
+#pragma unroll
+        for (int k = 0; k < kAhead; ++k) {
+            const int i = base + k * kRmsThreads;
+            if (i < width) {
+                xv[k] = widen(in[i]);
+                wv[k] = weight != nullptr ? weight[i] : 1.f;
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < kAhead; ++k) {
+            const int i = base + k * kRmsThreads;
+            if (i >= width) break;
+            float value = xv[k] * inv;
+            if (weight != nullptr) value *= wv[k];
+            narrow(value, out + i);
+        }
     }
 }
 

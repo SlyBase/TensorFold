@@ -33,6 +33,7 @@ pub const Group = enum {
     dsv41_route,
     affine_pair,
     nvfp4_fp8,
+    draft_wmma,
     muse_glimmer,
     muse_glimmer_vision,
     mg_attention,

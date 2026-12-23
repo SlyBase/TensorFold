@@ -371,6 +371,68 @@ tf_draft_dyn_conv(const void* X, const void* DYN, const float* BASE, const void*
                   int group, int branch, int block_rows) {
     const int t = blockIdx.x;
     const int groups = D / group;
+    const bool has_l1 = (t % block_rows) > 0;
+    if (kind == 2 && (D & 7) == 0 && (group & 7) == 0) {
+        const uint16_t* x16 = static_cast<const uint16_t*>(X);
+        const uint16_t* d16 = static_cast<const uint16_t*>(DYN);
+        const uint16_t* r16 = static_cast<const uint16_t*>(RES);
+        uint16_t* o16 = static_cast<uint16_t*>(OUT);
+        const bool aligned = ((reinterpret_cast<uintptr_t>(x16) | reinterpret_cast<uintptr_t>(o16) |
+                               reinterpret_cast<uintptr_t>(BASE) | (r16 ? reinterpret_cast<uintptr_t>(r16) : 0u)) &
+                              15u) == 0u;
+        const long long row0 = static_cast<long long>(t) * D, row1 = row0 - D;
+        const long long dyn_row = static_cast<long long>(t) * (4 * groups) + (branch * 2) * groups;
+        const float* base0 = BASE + (branch * 2) * D;
+        const float* base1 = base0 + D;
+        auto bf_step = [](float acc, float a, float b) {
+            return bf16_to_float(float_to_bf16(acc + bf16_to_float(float_to_bf16(a * b))));
+        };
+        for (int c8 = blockIdx.y * blockDim.x + threadIdx.x; c8 < (D >> 3); c8 += gridDim.y * blockDim.x) {
+            const int c = c8 << 3, g = c / group;
+            const float dyn0 = bf16_to_float(d16[dyn_row + g]);
+            const float dyn1 = has_l1 ? bf16_to_float(d16[dyn_row + groups + g]) : 0.0f;
+            if (aligned) {
+                const uint4 x0v = *reinterpret_cast<const uint4*>(x16 + row0 + c);
+                const uint4 x1v = has_l1 ? *reinterpret_cast<const uint4*>(x16 + row1 + c) : make_uint4(0, 0, 0, 0);
+                const uint4 rv = r16 ? *reinterpret_cast<const uint4*>(r16 + row0 + c) : make_uint4(0, 0, 0, 0);
+                const float4 b0a = *reinterpret_cast<const float4*>(base0 + c);
+                const float4 b0b = *reinterpret_cast<const float4*>(base0 + c + 4);
+                const float4 b1a = has_l1 ? *reinterpret_cast<const float4*>(base1 + c) : make_float4(0, 0, 0, 0);
+                const float4 b1b = has_l1 ? *reinterpret_cast<const float4*>(base1 + c + 4) : make_float4(0, 0, 0, 0);
+                const float b0[8] = {b0a.x, b0a.y, b0a.z, b0a.w, b0b.x, b0b.y, b0b.z, b0b.w};
+                const float b1[8] = {b1a.x, b1a.y, b1a.z, b1a.w, b1b.x, b1b.y, b1b.z, b1b.w};
+                const uint16_t* x0 = reinterpret_cast<const uint16_t*>(&x0v);
+                const uint16_t* x1 = reinterpret_cast<const uint16_t*>(&x1v);
+                const uint16_t* rp = reinterpret_cast<const uint16_t*>(&rv);
+                uint16_t ov[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float xf0 = bf16_to_float(x0[j]);
+                    float tot = bf_step(bf_step(0.0f, b0[j], xf0), dyn0, xf0);
+                    if (has_l1) {
+                        const float xf1 = bf16_to_float(x1[j]);
+                        tot = bf_step(bf_step(tot, b1[j], xf1), dyn1, xf1);
+                    }
+                    if (r16 != nullptr) tot = bf16_to_float(float_to_bf16(tot + bf16_to_float(rp[j])));
+                    ov[j] = float_to_bf16(tot);
+                }
+                *reinterpret_cast<uint4*>(o16 + row0 + c) = *reinterpret_cast<const uint4*>(ov);
+            } else {
+                for (int j = 0; j < 8; ++j) {
+                    const int cc = c + j;
+                    const float xf0 = bf16_to_float(x16[row0 + cc]);
+                    float tot = bf_step(bf_step(0.0f, base0[cc], xf0), dyn0, xf0);
+                    if (has_l1) {
+                        const float xf1 = bf16_to_float(x16[row1 + cc]);
+                        tot = bf_step(bf_step(tot, base1[cc], xf1), dyn1, xf1);
+                    }
+                    if (r16 != nullptr) tot = bf16_to_float(float_to_bf16(tot + bf16_to_float(r16[row0 + cc])));
+                    o16[row0 + cc] = float_to_bf16(tot);
+                }
+            }
+        }
+        return;
+    }
     for (int c = blockIdx.y * blockDim.x + threadIdx.x; c < D; c += gridDim.y * blockDim.x) {
         const int g = c / group;
         float total = 0.0f;

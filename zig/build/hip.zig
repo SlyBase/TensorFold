@@ -524,6 +524,7 @@ const groups = [_]Source{
     .{ .path = "deepseek_v41/route.hip", .strict = true },
     .{ .path = "tiles/affine_pair.hip" },
     .{ .path = "quant/nvfp4_fp8.hip" },
+    .{ .path = "draft/attn_wmma.hip" },
 } ++ @import("muse_glimmer_hip.zig").groups(Source);
 /// What the group sources include, so an edit to one rebuilds them: every .hpp under the kernels root.
 const headers = @import("hip_headers.zig");
@@ -553,7 +554,6 @@ pub fn objectFiles(b: *std.Build, cc: Hipcc, arch: []const u8) *std.Build.Step.W
     }
     return files;
 }
-
 /// One source's code object for `arch`, with the kernels' flags and the caps table's instruction switches.
 pub fn compile(b: *std.Build, cc: Hipcc, arch: []const u8, source: std.Build.LazyPath, out: []const u8) LazyPath {
     return compileSource(b, cc, arch, source, out, false);
