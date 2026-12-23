@@ -12,6 +12,7 @@ const fwd = @import("forward.zig");
 const prefill_plan = @import("prefill_plan.zig");
 const taps_mod = @import("taps.zig");
 const head_screen_mod = @import("head_screen.zig");
+const target_graph_mod = @import("target_graph.zig");
 
 const Allocator = std.mem.Allocator;
 const Config = config.Config;
@@ -93,6 +94,9 @@ const Engine = struct {
     tap_rows: usize = 0,
     draft2b: ?head_screen_mod.Draft2b = null,
     draft: ?*serve.draft.Draft = null,
+    target_graph: ?target_graph_mod.TargetGraph = null,
+    ids_host: ?hip.HostBuffer = null,
+    tok_host: ?hip.HostBuffer = null,
     draft_active: bool = false,
     active_pos: usize = 0,
     last_tok: u32 = 0,
@@ -101,10 +105,16 @@ const Engine = struct {
     startup: []u8,
 
     fn deinit(e: *Engine) void {
+        if (e.target_graph) |*tg| {
+            e.stream.synchronize() catch {};
+            tg.deinit();
+        }
         if (e.draft) |d| d.deinit();
         if (e.draft2b) |*sc| sc.deinit();
         if (e.tap_ring) |*tr| tr.deinit();
         e.tokens_by_handle.deinit(e.gpa);
+        if (e.tok_host) |*hb| hb.free();
+        if (e.ids_host) |*hb| hb.free();
         e.tok_buf.free();
         e.logits_buf.free();
         e.ids_buf.free();
@@ -155,6 +165,13 @@ const Engine = struct {
         return sc.screenedDraftTopk(o, e.weights.lm_head, x, rows, topk, oid, ovl);
     }
 
+    fn canCapture(e: *const Engine, rows: usize, pos0: usize) bool {
+        if (e.target_graph == null or e.ids_host == null or e.tok_host == null) return false;
+        if (!target_graph_mod.isGraphRowBucket(rows)) return false;
+        if (target_graph_mod.hasDynamicStage(e.weights.cfg.window, rows, pos0, e.weights.cfg.window + 1)) return false;
+        return true;
+    }
+
     fn runIdsOpts(
         e: *Engine,
         ids: []const u32,
@@ -165,14 +182,63 @@ const Engine = struct {
     ) !u32 {
         if (ids.len == 0 or pos0 + ids.len > e.context) return error.ContextOverflow;
         if (ids.len > max_chunk) return error.ChunkTooWide;
+        const head_rows: usize = if (last_only) 1 else ids.len;
+        if (opts.emit_logits and head_rows > e.logits_rows_cap) return error.LogitsOverflow;
+        if (!prefill_mode and opts.emit_logits and opts.tap_skip_rows == 0 and !opts.kv_only_final_layer and e.canCapture(ids.len, pos0)) {
+            const tg = &e.target_graph.?;
+            try tg.beforeRound(e.stream);
+            const ih = e.ids_host.?;
+            const th = e.tok_host.?;
+            const ids_dst = ih.slice(i32);
+            for (ids, 0..) |tok, i| ids_dst[i] = @intCast(tok);
+            const Ctx = struct {
+                eng: *Engine,
+                pos0: usize,
+                rows: usize,
+                head_rows: usize,
+                last_only: bool,
+                opts: fwd.Options,
+                ih_view: hip.HostBuffer,
+                th_view: hip.HostBuffer,
+                pub fn save(c: @This()) usize {
+                    return c.eng.arena.used;
+                }
+                pub fn restore(c: @This(), mark: usize) void {
+                    c.eng.arena.used = mark;
+                }
+                fn body(c: @This()) anyerror!void {
+                    const eng = c.eng;
+                    eng.arena.reset();
+                    try eng.ids_buf.uploadAsync(0, c.ih_view, eng.stream);
+                    try fwd.forwardOpts(eng.makeOps(false), &eng.weights, &eng.kv, eng.ids_buf.base(), c.pos0, c.rows, eng.logits_buf.base(), c.last_only, c.opts);
+                    const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
+                    const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.head_rows * parts) else 0;
+                    const part_i: u64 = if (parts > 1) try eng.arena.of(i32, c.head_rows * parts) else 0;
+                    try hip.launches.muse_glimmer.argmaxParts(&eng.lib, eng.logits_buf.base(), part_v, part_i, eng.tok_buf.base(), c.head_rows, eng.weights.cfg.vocab, parts, eng.stream.handle);
+                    try eng.tok_buf.downloadAsync(0, c.th_view, eng.stream);
+                }
+            };
+            try tg.submit(void, .{ .phase = .head, .rows = ids.len }, e.stream, Ctx{
+                .eng = e,
+                .pos0 = pos0,
+                .rows = ids.len,
+                .head_rows = head_rows,
+                .last_only = last_only,
+                .opts = opts,
+                .ih_view = ih.view(0, ids.len * 4),
+                .th_view = th.view(0, head_rows * 4),
+            }, Ctx.body);
+            try e.stream.synchronize();
+            tg.afterRead();
+            return @intCast(th.slice(i32)[head_rows - 1]);
+        }
+        if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
         var i32_buf: [max_chunk]i32 = undefined;
         for (ids, 0..) |tok, i| i32_buf[i] = @intCast(tok);
         try e.ids_buf.upload(0, std.mem.sliceAsBytes(i32_buf[0..ids.len]));
         e.arena.reset();
         try fwd.forwardOpts(e.makeOps(prefill_mode), &e.weights, &e.kv, e.ids_buf.base(), pos0, ids.len, e.logits_buf.base(), last_only, opts);
         if (!opts.emit_logits) return 0;
-        const head_rows: usize = if (last_only) 1 else ids.len;
-        if (head_rows > e.logits_rows_cap) return error.LogitsOverflow;
         const parts = hip.launches.muse_glimmer.argmaxPartCount(e.weights.cfg.vocab);
         const part_v: u64 = if (parts > 1) try e.arena.of(f32, head_rows * parts) else 0;
         const part_i: u64 = if (parts > 1) try e.arena.of(i32, head_rows * parts) else 0;
@@ -180,17 +246,74 @@ const Engine = struct {
         try e.stream.synchronize();
         var out_id: [1]i32 = undefined;
         try e.tok_buf.download((head_rows - 1) * 4, std.mem.sliceAsBytes(&out_id));
+        if (e.target_graph) |*tg| tg.afterRead();
         return @intCast(out_id[0]);
     }
 
     fn runVerifyTile(e: *Engine, ids: []const u32, pos0: usize, sampled: []u32) !void {
         if (ids.len == 0 or pos0 + ids.len > e.context) return error.ContextOverflow;
         if (ids.len > e.logits_rows_cap or ids.len > max_chunk) return error.ChunkTooWide;
+        const tap_ptr: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
+        if (e.canCapture(ids.len, pos0)) {
+            const tg = &e.target_graph.?;
+            try tg.beforeRound(e.stream);
+            const ih = e.ids_host.?;
+            const th = e.tok_host.?;
+            const ids_dst = ih.slice(i32);
+            for (ids, 0..) |tok, i| ids_dst[i] = @intCast(tok);
+            const Ctx = struct {
+                eng: *Engine,
+                pos0: usize,
+                rows: usize,
+                tap_ptr: ?*const taps_mod.TapRing,
+                ih_view: hip.HostBuffer,
+                th_view: hip.HostBuffer,
+                pub fn save(c: @This()) usize {
+                    return c.eng.arena.used;
+                }
+                pub fn restore(c: @This(), mark: usize) void {
+                    c.eng.arena.used = mark;
+                }
+                fn body(c: @This()) anyerror!void {
+                    const eng = c.eng;
+                    eng.arena.reset();
+                    try eng.ids_buf.uploadAsync(0, c.ih_view, eng.stream);
+                    try fwd.forwardOpts(eng.makeOps(false), &eng.weights, &eng.kv, eng.ids_buf.base(), c.pos0, c.rows, eng.logits_buf.base(), false, .{
+                        .taps = c.tap_ptr,
+                        .tap_skip_rows = 0,
+                        .kv_only_final_layer = false,
+                        .emit_logits = true,
+                    });
+                    const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
+                    const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.rows * parts) else 0;
+                    const part_i: u64 = if (parts > 1) try eng.arena.of(i32, c.rows * parts) else 0;
+                    try hip.launches.muse_glimmer.argmaxParts(&eng.lib, eng.logits_buf.base(), part_v, part_i, eng.tok_buf.base(), c.rows, eng.weights.cfg.vocab, parts, eng.stream.handle);
+                    try eng.tok_buf.downloadAsync(0, c.th_view, eng.stream);
+                }
+            };
+            try tg.submit(void, .{ .phase = .verify, .rows = ids.len }, e.stream, Ctx{
+                .eng = e,
+                .pos0 = pos0,
+                .rows = ids.len,
+                .tap_ptr = tap_ptr,
+                .ih_view = ih.view(0, ids.len * 4),
+                .th_view = th.view(0, ids.len * 4),
+            }, Ctx.body);
+            if (e.draft_active) if (e.tap_ring) |*tr| {
+                if (tr.written == 0 or pos0 < tr.from) tr.from = pos0;
+                tr.written = pos0 + ids.len;
+            };
+            try e.stream.synchronize();
+            tg.afterRead();
+            const out_ids = th.slice(i32);
+            for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
+            return;
+        }
+        if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
         var i32_buf: [verify_tile_rows]i32 = undefined;
         for (ids, 0..) |tok, i| i32_buf[i] = @intCast(tok);
         try e.ids_buf.upload(0, std.mem.sliceAsBytes(i32_buf[0..ids.len]));
         e.arena.reset();
-        const tap_ptr: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
         try fwd.forwardOpts(e.makeOps(false), &e.weights, &e.kv, e.ids_buf.base(), pos0, ids.len, e.logits_buf.base(), false, .{
             .taps = tap_ptr,
             .tap_skip_rows = 0,
@@ -208,6 +331,7 @@ const Engine = struct {
         try e.stream.synchronize();
         var out_ids: [verify_tile_rows]i32 = undefined;
         try e.tok_buf.download(0, std.mem.sliceAsBytes(out_ids[0..ids.len]));
+        if (e.target_graph) |*tg| tg.afterRead();
         for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
     }
 
@@ -419,11 +543,16 @@ const Engine = struct {
         if (last_row < w.positions.len) {
             e.active_pos = @intCast(w.positions[last_row]);
         }
+        if (e.target_graph) |*tg| try tg.kept(e.stream);
     }
     fn bDraft(_: *anyopaque, _: []const DraftRequest) anyerror!void {}
 
     fn bRelease(ptr: *anyopaque, _: *Stream) void {
         const e = of(ptr);
+        if (e.target_graph) |*tg| {
+            e.stream.synchronize() catch {};
+            tg.clear();
+        }
         e.tokens_by_handle.clearRetainingCapacity();
         if (e.tap_ring) |*tr| tr.reset();
         e.active_pos = 0;
@@ -501,6 +630,13 @@ pub fn open(
     errdefer if (!owned_by_e) logits_buf.free();
     var tok_buf = try hip.DeviceBuffer.alloc(&driver, logits_rows_cap * 4);
     errdefer if (!owned_by_e) tok_buf.free();
+    const use_graphs = target_graph_mod.TargetGraph.enabled(dev.policy.graphsOn(), o.world, 1, false);
+    var ids_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, verify_tile_rows * 4) else null;
+    errdefer if (!owned_by_e) if (ids_host) |*hb| hb.free();
+    var tok_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, verify_tile_rows * 4) else null;
+    errdefer if (!owned_by_e) if (tok_host) |*hb| hb.free();
+    var target_graph: ?target_graph_mod.TargetGraph = if (use_graphs) try target_graph_mod.TargetGraph.init(gpa, &driver) else null;
+    errdefer if (!owned_by_e) if (target_graph) |*tg| tg.deinit();
 
     e.* = .{
         .gpa = gpa,
@@ -514,6 +650,9 @@ pub fn open(
         .ids_buf = ids_buf,
         .logits_buf = logits_buf,
         .tok_buf = tok_buf,
+        .target_graph = target_graph,
+        .ids_host = ids_host,
+        .tok_host = tok_host,
         .logits_rows_cap = logits_rows_cap,
         .context = ctx_len,
         .device_index = dev.index,
