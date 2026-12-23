@@ -56,6 +56,8 @@ pub const cases = [_]Case{
     .{ .name = "control: mg_attn prefill f8mm drops P's e4m3 lift", .path = .prefill, .window = 0, .gated = false, .cache = .fp8, .math = .f8mm, .plant = .{ .symbol = "tf_ctl_mg_prefill_f8mm_drop_p_scale", .slot = .attend, .gate = .shapes } },
     .{ .name = "control: mg_attn prefill i8_wht reads P as int8", .path = .prefill, .window = 0, .gated = false, .cache = .i8_wht, .math = .i8mm, .plant = .{ .symbol = "tf_ctl_mg_prefill_i8mm_signed_p", .slot = .attend, .gate = .shapes } },
     .{ .name = "control: mg_attn prefill i8_wht drops Q's low bytes", .path = .prefill, .window = 0, .gated = false, .cache = .i8_wht, .math = .i8mm, .plant = .{ .symbol = "tf_ctl_mg_prefill_i8mm_drop_q_low", .slot = .attend, .gate = .shapes } },
+    .{ .name = "control: mg_attn prefill i8_wht reads Q's high bytes as low ones", .path = .prefill, .window = 0, .gated = false, .cache = .i8_wht, .math = .i8mm, .plant = .{ .symbol = "tf_ctl_mg_prefill_i8mm_high_unscaled", .slot = .attend, .gate = .shapes } },
+    .{ .name = "control: mg_attn prefill i8_wht counts a tile scored again twice", .path = .prefill, .window = 0, .gated = false, .cache = .i8_wht, .math = .i8mm, .plant = .{ .symbol = "tf_ctl_mg_prefill_i8mm_count_twice", .slot = .attend, .gate = .shapes } },
     .{ .name = "control: mg_attn prefill i8_wht weighs masked keys", .path = .prefill, .window = 2048, .gated = true, .cache = .i8_wht, .math = .i8mm, .plant = .{ .symbol = "tf_ctl_mg_prefill_i8mm_keep_masked_p", .slot = .attend, .gate = .nonfinite } },
     .{ .name = "control: mg_attn prefill i8_wht drops each row's last tile", .path = .prefill, .window = 0, .gated = true, .cache = .i8_wht, .math = .i8mm, .plant = .{ .symbol = "tf_ctl_mg_prefill_i8mm_drop_last_tile", .slot = .attend, .gate = .shapes } },
 };
@@ -68,6 +70,8 @@ const prefill_full = [_]c.Shape{
     .{ .rows = 300, .n = 32, .k = 1000 },
     .{ .rows = 512, .n = 32, .k = 1536 },
 };
+/// i8_wht's prompt chunks: the same, then one deep enough that most tiles hold under a sixteenth of a row's sum.
+const prefill_i8 = prefill_full ++ [_]c.Shape{.{ .rows = 64, .n = 32, .k = 12000 }};
 const prefill_window = [_]c.Shape{
     .{ .rows = 64, .n = 32, .k = 2300 },
     .{ .rows = 512, .n = 32, .k = 0 },
@@ -91,7 +95,8 @@ const decode_window = [_]c.Shape{
     .{ .rows = 7, .n = 7, .k = 200000 },
 };
 
-fn served(p: Path, window: u32) []const c.Shape {
+fn served(p: Path, window: u32, math: ref.Math) []const c.Shape {
+    if (p == .prefill and math == .i8mm and window == 0) return &prefill_i8;
     if (p == .prefill) return if (window == 0) &prefill_full else &prefill_window;
     return if (window == 0) &decode_full else &decode_window;
 }
@@ -113,7 +118,7 @@ pub fn spec(case: Case) c.Spec {
             .fp8 => "tf_mg_attn_decode_fp8 then tf_mg_attn_merge",
             .i8_wht => "tf_mg_attn_decode_i8 then tf_mg_attn_merge_wht",
         },
-        .served = served(case.path, case.window),
+        .served = served(case.path, case.window, case.math),
     };
 }
 

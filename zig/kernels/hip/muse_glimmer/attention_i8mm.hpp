@@ -1,7 +1,10 @@
 // Prefill over the WHT-128 INT8 cache with INT8 products: S^T = K Q^T and O^T = V^T P^T on v_wmma_i32_16x16x16_iu8.
-// Q is int16 at 127 * 256 / absmax a row and head, its high then low bytes multiplied into one int32 sum. K and V are
-// the cache's codes with their per-key scales (K's on the scores, V's on P). P times V's scale goes to uint8 at 255 /
-// its largest value among the row's visible keys of the tile; a tile's products sum exactly, then add to o in fp32.
+// Q is int16 at 127 * 256 / absmax a row and head, q = 256 * hi + lo in signed bytes. The high bytes score every tile;
+// a tile whose weights then hold a sixteenth of any of the row's 16 heads' sums so far is scored again with both, in
+// one int32 sum. That rests on the row's own keys alone, so a row's bits never depend on its block or its chunk.
+// K and V are the cache's codes with their per-key scales (K's on the scores, V's on P). P times V's scale goes to
+// uint8 at 255 / its largest value among the row's visible keys of the tile; a tile's products sum exactly, then add
+// to o in fp32.
 // The weights are exp2 of the scores as they are, no running max: QK norm holds |score| near 63 bits, far inside fp32.
 #pragma once
 
@@ -13,6 +16,8 @@ namespace mg_attn {
 struct ExactI8 : Exact {
     static constexpr bool signed_p = false;       // P's codes read as int8, so weights past 127 turn negative
     static constexpr bool drop_q_low = false;     // Q's low bytes left out, an int8 Q
+    static constexpr bool high_unscaled = false;  // a tile scored on Q's high bytes alone reads them as low ones
+    static constexpr bool count_twice = false;    // a tile scored again keeps its first weights in the row's sum
     static constexpr bool keep_masked_p = false;  // a masked key's scale reaches P's range (0 x NaN leaks)
 };
 
@@ -38,6 +43,7 @@ __device__ __forceinline__ uint2 low_bytes(const unsigned (&w)[8]) {
 // round-to-nearest-even of a float within +-2^22, in the low bits of x + 1.5 * 2^23
 constexpr float kRound = 12582912.f;
 constexpr int kRoundBits = 0x4B400000;
+constexpr float kLowFrom = 16.f;  // a tile under 1 / kLowFrom of every head's sum so far keeps its int8 Q scores
 
 // x in two consecutive VGPRs the compiler keeps apart: elements i and i + 1 of a vector op can then issue together.
 __device__ __forceinline__ f32x2 pair_of(float x) {
@@ -103,12 +109,14 @@ template <bool PART, class F, class KF, class VF>
 __device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (&ql)[8], f32x8 (&o)[8], float& l,
                                              int k0, int lo, int P, float sl, LdsScale sf, KF kf, VF vf) {
     const int hi = (threadIdx.x & 31) >> 4;
-    uint2 vc[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) vc[j] = vf(0, j);
-    __builtin_amdgcn_sched_barrier(0);
-    f32x8 s[4];
-    {
+    const f32x2 sl2 = pair_of(sl);
+    const auto seen = [&](int b, int i) {
+        const int key = k0 + 16 * b + 8 * hi + i;
+        return key >= lo && key <= P;
+    };
+    f32x8 s[4];  // P times V's scale
+    float ls, pm;
+    const auto weigh = [&](bool low) __attribute__((always_inline)) {
         i32x8 si[4];
 #pragma unroll
         for (int b = 0; b < 4; ++b) si[b] = i32x8{};
@@ -117,42 +125,49 @@ __device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (
 #pragma unroll
             for (int b = 0; b < 4; ++b) si[b] = mmai<true>(kf(b, st), qf[st], si[b]);
 #pragma unroll
-        for (int b = 0; b < 4; ++b) si[b] <<= 8;
+        for (int b = 0; b < 4; ++b) si[b] <<= F::high_unscaled && !low ? 0 : 8;
+        if (low) {
 #pragma unroll
-        for (int st = 0; st < 8; ++st)
+            for (int st = 0; st < 8; ++st)
 #pragma unroll
-            for (int b = 0; b < 4; ++b) si[b] = mmai<true>(kf(b, st), F::drop_q_low ? uint2{0u, 0u} : ql[st], si[b]);
+                for (int b = 0; b < 4; ++b)
+                    si[b] = mmai<true>(kf(b, st), F::drop_q_low ? uint2{0u, 0u} : ql[st], si[b]);
+        }
 #pragma unroll
-        for (int st = 0; st < 16; ++st) {
+        for (int st = 0; st < (low ? 16 : 8); ++st) {
             __builtin_amdgcn_sched_group_barrier(kDs, 4, 0);
             __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
         }
+        ls = pm = 0.f;
 #pragma unroll
         for (int b = 0; b < 4; ++b) s[b] = __builtin_convertvector(si[b], f32x8) * sf.k(b);
-    }
-    const auto seen = [&](int b, int i) {
-        const int key = k0 + 16 * b + 8 * hi + i;
-        return key >= lo && key <= P;
-    };
-    float ls = 0.f, pm = 0.f;
-    const f32x2 sl2 = pair_of(sl);
 #pragma unroll
-    for (int b = 0; b < 4; ++b) {
-        const f32x8 vs = sf.v(b);
-        f32x8 p;
+        for (int b = 0; b < 4; ++b) {
+            const f32x8 vs = sf.v(b);
+            f32x8 p;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) p[i] = s[b][i] * sl2[i & 1];
+            for (int i = 0; i < 8; ++i) p[i] = s[b][i] * sl2[i & 1];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) p[i] = !PART || seen(b, i) ? __builtin_amdgcn_exp2f(p[i]) : 0.f;
+            for (int i = 0; i < 8; ++i) p[i] = !PART || seen(b, i) ? __builtin_amdgcn_exp2f(p[i]) : 0.f;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) ls += p[i];
+            for (int i = 0; i < 8; ++i) ls += p[i];
 #pragma unroll  // an unwritten key's scale may be NaN
-        for (int i = 0; i < 8; ++i) s[b][i] = !PART || seen(b, i) || F::keep_masked_p ? p[i] * vs[i] : 0.f;
+            for (int i = 0; i < 8; ++i) s[b][i] = !PART || seen(b, i) || F::keep_masked_p ? p[i] * vs[i] : 0.f;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) pm = __builtin_elementwise_maximum(pm, s[b][i]);
+            for (int i = 0; i < 8; ++i) pm = __builtin_elementwise_maximum(pm, s[b][i]);
+        }
+    };
+    weigh(false);
+    const float now = ls + swap16(ls), before = l + swap16(l);
+    if (__builtin_amdgcn_ballot_w32(now * kLowFrom >= before)) {
+        if (F::count_twice) l += ls;
+        weigh(true);
     }
     pm = __builtin_elementwise_maximum(pm, swap16(pm));
     l += ls;
+    uint2 vc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) vc[j] = vf(0, j);
     const float pinv = pm > 0.f ? 255.f / pm : 0.f, ps = pm * (1.f / 255.f);
     const f32x2 pinv2 = pair_of(pinv), ps2 = pair_of(ps);
     uint2 pf[4];

@@ -64,7 +64,7 @@ pub const Fixture = struct {
     vbytes: []u8 = &.{},
     kscale: []f32 = &.{},
     vscale: []f32 = &.{},
-    /// f8mm reads the FP8 cache with Q and P at e4m3, i8mm the INT8 one with Q at int16 and P at uint8.
+    /// f8mm reads the FP8 cache with Q and P at e4m3, i8mm the INT8 one with Q at int16 (or int8) and P at uint8.
     math: Math = .bf16,
 
     /// Element e of key p's K (or V) for KV head h as the kernels read it: BF16, or byte x scale.
@@ -278,6 +278,11 @@ fn quantizeQ(x: []const f32, out: []i16) f32 {
     return amax / 32512.0;
 }
 
+/// The high byte of a Q code as i8mm scores a tile with it alone: to nearest, in the low byte's steps.
+fn highOf(q: i16) f64 {
+    return @floatFromInt(((@as(i32, q) + 128) >> 8) * 256);
+}
+
 /// Each key's K and V as the 8-bit cache stores them; stress keys +-1 at scale |v| (f8mm: e4m3 factors); masked bad.
 fn quantizeAll(a: std.mem.Allocator, f: *Fixture, fill: g.Fill) !void {
     const n = f.seqs();
@@ -372,6 +377,10 @@ const Job = struct {
     mag: []f64,
     allow: []f64,
     scores: []f64,
+    /// i8mm: the scores on Q's high bytes alone.
+    high: []f64,
+    /// i8mm: keys of tiles whose byte count the reference leaves open.
+    either: []bool,
 
     pub fn run(j: *Job) void {
         var r = j.part;
@@ -388,6 +397,27 @@ const Job = struct {
         }
     }
 
+    /// i8mm: a tile under a sixteenth of every head's sum takes the high bytes' scores; within 2^-9, `either` marks it.
+    fn pickScores(j: *Job, lo: usize, span: usize, m: *const [16]f64) void {
+        var l: [16]f64 = @splat(0);
+        var i: usize = 0;
+        while (i < span) {
+            const end = @min(span, (lo + i) / page * page + page - lo);
+            var now: [16]f64 = @splat(0);
+            for (i..end) |k| for (&now, m, 0..) |*x, top, hh| {
+                x.* += @exp(j.high[k * 16 + hh] - top);
+            };
+            var reach: f64 = 0;
+            for (now, l) |x, before| reach = @max(reach, if (before > 0) 16 * x / before else inf);
+            @memset(j.either[i..end], @abs(reach - 1) < 0x1p-9);
+            if (reach < 1 - 0x1p-9) @memcpy(j.scores[i * 16 .. end * 16], j.high[i * 16 .. end * 16]);
+            for (i..end) |k| for (&l, m, 0..) |*x, top, hh| {
+                x.* += @exp(j.scores[k * 16 + hh] - top);
+            };
+            i = end;
+        }
+    }
+
     fn row(j: *Job, r: usize) void {
         const f = j.f;
         const s: usize = @intCast(f.meta[r].seq);
@@ -398,6 +428,7 @@ const Job = struct {
         const q = f.q[r * q_row ..][0..q_row];
         for (0..mg.kv_heads) |h| {
             var qd: [16][d]f64 = undefined;
+            var qh8: [16][d]f64 = undefined; // i8mm: Q's high bytes alone
             for (0..16) |hh| {
                 const qh = q[(h * 16 + hh) * d ..][0..d];
                 if (f.math == .bf16) {
@@ -410,7 +441,10 @@ const Job = struct {
                 if (f.math == .i8mm) {
                     var qi: [d]i16 = undefined;
                     const qs: f64 = quantizeQ(&row32, &qi);
-                    for (&qd[hh], qi) |*x, b| x.* = @as(f64, @floatFromInt(b)) * qs;
+                    for (&qd[hh], &qh8[hh], qi) |*x, *y, b| {
+                        x.* = @as(f64, @floatFromInt(b)) * qs;
+                        y.* = highOf(b) * qs;
+                    }
                     continue;
                 }
                 const qs: f64 = fp8.quantize(&row32, &qb);
@@ -432,15 +466,22 @@ const Job = struct {
                     }
                     const x = dot * sc;
                     j.scores[i * 16 + hh] = x;
+                    if (f.math == .i8mm) {
+                        var part: f64 = 0;
+                        for (qh8[hh], k) |a, b| part += a * b;
+                        j.high[i * 16 + hh] = part * sc;
+                    }
                     if (std.math.isNan(x) or x > m[hh]) m[hh] = x;
                     most[hh] = @max(most[hh], abs);
                     top[hh] = @max(top[hh], @abs(x));
                 }
             }
+            if (f.math == .i8mm) j.pickScores(lo, span, &m);
             var l: [16]f64 = @splat(0);
             var o: [16][d]f64 = @splat(@splat(0));
             var ab: [16][d]f64 = @splat(@splat(0));
             var pq: [16][d]f64 = @splat(@splat(0));
+            var loose: [16]f64 = @splat(0);
             var inv_c: f64 = 1;
             var tile_p: [16]f64 = @splat(0); // i8mm: the tile's largest weight x V scale, 255 steps of P
             for (0..span) |i| {
@@ -451,8 +492,12 @@ const Job = struct {
                 for (0..16) |hh| {
                     const w = @exp(j.scores[i * 16 + hh] - m[hh]);
                     l[hh] += w;
+                    // the other choice moves this weight, and through the sum every output, by at most `swing`
+                    const swing = if (f.math == .i8mm and j.either[i]) @abs(@exp(j.high[i * 16 + hh] - m[hh]) - w) else 0;
+                    loose[hh] += swing;
                     for (0..d) |e| {
                         o[hh][e] += w * v[e];
+                        pq[hh][e] += swing * @abs(v[e]);
                         ab[hh][e] += w * @abs(v[e]);
                         if (f.math == .f8mm) pq[hh][e] += @max(0x1p-4 * w * @abs(v[e]), 0x1p-10 * @abs(fp8.decode(f.v8[s][f.at(s, lo + i, h) + e])) * inv_c);
                         // half a step of P, and the fp32 score's error in it
@@ -478,7 +523,7 @@ const Job = struct {
                     const want = o[hh][e] / l[hh] * sig;
                     const mag = ab[hh][e] / l[hh] * sig;
                     const p_round = if (f.math != .bf16) pq[hh][e] / l[hh] * sig else mag * 0x1p-8;
-                    const work = mag * (4 * e_w + gm) + @abs(want) * (gm + 0x1p-20) + p_round;
+                    const work = mag * (4 * e_w + gm + loose[hh] / l[hh]) + @abs(want) * (gm + 0x1p-20) + p_round;
                     j.want[i] = want;
                     j.mag[i] = mag;
                     j.allow[i] = work + 0x1p-8 * (@abs(want) + work) + 0x1p-133;
@@ -514,8 +559,12 @@ pub fn reference(a: std.mem.Allocator, f: *const Fixture, want: []f64, mag: []f6
     for (f.meta) |m| most = @max(most, @as(usize, @intCast(m.pos)) + 1 - mg.rowLo(@intCast(m.pos), f.window));
     const n = core.contract.reference_threads.count(core.contract.reference_threads.maximum, f.meta.len);
     var jobs: [core.contract.reference_threads.maximum]Job = undefined;
-    for (jobs[0..n], 0..) |*j, i| j.* = .{ .f = f, .part = i, .jobs = n, .want = want, .mag = mag, .allow = allow, .scores = try a.alloc(f64, most * 16) };
-    defer for (jobs[0..n]) |j| a.free(j.scores);
+    for (jobs[0..n], 0..) |*j, i| j.* = .{ .f = f, .part = i, .jobs = n, .want = want, .mag = mag, .allow = allow, .scores = try a.alloc(f64, most * 16), .high = try a.alloc(f64, most * 16), .either = try a.alloc(bool, most) };
+    defer for (jobs[0..n]) |j| {
+        a.free(j.scores);
+        a.free(j.high);
+        a.free(j.either);
+    };
     core.contract.reference_threads.run(Job, jobs[0..n], .normal);
 }
 
