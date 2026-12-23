@@ -442,13 +442,20 @@ pub const Fns = struct {
 
 var sk_nb52_cached: ?usize = null;
 
-pub fn parseSkNb52(raw: ?[]const u8) ?usize {
+var nb68_cached_sk: ?usize = null;
+pub fn parseSk1to4(raw: ?[]const u8) ?usize {
     const s = raw orelse return null;
-    const v = std.fmt.parseInt(usize, s, 10) catch return null;
-    return switch (v) {
-        1, 2, 3, 4 => v,
-        else => null,
-    };
+    const x = std.fmt.parseInt(usize, s, 10) catch return null;
+    return switch (x) { 1, 2, 3, 4 => x, else => null };
+}
+pub fn parseSkNb52(raw: ?[]const u8) ?usize { return parseSk1to4(raw); }
+pub fn parseSkNb68(raw: ?[]const u8) ?usize { return parseSk1to4(raw); }
+fn skNb68Override() ?usize {
+    if (nb68_cached_sk) |x| return if (x == 0) null else x;
+    const raw: ?[]const u8 = if (std.c.getenv("TF_EXL3_SK_NB68")) |ptr| std.mem.span(ptr) else null;
+    const r = parseSkNb68(raw);
+    nb68_cached_sk = r orelse 0;
+    return r;
 }
 
 fn skNb52Override() ?usize {
@@ -463,12 +470,17 @@ pub fn splitK(k: usize, nb: usize) usize {
     if (nb == 0 or nb >= 128 or nb > exl3.Fns.flags_cap) return 1;
     var sk: usize = if (nb <= 8) 16 else if (nb <= 16) 8 else if (nb <= 32) 4 else 2;
     if (nb == 52) {
-        if (skNb52Override()) |ov| {
-            sk = ov;
-            while (sk > 1 and (k % (sk * 128) != 0 or k < sk * 128)) sk -= 1;
-            return sk;
-        }
+    sk = skNb52Override() orelse 3;
+    while (sk > 1 and (k % (sk * 128) != 0 or k < sk * 128)) sk -= 1;
+    return sk;
+}
+if (nb == 68) {
+    if (skNb68Override()) |ov| {
+        sk = ov;
+        while (sk > 1 and (k % (sk * 128) != 0 or k < sk * 128)) sk -= 1;
+        return sk;
     }
+}
     while (sk > 1 and (k % (sk * 128) != 0 or k < sk * 128)) sk /= 2;
     return sk;
 }
@@ -482,6 +494,18 @@ test "parseSkNb52 accepts 1..4 and ignores invalid values" {
     try std.testing.expectEqual(@as(?usize, null), parseSkNb52("0"));
     try std.testing.expectEqual(@as(?usize, null), parseSkNb52("5"));
     try std.testing.expectEqual(@as(?usize, null), parseSkNb52("x"));
+}
+
+
+test "splitK defaults nb=52 to 3 when divisible and nb=68 stays 2" {
+    try std.testing.expectEqual(@as(usize, 3), splitK(19968, 52));
+    try std.testing.expectEqual(@as(usize, 2), splitK(4096, 52));
+    try std.testing.expectEqual(@as(usize, 2), splitK(6656, 68));
+    try std.testing.expectEqual(@as(usize, 1), splitK(6656, 312));
+    try std.testing.expectEqual(@as(usize, 1), splitK(6656, 1579));
+    try std.testing.expectEqual(@as(?usize, 1), parseSkNb68("1"));
+    try std.testing.expectEqual(@as(?usize, 4), parseSkNb68("4"));
+    try std.testing.expectEqual(@as(?usize, null), parseSkNb68("5"));
 }
 
 pub fn moeGuSplitK(k: usize, nb: usize, max_u: usize) usize {
