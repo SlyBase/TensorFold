@@ -104,6 +104,7 @@ pub const Quantized = struct {
     biases: []u16,
     n: usize,
     k: usize,
+    bits: u8 = 4,
 
     pub fn deinit(q: *Quantized, gpa: std.mem.Allocator) void {
         gpa.free(q.words);
@@ -115,12 +116,13 @@ pub const Quantized = struct {
     /// The tensors as an MLX checkpoint stores them, which the HIP MLX format uploads as they are.
     pub fn host(q: *const Quantized) quant.mlx.Host {
         const g = q.k / 64;
+        const per_word: usize = 32 / @as(usize, q.bits);
         const sb = std.mem.sliceAsBytes;
         return .{
-            .words = .{ .dtype = .i32, .rank = 2, .shape = .{ q.n, q.k / 8, 1, 1, 1 }, .bytes = sb(q.words) },
+            .words = .{ .dtype = .i32, .rank = 2, .shape = .{ q.n, q.k / per_word, 1, 1, 1 }, .bytes = sb(q.words) },
             .scales = .{ .dtype = .bf16, .rank = 2, .shape = .{ q.n, g, 1, 1, 1 }, .bytes = sb(q.scales) },
             .biases = .{ .dtype = .bf16, .rank = 2, .shape = .{ q.n, g, 1, 1, 1 }, .bytes = sb(q.biases) },
-            .bits = 4,
+            .bits = q.bits,
             .group = 64,
         };
     }
@@ -128,9 +130,18 @@ pub const Quantized = struct {
 
 /// MLX affine-4, group 64: scale bf16((max - min) / 15), bias bf16(min), nibbles round((w - bias) / scale), low first.
 pub fn quantize(gpa: std.mem.Allocator, w: []align(1) const u16, n: usize, k: usize) !Quantized {
+    return quantizeBits(gpa, w, n, k, 4);
+}
+
+/// MLX affine-4 or affine-8, group 64: low code first inside each u32 word.
+pub fn quantizeBits(gpa: std.mem.Allocator, w: []align(1) const u16, n: usize, k: usize, bits: u8) !Quantized {
+    if (bits != 4 and bits != 8) return error.UnsupportedDraftBits;
     if (n == 0 or k == 0 or k % 64 != 0 or w.len != n * k) return error.BadDraftShape;
     const groups = k / 64;
-    const words = try gpa.alloc(u32, n * k / 8);
+    const per_word: usize = 32 / @as(usize, bits);
+    const words_per_group: usize = 64 / per_word;
+    const max_q: f32 = if (bits == 4) 15.0 else 255.0;
+    const words = try gpa.alloc(u32, n * (k / per_word));
     errdefer gpa.free(words);
     const scales = try gpa.alloc(u16, n * groups);
     errdefer gpa.free(scales);
@@ -147,24 +158,24 @@ pub fn quantize(gpa: std.mem.Allocator, w: []align(1) const u16, n: usize, k: us
                 lo = @min(lo, x);
                 hi = @max(hi, x);
             }
-            const scale = toBf16((hi - lo) / 15.0);
+            const scale = toBf16((hi - lo) / max_q);
             const bias = toBf16(lo);
             scales[r * groups + g] = scale;
             biases[r * groups + g] = bias;
             const s = bf16(scale);
             const b = bf16(bias);
             const inv = if (s == 0) 0.0 else 1.0 / s;
-            for (0..8) |j| {
+            for (0..words_per_group) |j| {
                 var word: u32 = 0;
-                for (0..8) |i| {
-                    const q = std.math.clamp(@round((bf16(row[j * 8 + i]) - b) * inv), 0.0, 15.0);
-                    word |= @as(u32, @intFromFloat(q)) << @intCast(4 * i);
+                for (0..per_word) |i| {
+                    const q = std.math.clamp(@round((bf16(row[j * per_word + i]) - b) * inv), 0.0, max_q);
+                    word |= @as(u32, @intFromFloat(q)) << @intCast(@as(usize, bits) * i);
                 }
-                words[(r * k + g * 64) / 8 + j] = word;
+                words[(r * k + g * 64) / per_word + j] = word;
             }
         }
     }
-    return .{ .words = words, .scales = scales, .biases = biases, .n = n, .k = k };
+    return .{ .words = words, .scales = scales, .biases = biases, .n = n, .k = k, .bits = bits };
 }
 
 fn packW12InPlace(gpa: std.mem.Allocator, q: *Quantized) !void {
@@ -219,9 +230,9 @@ const Loader = struct {
                 .handle = .{ .dense = .{ .weight = (try l.up.uploader().tensor(t)).ptr, .dtype = .bf16 } },
             };
         }
-        var q = try quantize(l.gpa, std.mem.bytesAsSlice(u16, t.bytes), n, k);
+        var q = try quantizeBits(l.gpa, std.mem.bytesAsSlice(u16, t.bytes), n, k, l.bits);
         defer q.deinit(l.gpa);
-        const do_pack = l.pack_w12 and n % 16 == 0 and k % 64 == 0;
+        const do_pack = l.pack_w12 and l.bits == 4 and n % 16 == 0 and k % 64 == 0;
         if (do_pack) try packW12InPlace(l.gpa, &q);
         var view = try hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .mlx = q.host() }), false);
         if (do_pack) view.handle.?.mlx.packed_w12 = true;
@@ -253,7 +264,8 @@ const Loader = struct {
             const ptr = (try l.up.uploader().tensor(.{ .dtype = .bf16, .rank = 2, .shape = .{ n, s.hidden, 1, 1, 1 }, .bytes = bytes })).ptr;
             return .{ .n = @intCast(n), .k = @intCast(s.hidden), .handle = .{ .dense = .{ .weight = ptr, .dtype = .bf16 } } };
         }
-        var all: Quantized = .{ .n = n, .k = s.hidden, .words = try l.gpa.alloc(u32, n * s.hidden / 8), .scales = &.{}, .biases = &.{} };
+        const per_word: usize = 32 / @as(usize, l.bits);
+        var all: Quantized = .{ .n = n, .k = s.hidden, .bits = l.bits, .words = try l.gpa.alloc(u32, n * (s.hidden / per_word)), .scales = &.{}, .biases = &.{} };
         defer l.gpa.free(all.words);
         all.scales = try l.gpa.alloc(u16, n * s.hidden / 64);
         defer l.gpa.free(all.scales);
@@ -263,13 +275,13 @@ const Loader = struct {
         for (0..2 * s.layers) |j| {
             const name = try std.fmt.bufPrint(&buf, "layers.{d}.self_attn.{s}_proj.weight", .{ j / 2, if (j % 2 == 0) "k" else "v" });
             const t = try l.ck.expect(name, .bf16, &.{ s.kv_width, s.hidden });
-            var q = try quantize(l.gpa, std.mem.bytesAsSlice(u16, t.bytes), s.kv_width, s.hidden);
+            var q = try quantizeBits(l.gpa, std.mem.bytesAsSlice(u16, t.bytes), s.kv_width, s.hidden, l.bits);
             defer q.deinit(l.gpa);
             @memcpy(all.words[j * q.words.len ..][0..q.words.len], q.words);
             @memcpy(all.scales[j * q.scales.len ..][0..q.scales.len], q.scales);
             @memcpy(all.biases[j * q.biases.len ..][0..q.biases.len], q.biases);
         }
-        const do_pack = l.pack_w12 and n % 16 == 0 and s.hidden % 64 == 0;
+        const do_pack = l.pack_w12 and l.bits == 4 and n % 16 == 0 and s.hidden % 64 == 0;
         if (do_pack) try packW12InPlace(l.gpa, &all);
         var view = try hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .mlx = all.host() }), false);
         if (do_pack) view.handle.?.mlx.packed_w12 = true;
@@ -303,7 +315,7 @@ pub fn rowsOf(p: Projection, first: usize, n: usize) Projection {
     switch (p.handle.?) {
         .mlx => |m0| {
             var m = m0;
-            m.words += first * p.k / 2;
+            m.words += first * p.k * @as(usize, m.bits) / 8;
             m.scale += first * (p.k / 64) * 2;
             m.bias += first * (p.k / 64) * 2;
             v.handle = .{ .mlx = m };
@@ -333,7 +345,7 @@ pub fn loadWith(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: 
 }
 
 pub fn loadWithBits(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape, pack_w12: bool, bits: u8) !Weights {
-    if (bits != 0 and bits != 4) return error.UnsupportedDraftBits;
+    if (bits != 0 and bits != 4 and bits != 8) return error.UnsupportedDraftBits;
     var ck = try Checkpoint.openModel(gpa, io, dir);
     defer ck.close();
     var w: Weights = .{ .gpa = gpa };

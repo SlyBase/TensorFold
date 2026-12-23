@@ -97,7 +97,7 @@ pub const Draft = struct {
     }
 
     pub fn initWithBits(gpa: std.mem.Allocator, io: std.Io, e: Target, dir: []const u8, streams: usize, bits: u8) !*Draft {
-        if (bits != 0 and bits != 4) return error.UnsupportedDraftBits;
+        if (bits != 0 and bits != 4 and bits != 8) return error.UnsupportedDraftBits;
         if (streams == 0 or streams > max_streams) return error.BadDraftFrame;
         if (e.split or e.act.size() != 2) return error.UnsupportedTarget;
         var c = try config.Config.read(gpa, io, dir, e.shape);

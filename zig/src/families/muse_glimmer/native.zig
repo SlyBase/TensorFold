@@ -132,7 +132,7 @@ pub fn backendFacts(logits_rows_cap: usize, n_streams: usize) lanes.Model {
 }
 
 pub fn drafterBitsMode(bits: u8) []const u8 {
-    return if (bits == 0) "bf16" else if (bits == 4) "4" else "unknown";
+    return if (bits == 0) "bf16" else if (bits == 4) "4" else if (bits == 8) "8" else "unknown";
 }
 
 pub fn drafterBitsFromOpen(o: anytype) u8 {
@@ -1208,6 +1208,7 @@ test "drafterBitsFromOpen preserves serve.Options.drafter_bits=0 and logs bf16 m
     try std.testing.expectEqual(@as(u8, 4), drafterBitsFromOpen(q4_opts));
     try std.testing.expectEqualStrings("bf16", drafterBitsMode(0));
     try std.testing.expectEqualStrings("4", drafterBitsMode(4));
+    try std.testing.expectEqualStrings("8", drafterBitsMode(8));
 }
 
 test "pickArgmaxF32 returns first largest finite index and rejects non-finite" {

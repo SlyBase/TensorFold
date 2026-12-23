@@ -117,3 +117,29 @@ test "the loader's shape follows the drafter config" {
     try std.testing.expectEqual(@as(usize, 1280), s.dynamic);
     try std.testing.expectEqual(@as(usize, 5), s.taps);
 }
+
+test "affine-8 g64 packs 4 bytes per word, dequantizes, and offsets rowsOf cleanly" {
+    const n = 3; const k = 128;
+    var w: [n * k]u16 = undefined;
+    for (&w, 0..) |*h, i| h.* = quant.convert.bf16(-1.0 + @as(f32, @floatFromInt(i % 256)) / 128.0);
+    var q8 = try weights.quantizeBits(gpa, &w, n, k, 8);
+    defer q8.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 8), q8.bits);
+    try std.testing.expectEqual(@as(usize, n * k / 4), q8.words.len);
+    const h = q8.host();
+    try std.testing.expectEqual(@as(u8, 8), h.bits);
+    try std.testing.expectEqual(@as(usize, k / 4), h.words.shape[1]);
+    var deq: [n * k]f64 = undefined;
+    try quant.mlx.reference(h, &deq);
+    for (0..n) |r| for (0..k / 64) |g| {
+        const s: f64 = bf16(q8.scales[r * k / 64 + g]);
+        const b: f64 = bf16(q8.biases[r * k / 64 + g]);
+        const bound = s / 2 + 255 * s * 0.01 + 1e-6 + @abs(b) * 0.01;
+        for (0..64) |i| try std.testing.expect(@abs(deq[r * k + g * 64 + i] - bf16(w[r * k + g * 64 + i])) <= bound);
+    };
+    const P = @import("hip").quant.Projection;
+    const p4: P = .{ .n = 4, .k = 128, .handle = .{ .mlx = .{ .words = 0x1000, .scale = 0x2000, .bias = 0x3000, .tables = .bf16, .bits = 4, .group = 64 } } };
+    const p8: P = .{ .n = 4, .k = 128, .handle = .{ .mlx = .{ .words = 0x1000, .scale = 0x2000, .bias = 0x3000, .tables = .bf16, .bits = 8, .group = 64 } } };
+    try std.testing.expectEqual(@as(u64, 0x1000 + 128), weights.rowsOf(p4, 2, 2).handle.?.mlx.words);
+    try std.testing.expectEqual(@as(u64, 0x1000 + 256), weights.rowsOf(p8, 2, 2).handle.?.mlx.words);
+}
