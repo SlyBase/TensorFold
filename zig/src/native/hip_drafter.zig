@@ -16,7 +16,8 @@ const bits_refusal = "--drafter-bits {d}: the HIP engine runs the DFlash2 drafte
 pub fn groupRefusal(a: Allocator, o: api.Open) ?[]const u8 {
     if (o.drafter == null) return null;
     if (o.tp > 1) return std.fmt.allocPrint(a, tp_refusal, .{o.tp}) catch tp_refusal;
-    if (o.drafter_bits != 4 and !(o.drafter_bits == 0 and std.mem.eql(u8, o.model_type, "muse_glimmer"))) return std.fmt.allocPrint(a, bits_refusal, .{o.drafter_bits}) catch bits_refusal;
+    const muse_bits_ok = (o.drafter_bits == 0 or o.drafter_bits == 8) and std.mem.eql(u8, o.model_type, "muse_glimmer");
+    if (o.drafter_bits != 4 and !muse_bits_ok) return std.fmt.allocPrint(a, bits_refusal, .{o.drafter_bits}) catch bits_refusal;
     return null;
 }
 
