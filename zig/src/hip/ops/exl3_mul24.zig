@@ -42,7 +42,7 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out
     if (m >= prefill_wmma_min_rows and o.prefill and !o.window) {
         const mark = o.arena.mark();
         defer o.arena.release(mark);
-        if (o.dense_int8 and o.l.exl3_adapter.denseInt8() and n <= 65536) {
+        if (o.dense_int8 and o.l.exl3_adapter.denseInt8() and n % 128 == 0 and n / 128 <= launch.Fns.flags_cap) {
             const xq = try o.arena.take(m * k);
             const xsc = try o.arena.of(f32, m);
             const xsm = try o.arena.of(f32, m);
@@ -144,7 +144,7 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out
     } else {
         const nb = n / 128;
         const sk = if (o.l.exl3.flags != 0) m24.splitK(k, nb) else 1;
-        const use_i8 = o.dense_int8 and o.l.exl3_adapter.denseInt8() and n <= 65536;
+        const use_i8 = o.dense_int8 and o.l.exl3_adapter.denseInt8() and nb <= launch.Fns.flags_cap;
         if (use_i8 and m > 16) {
             var r0: usize = 0;
             while (r0 < m) : (r0 += 64) {
