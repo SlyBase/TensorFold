@@ -155,7 +155,7 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
     static_assert(NW == 8 || (NW == TALL && !F8));
     constexpr bool WHOLE = NW == 8;  // a thread unpacks both scale groups of its 32 K, or one of them
     constexpr int WN = 1;
-    constexpr int BM = 32 * NW, BAND = WHOLE ? 4 : 1;
+    constexpr int BM = 32 * NW, BAND = (WHOLE || PAIR) ? 4 : 1;
     constexpr bool DBLX = !F8;
     constexpr int WM = NW / WN;
     constexpr int TM = BM / WM / 16;
@@ -288,45 +288,73 @@ __device__ __forceinline__ void gemm_body(const Args& a, typename Operand<F8>::s
 
         auto run_step = [&](int rel, int buf, bool has_next, bool has_w2) {
             float s0 = 0.f, s1 = 0.f;
-#pragma unroll
-            for (int kk = 0; kk < NK; ++kk) {
-                const int cur = DBLX ? (kk & 1) : 0;
-                if (kk == 1 && has_next) {
-                    s0 = scale0();
-                    s1 = scale1();
-                }
+            if constexpr (!F8 && !WHOLE && REC) {
                 BV bv[2];
+                bv[0] = __builtin_bit_cast(BV, ws[buf][nb_of(0) * 32 + lane]);
 #pragma unroll
-                for (int jb = 0; jb < TN; jb += 2) {
-                    bv[0] = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb) * 32 + lane]);
-                    bv[1] = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb + 1) * 32 + lane]);
-                    if (jb == 0 && has_next) {
-                        if (kk == 1) stash_w(buf ^ 1, w_lds0, rw[0], s0);
-                        else if (kk == 2) stash_hi(buf ^ 1, 0, s1);
-                    } else if (jb == 2 && has_next) {
-                        if (kk == 1) stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
-                        else if (kk == 2) stash_hi(buf ^ 1, 1, s1);
-                    }
+                for (int kk = 0; kk < NK; ++kk) {
+                    const int cur = kk & 1;
+                    if (kk == 1 && has_next) s0 = scale0();
 #pragma unroll
-                    for (int i = 0; i < TM; ++i) {
-                        if constexpr (F8) {
-                            acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], bv[0], acc[i][jb]);
-                            acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], bv[1], acc[i][jb + 1]);
-                        } else {
+                    for (int j = 0; j < TN; ++j) {
+                        const int bcur = j & 1, bnxt = bcur ^ 1;
+                        if (j + 1 < TN) bv[bnxt] = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(j + 1) * 32 + lane]);
+                        else if (kk + 1 < NK) bv[bnxt] = __builtin_bit_cast(BV, ws[buf][(kk + 1) * 256 + nb_of(0) * 32 + lane]);
+                        if (j == 0 && has_next && kk == 1) stash_w(buf ^ 1, w_lds0, rw[0], s0);
+                        else if (j == 2 && has_next && kk == 1) stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
+                        if ((j & 1) == 0) __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+                        for (int i = 0; i < TM; ++i) {
                             const bf16x8 av = __builtin_bit_cast(bf16x8, rx[cur][i]);
-                            acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv[0], acc[i][jb]);
-                            acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv[1], acc[i][jb + 1]);
+                            acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv[bcur], acc[i][j]);
                         }
                     }
-                }
-                if constexpr (DBLX) {
+                    __builtin_amdgcn_sched_barrier(0);
                     if (kk + 2 < NK) xload_rel(cur, rel * RB + (kk + 2) * KK);
                     else if (has_next) xload_rel(cur, (rel + 1) * RB + (kk - 2) * KK);
-                } else {
-                    if (kk + 1 < NK) xload_rel(0, rel * RB + (kk + 1) * KK);
-                    else if (has_next) xload_rel(0, (rel + 1) * RB);
+                    if (kk == 2 && has_w2) wfetch_rel(rel + 2);
                 }
-                if (kk == 2 && has_w2) wfetch_rel(rel + 2);
+            } else {
+#pragma unroll
+                for (int kk = 0; kk < NK; ++kk) {
+                    const int cur = DBLX ? (kk & 1) : 0;
+                    if (kk == 1 && has_next) {
+                        s0 = scale0();
+                        s1 = scale1();
+                    }
+                    BV bv[2];
+#pragma unroll
+                    for (int jb = 0; jb < TN; jb += 2) {
+                        bv[0] = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb) * 32 + lane]);
+                        bv[1] = __builtin_bit_cast(BV, ws[buf][kk * 256 + nb_of(jb + 1) * 32 + lane]);
+                        if (jb == 0 && has_next) {
+                            if (kk == 1) stash_w(buf ^ 1, w_lds0, rw[0], s0);
+                            else if (kk == 2) stash_hi(buf ^ 1, 0, s1);
+                        } else if (jb == 2 && has_next) {
+                            if (kk == 1) stash_w(buf ^ 1, w_lds0 + 16, rw[1], s0);
+                            else if (kk == 2) stash_hi(buf ^ 1, 1, s1);
+                        }
+#pragma unroll
+                        for (int i = 0; i < TM; ++i) {
+                            if constexpr (F8) {
+                                acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], bv[0], acc[i][jb]);
+                                acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(rx[cur][i], bv[1], acc[i][jb + 1]);
+                            } else {
+                                const bf16x8 av = __builtin_bit_cast(bf16x8, rx[cur][i]);
+                                acc[i][jb] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv[0], acc[i][jb]);
+                                acc[i][jb + 1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(av, bv[1], acc[i][jb + 1]);
+                            }
+                        }
+                    }
+                    if constexpr (DBLX) {
+                        if (kk + 2 < NK) xload_rel(cur, rel * RB + (kk + 2) * KK);
+                        else if (has_next) xload_rel(cur, (rel + 1) * RB + (kk - 2) * KK);
+                    } else {
+                        if (kk + 1 < NK) xload_rel(0, rel * RB + (kk + 1) * KK);
+                        else if (has_next) xload_rel(0, (rel + 1) * RB);
+                    }
+                    if (kk == 2 && has_w2) wfetch_rel(rel + 2);
+                }
             }
             round_acc();
             if (has_next) lds_sync<Fault>();
