@@ -160,7 +160,7 @@ pub const Engine = struct {
         e.scratch.buffer = try DeviceBuffer.alloc(&e.driver, Scratch.bytes(chunk, o.window));
         errdefer e.scratch.buffer.free();
         _ = try Scratch.plan(chunk, o.window, &e.scratch);
-        e.meta = try hip.HostBuffer.alloc(&e.driver, metaBytes(chunk));
+        e.meta = try hip.HostBuffer.alloc(&e.driver, plan.metaBytes(chunk));
         errdefer e.meta.free();
         e.cache_bytes = cache;
         e.cache_slots = o.cache_slots;
@@ -230,7 +230,7 @@ pub const Engine = struct {
         }
         var wp: [hip.nvfp4_wmma.most_parts]hip.nvfp4_wmma.Part = undefined;
         for (ps, outs, 0..) |p, o, i| wp[i] = p.part(o);
-        const a = try gemmArgs(x, wp[0..ps.len], k, rows, epi);
+        const a = try plan.gemmArgs(x, wp[0..ps.len], k, rows, epi);
         if (epi == .swiglu) return e.pre.swiglu(&e.driver, a, e.stream.handle);
         try e.pre.gemm(&e.driver, a, e.stream.handle);
     }
@@ -254,7 +254,7 @@ pub const Engine = struct {
         // the previous forward's copies read this host buffer: they finish before it is rewritten
         try e.stream.synchronize();
         const host = e.meta.slice(u8);
-        const m = metaViews(host, e.chunk);
+        const m = plan.metaViews(host, e.chunk);
         var at: usize = 0;
         for (segments) |s| {
             for (s.tokens, 0..) |t, i| {
@@ -425,7 +425,7 @@ pub const Engine = struct {
         }
     };
 
-    /// Decoder kernels after metadata upload: graph-capturable without vision splice (wide prompt uses p0_dev and takePlan).
+    /// Decoder kernels after metadata upload: graph-capturable without splice (wide prompt uses p0_dev + takePlan).
     fn forwardBody(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool, heads: usize, slot: usize) !void {
         const d = e.scratch;
         const s = e.stream;
@@ -566,23 +566,6 @@ fn hasSplice(segments: []const Segment) bool {
 
 const softmax_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(ops.head_dim)));
 
-/// Host bytes of a forward's metadata: ids, positions, slots [chunk] i32, row metas [chunk], groups [round_rows].
-fn metaBytes(chunk: usize) usize {
-    return chunk * 20 + round_rows * @sizeOf(attn.Group);
-}
-
-const Meta = struct { ids: []i32, pos: []i32, slot: []i32, rows: []attn.RowMeta, groups: []attn.Group };
-
-fn metaViews(host: []u8, chunk: usize) Meta {
-    return .{
-        .ids = @alignCast(std.mem.bytesAsSlice(i32, host[0 .. chunk * 4])),
-        .pos = @alignCast(std.mem.bytesAsSlice(i32, host[chunk * 4 ..][0 .. chunk * 4])),
-        .slot = @alignCast(std.mem.bytesAsSlice(i32, host[chunk * 8 ..][0 .. chunk * 4])),
-        .rows = @alignCast(std.mem.bytesAsSlice(attn.RowMeta, host[chunk * 12 ..][0 .. chunk * 8])),
-        .groups = @alignCast(std.mem.bytesAsSlice(attn.Group, host[chunk * 20 ..][0 .. round_rows * 8])),
-    };
-}
-
 fn check(r: *const hip.Runtime, res: hip.abi.Result) !void {
     if (res != 0) {
         std.log.err("muse_glimmer hip: {s}", .{r.errorName(res)});
@@ -595,36 +578,4 @@ test "muse_glimmer hip: the prompt cache budget is finite and nonnegative" {
     try std.testing.expectEqual(@as(?usize, 0), try cacheAsked(0));
     try std.testing.expectEqual(@as(?usize, 3 << 29), try cacheAsked(1.5));
     for ([_]f64{ -1, std.math.nan(f64), std.math.inf(f64), 1 << 32 }) |g| try std.testing.expectError(error.BadCacheBudget, cacheAsked(g));
-}
-
-/// The prompt GEMM's launch over the projections' records: contiguous segments, or SwiGLU's gate and up pair.
-fn gemmArgs(x: u64, parts: []const hip.nvfp4_wmma.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !pre.Args {
-    if (epi == .f32 or parts.len == 0 or parts.len > 4) return error.Invalid;
-    if (epi == .swiglu and parts.len != 2) return error.Invalid;
-    const ki: c_int = @intCast(k);
-    var a: pre.Args = .{ .x = x, .seg = undefined, .ldx = ki, .m = @intCast(rows), .n = 0, .k = ki, .nseg = @intCast(parts.len), .rec = 1 };
-    for (&a.seg) |*g| g.* = .{ .w = 0, .y = 0, .s2 = 0, .ldy = 0, .n0 = 0, .n = 0 };
-    for (parts, 0..) |p, i| {
-        const n: c_int = @intCast(p.n);
-        a.seg[i] = .{ .w = p.pack, .y = p.out, .s2 = p.global, .ldy = @intCast(p.ldo), .n0 = if (epi == .swiglu) 0 else a.n, .n = n };
-        a.n += n;
-    }
-    return a;
-}
-
-test "prompt GEMM args pack projections as contiguous segments and SwiGLU as a pair" {
-    const P = hip.nvfp4_wmma.Part;
-    const qkvg = [_]P{
-        .{ .pack = 16, .out = 32, .global = 1, .n = 4096, .ldo = 4096 },
-        .{ .pack = 48, .out = 64, .global = 2, .n = 256, .ldo = 256 },
-        .{ .pack = 80, .out = 96, .global = 3, .n = 256, .ldo = 256 },
-        .{ .pack = 112, .out = 128, .global = 4, .n = 4096, .ldo = 4096 },
-    };
-    const a = try gemmArgs(256, &qkvg, 6656, 2048, .bf16);
-    try pre.validate(a, .{});
-    try std.testing.expectEqual(@as(c_int, 4608), a.seg[3].n0);
-    try std.testing.expectEqual(@as(c_int, 1), a.rec);
-    const gu = [_]P{ .{ .pack = 16, .out = 32, .global = 1, .n = 19968, .ldo = 19968 }, .{ .pack = 48, .out = 32, .global = 2, .n = 19968, .ldo = 19968 } };
-    try pre.validate(try gemmArgs(256, &gu, 6656, 300, .swiglu), .{ .pair = true });
-    try std.testing.expectError(error.Invalid, gemmArgs(256, &gu, 6656, 300, .f32));
 }

@@ -343,4 +343,3 @@ tf_topk_join(const int* part_ids, const uint16_t* part_vals, int parts, const in
         values[out] = s_cb[t];
     }
 }
-

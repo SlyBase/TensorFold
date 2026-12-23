@@ -82,6 +82,9 @@ test "half tiles for FP4, FP8 and FP8G: qmmf.cu's names and shared bytes, and th
     l.fuse_split_n = 0;
     l.prompt = null;
     l.half_n = null;
+    l.fp4_wide = null;
+    l.fix = null;
+    l.rows = null;
     l.half_below = 340; // two blocks an SM on 170 SMs
     for (&l.fns, 0..) |*set, mi| for (set, 0..) |*f, i| {
         f.* = .{ .d = &d, .handle = @ptrFromInt(1000 + 10 * mi + i) };

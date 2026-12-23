@@ -6,9 +6,13 @@ const Args = cuda.Args;
 const Function = cuda.Function;
 const Stream = cuda.Stream;
 
-fn go(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args) !void { return goDep(f, s, grid, block, smem, a, false); }
+fn go(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args) !void {
+    return goDep(f, s, grid, block, smem, a, false);
+}
 
-fn int(x: usize) c_int { return @intCast(x); }
+fn int(x: usize) c_int {
+    return @intCast(x);
+}
 
 /// go() as a dependent launch when `pdl`: the kernel waits on its predecessor itself (griddepcontrol.wait).
 fn goDep(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args, pdl: bool) !void {
@@ -89,7 +93,9 @@ pub const W4a4 = struct {
     pub const smem_decode: u32 = shared(3, 2);
 
     /// Load the default muse_glimmer_w4a4 image.
-    pub fn load(d: *const cuda.Driver) !W4a4 { return loadImage(d, cuda.kernels.muse_glimmer_w4a4); }
+    pub fn load(d: *const cuda.Driver) !W4a4 {
+        return loadImage(d, cuda.kernels.muse_glimmer_w4a4);
+    }
 
     pub fn loadImage(d: *const cuda.Driver, image: []const u8) !W4a4 {
         var mod = try cuda.Module.load(d, image);
@@ -155,10 +161,14 @@ pub const W4a4 = struct {
     }
 
     /// Whether `w` takes two-term rows: NVFP4 qmm.pack, 64-input steps, 64-feature tiles.
-    pub fn eligible2(w: cuda.qmmf.Weight) bool { return w.mode == .fp4 and w.k % 64 == 0 and w.n % 64 == 0; }
+    pub fn eligible2(w: cuda.qmmf.Weight) bool {
+        return w.mode == .fp4 and w.k % 64 == 0 and w.n % 64 == 0;
+    }
 
     /// Whether `w` takes per-head (128-col) two-term rows (o_proj): NVFP4, 128-input heads, 64-feature tiles.
-    pub fn eligibleHead2(w: cuda.qmmf.Weight) bool { return w.mode == .fp4 and w.k % 128 == 0 and w.n % 64 == 0; }
+    pub fn eligibleHead2(w: cuda.qmmf.Weight) bool {
+        return w.mode == .fp4 and w.k % 128 == 0 and w.n % 64 == 0;
+    }
 
     /// Fused output gate (when gate != 0) + per-head 128-col two-term W4A4 o_proj; bit-exact across row counts.
     pub fn oHead2(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv_head: u64, out: u64, rows: usize) !void {

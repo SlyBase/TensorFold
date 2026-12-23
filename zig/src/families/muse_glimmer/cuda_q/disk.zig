@@ -66,7 +66,7 @@ pub fn drop(t: *Target, st: *State) void {
 
 /// The KV form past what the probe shows: layer split, row width, window, page, tap row, and global KV format.
 pub fn facts(t: *const Target) [7]u64 {
-    return .{ mdl.sliding_layers, mdl.full_layers, t.m.w.kv_width, c.sliding_window, kern.page, t.m.tapRowBytes(), @intFromEnum(t.m.kv_fmt) };
+    return .{ mdl.sliding_layers, mdl.full_layers, t.m.w.kv_width, c.sliding_window, kern.page, t.m.tapRowBytes(), @backingInt(t.m.kv_fmt) };
 }
 
 const testing = std.testing;

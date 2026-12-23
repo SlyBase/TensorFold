@@ -86,7 +86,7 @@ test "qmmf many: every uneven member tile maps exactly once at every decode row 
         var counts: [4]usize = undefined;
         for (&counts, ns) |*count, n| count.* = tiles(rows, n);
         for (1..5) |parts| {
-            var seen: [4][64]bool = @splat(@splat(false));
+            var seen: [4][128]bool = @splat(@splat(false));
             var total: usize = 0;
             for (counts[0..parts]) |count| total += count;
             for (0..total) |block| {
@@ -105,7 +105,7 @@ test "qmmf many: incompatible modes K slices and output aliases retain separate-
     var lane: q.Lane = undefined;
     lane.clusters = true;
     const w: q.Weight = .{ .mode = .fp4, .codes = 1, .scales = 2, .n = 129, .k = 4096, .npad = 256, .sk = 4 };
-    var parts = [_]Many{ .{ .w = w, .out = 0x10000 }, .{ .w = w, .out = 0x20000 } };
+    var parts = [_]Many{ .{ .w = w, .out = 0x10000 }, .{ .w = w, .out = 0x30000 } };
     try std.testing.expect(eligible(lane, 16, &parts));
     parts[1].w.mode = .bf16;
     try std.testing.expect(!eligible(lane, 16, &parts));
@@ -118,7 +118,7 @@ test "qmmf many: incompatible modes K slices and output aliases retain separate-
     parts[1].w = w;
     parts[1].out = parts[0].out + 2;
     try std.testing.expect(!eligible(lane, 16, &parts));
-    parts[1].out = 0x20000;
+    parts[1].out = 0x30000;
     try std.testing.expect(eligible(lane, 256, &parts));
     try std.testing.expect(!eligible(lane, 257, &parts));
     lane.clusters = false;
@@ -147,9 +147,15 @@ test "qmmf many: compatible members launch once and incompatible members call ma
     driver.api.cuLaunchKernel = Mock.launch;
     const stream: Stream = .{ .d = &driver, .handle = null };
     const old: @import("module.zig").Function = .{ .d = &driver, .handle = @ptrFromInt(7) };
-    var lane: q.Lane = undefined;
-    lane.clusters = false;
-    lane.half_below = 0;
+    var lane: q.Lane = .{
+        .mod = undefined,
+        .fns = undefined,
+        .f32_fns = undefined,
+        .reduce = undefined,
+        .half = undefined,
+        .clusters = false,
+        .half_below = 0,
+    };
     for (&lane.fns) |*set| set.* = @splat(old);
     for (&lane.many, 0..) |*function, i| function.* = .{ .d = &driver, .handle = @ptrFromInt(100 + i) };
     const w: q.Weight = .{ .mode = .fp4, .codes = 1, .scales = 2, .n = 129, .k = 512, .npad = 256, .sk = 1 };

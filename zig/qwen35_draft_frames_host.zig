@@ -345,6 +345,9 @@ test "Draft frames: a ModelOpt hold runs fused-tile frames, and a failed frame c
     lane.prompt_k32 = null;
     lane.prompt_sms = 0;
     lane.half_n = null;
+    lane.fp4_wide = null;
+    lane.fix = null;
+    lane.rows = null;
     lane.fuse_split_n = 0;
     lane.half_below = cuda.qmmf.half_below_default;
     e.mo = .{ .lane = lane, .prompt = undefined, .pack = undefined, .embed = undefined };

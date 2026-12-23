@@ -37,9 +37,13 @@ pub const AttnSegs = extern struct {
 
 const images = .{ "sample", "tree_round", "prefill_attention", "nemotron_attention", "muse_glimmer" };
 
-fn go(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args) !void { return goDep(f, s, grid, block, smem, a, false); }
+fn go(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args) !void {
+    return goDep(f, s, grid, block, smem, a, false);
+}
 
-fn int(x: usize) c_int { return @intCast(x); }
+fn int(x: usize) c_int {
+    return @intCast(x);
+}
 
 /// go() as a dependent launch when `pdl`: the kernel waits on its predecessor itself (griddepcontrol.wait).
 fn goDep(f: Function, s: Stream, grid: [3]usize, block: usize, smem: u32, a: *Args, pdl: bool) !void {
@@ -147,7 +151,9 @@ pub const Kernels = struct {
         for (&k.mods) |*m| m.unload();
     }
 
-    pub fn linear(k: *const Kernels) cuda.qlinear.Linear { return .{ .lane = &k.lane, .nvfp4_prompt = &k.prompt16 }; }
+    pub fn linear(k: *const Kernels) cuda.qlinear.Linear {
+        return .{ .lane = &k.lane, .nvfp4_prompt = &k.prompt16 };
+    }
 
     /// W4A16 NVFP4 embedding lookup: ids[rows] -> out[rows, d] bf16, d % 16 == 0.
     pub fn embedNvfp4(k: *const Kernels, s: Stream, ids: u64, codes: u64, scales: u64, scale2: f32, out: u64, rows: usize, d: usize) !void {
@@ -273,10 +279,17 @@ test "prompt attention: qgo follows two-term MLP, --precision keeps W4A16" {
 
 /// TF_MG_ATTN4: prompt attention on W4A16, two (qkvg+o), qkvg, o, qg (q|gate W4A4 + k|v W4A16), or qgo (qg + o).
 pub const Attn4 = enum(u32) {
-    off, two, qkvg, o, qg, qgo,
+    off,
+    two,
+    qkvg,
+    o,
+    qg,
+    qgo,
 
     /// Whether the prompt's q|gate projection takes two-term rows and k|v W4A16.
-    pub fn splits(a: Attn4) bool { return a == .qg or a == .qgo; }
+    pub fn splits(a: Attn4) bool {
+        return a == .qg or a == .qgo;
+    }
 
     /// Whether the qkvg (else the o) projection takes two-term rows.
     pub fn takes(a: Attn4, qkvg_proj: bool) bool {

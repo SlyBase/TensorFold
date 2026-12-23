@@ -120,10 +120,16 @@ test "Qwen wide group: NVFP4 verification launches once per pair and controls st
     };
     var driver: cuda.Driver = undefined;
     driver.api.cuLaunchKernel = Mock.launch;
-    var lane: cuda.qmmf.Lane = undefined;
-    lane.clusters = true;
-    lane.fuse_split_n = 0;
-    lane.half_below = 0;
+    var lane: cuda.qmmf.Lane = .{
+        .mod = undefined,
+        .fns = undefined,
+        .f32_fns = undefined,
+        .reduce = undefined,
+        .half = undefined,
+        .clusters = true,
+        .fuse_split_n = 0,
+        .half_below = 0,
+    };
     for (&lane.many, 0..) |*function, i| function.* = .{ .d = &driver, .handle = @ptrFromInt(100 + i) };
     var e: Engine = undefined;
     e.stream = .{ .d = &driver, .handle = null };
@@ -145,7 +151,7 @@ test "Qwen wide group: NVFP4 verification launches once per pair and controls st
         if (rows == 48) good48 = Mock.parts;
     }
     for ([_]struct { rows: usize, prompt: bool, enabled: bool }{
-        .{ .rows = 129, .prompt = false, .enabled = true },
+        .{ .rows = 257, .prompt = false, .enabled = true },
         .{ .rows = 17, .prompt = true, .enabled = true },
         .{ .rows = 17, .prompt = false, .enabled = false },
     }) |control| {

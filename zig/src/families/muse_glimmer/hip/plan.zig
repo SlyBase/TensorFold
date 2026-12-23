@@ -7,6 +7,7 @@ const round_rows = @import("engine.zig").round_rows;
 
 const DeviceBuffer = hip.DeviceBuffer;
 const attn = hip.mg_attention;
+const pre = hip.mg_prefill;
 
 /// Scratch buffers, one allocation, sized to `chunk` rows and the attention partials of a round at `window`.
 pub const Scratch = struct {
@@ -246,4 +247,53 @@ test "muse_glimmer hip plan: a stream's fixed bytes are its ring, not its window
     try std.testing.expect(ring < 100 << 20);
     try std.testing.expectEqual(@as(usize, 16), fitStreams(sixteen + minPages(4096) * kv.fullPageBytes(), 1 << 20, 16, 4096, 0));
     try std.testing.expectEqual(@as(usize, 15), fitStreams(sixteen + minPages(4096) * kv.fullPageBytes() - 1, 1 << 20, 16, 4096, 0));
+}
+
+/// Host bytes of a forward's metadata: ids, positions, slots [chunk] i32, row metas [chunk], groups [round_rows].
+pub fn metaBytes(chunk: usize) usize {
+    return chunk * 20 + round_rows * @sizeOf(attn.Group);
+}
+
+pub const Meta = struct { ids: []i32, pos: []i32, slot: []i32, rows: []attn.RowMeta, groups: []attn.Group };
+
+pub fn metaViews(host: []u8, chunk: usize) Meta {
+    return .{
+        .ids = @alignCast(std.mem.bytesAsSlice(i32, host[0 .. chunk * 4])),
+        .pos = @alignCast(std.mem.bytesAsSlice(i32, host[chunk * 4 ..][0 .. chunk * 4])),
+        .slot = @alignCast(std.mem.bytesAsSlice(i32, host[chunk * 8 ..][0 .. chunk * 4])),
+        .rows = @alignCast(std.mem.bytesAsSlice(attn.RowMeta, host[chunk * 12 ..][0 .. chunk * 8])),
+        .groups = @alignCast(std.mem.bytesAsSlice(attn.Group, host[chunk * 20 ..][0 .. round_rows * 8])),
+    };
+}
+
+/// The prompt GEMM's launch over the projections' records: contiguous segments, or SwiGLU's gate and up pair.
+pub fn gemmArgs(x: u64, parts: []const hip.nvfp4_wmma.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi) !pre.Args {
+    if (epi == .f32 or parts.len == 0 or parts.len > 4) return error.Invalid;
+    if (epi == .swiglu and parts.len != 2) return error.Invalid;
+    const ki: c_int = @intCast(k);
+    var a: pre.Args = .{ .x = x, .seg = undefined, .ldx = ki, .m = @intCast(rows), .n = 0, .k = ki, .nseg = @intCast(parts.len), .rec = 1 };
+    for (&a.seg) |*g| g.* = .{ .w = 0, .y = 0, .s2 = 0, .ldy = 0, .n0 = 0, .n = 0 };
+    for (parts, 0..) |p, i| {
+        const n: c_int = @intCast(p.n);
+        a.seg[i] = .{ .w = p.pack, .y = p.out, .s2 = p.global, .ldy = @intCast(p.ldo), .n0 = if (epi == .swiglu) 0 else a.n, .n = n };
+        a.n += n;
+    }
+    return a;
+}
+
+test "prompt GEMM args pack projections as contiguous segments and SwiGLU as a pair" {
+    const P = hip.nvfp4_wmma.Part;
+    const qkvg = [_]P{
+        .{ .pack = 16, .out = 32, .global = 1, .n = 4096, .ldo = 4096 },
+        .{ .pack = 48, .out = 64, .global = 2, .n = 256, .ldo = 256 },
+        .{ .pack = 80, .out = 96, .global = 3, .n = 256, .ldo = 256 },
+        .{ .pack = 112, .out = 128, .global = 4, .n = 4096, .ldo = 4096 },
+    };
+    const a = try gemmArgs(256, &qkvg, 6656, 2048, .bf16);
+    try pre.validate(a, .{});
+    try std.testing.expectEqual(@as(c_int, 4608), a.seg[3].n0);
+    try std.testing.expectEqual(@as(c_int, 1), a.rec);
+    const gu = [_]P{ .{ .pack = 16, .out = 32, .global = 1, .n = 19968, .ldo = 19968 }, .{ .pack = 48, .out = 32, .global = 2, .n = 19968, .ldo = 19968 } };
+    try pre.validate(try gemmArgs(256, &gu, 6656, 300, .swiglu), .{ .pair = true });
+    try std.testing.expectError(error.Invalid, gemmArgs(256, &gu, 6656, 300, .f32));
 }

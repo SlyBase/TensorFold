@@ -33,9 +33,15 @@ test "qmmf many: members the lane cannot group decode as separate calls do, each
     var driver: @import("driver.zig").Driver = undefined;
     driver.api.cuLaunchKernel = Mock.launch;
     const f: @import("module.zig").Function = .{ .d = &driver, .handle = @ptrFromInt(7) };
-    var lane: @import("qmmf.zig").Lane = undefined;
-    lane.clusters = false;
-    lane.half_below = 0;
+    var lane: @import("qmmf.zig").Lane = .{
+        .mod = undefined,
+        .fns = undefined,
+        .f32_fns = undefined,
+        .reduce = undefined,
+        .half = undefined,
+        .clusters = false,
+        .half_below = 0,
+    };
     for (&lane.fns) |*set| set.* = @splat(f);
     var narrow = @import("nvfp4.zig").weight(1, 2, 1, 129, 512);
     narrow.sk = 1;

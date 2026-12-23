@@ -498,11 +498,12 @@ test "the paged forms' geometry: whole groups a block, groups the decode kernels
         try std.testing.expectEqual(f.h, group * f.hk);
         for (f.served) |s| try std.testing.expectEqual(f.h, s.n);
         switch (f.form) {
-            .prompt => |p| { // a block's query heads, 16 rows a warp over eight warps, divide the group
-                const hpc = 16 * 8 / p.rows;
+            .prompt => |p| { // a block's query heads, 16 rows a warp over eight warps (or explicit hpc), divide the group
+                const hpc = if (p.hpc != 0) p.hpc else 16 * 8 / p.rows;
                 try std.testing.expect(hpc == 1 or hpc == 2 or hpc == 4 or hpc == 8);
                 try std.testing.expectEqual(@as(usize, 0), group % hpc);
-                try std.testing.expectEqual(@as(u32, @intCast(8 * 32 * ((f.d / 8 + 7) / 8 * 8) * 16)), p.smem);
+                const want_smem: u32 = if (p.hpc != 0) @intCast(2 * 64 * f.d * 2) else @intCast(8 * 32 * ((f.d / 8 + 7) / 8 * 8) * 16);
+                try std.testing.expectEqual(want_smem, p.smem);
             },
             .decode => try std.testing.expect(group <= 16), // paged_attn.cuh's GMAX
         }
