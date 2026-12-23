@@ -15,7 +15,7 @@ const Cx = errors.Cx;
 const Allocator = std.mem.Allocator;
 
 /// The template's call envelope, with XML parameters or JSON arguments.
-pub const Style = enum { xml, json, gemma, glm, minimax, deepseek };
+pub const Style = enum { xml, json, gemma, glm, minimax, deepseek, atem };
 
 const probe = "tfprobe_fn";
 const key = "tfprobe_k";
@@ -29,6 +29,7 @@ const value_blanks = 32;
 /// The style of `rendered`, a turn that calls `probe` with {key: "v"}; null: markup this grammar does not write.
 pub fn style(rendered: []const u8) ?Style {
     if (deepseek.isStyle(rendered, probe, key)) return .deepseek;
+    if (std.mem.indexOf(u8, rendered, "<atem:function_calls>") != null and std.mem.indexOf(u8, rendered, "<atem:invoke name=\"" ++ probe ++ "\">") != null) return .atem;
     if (std.mem.indexOf(u8, rendered, "<|tool_call>call:" ++ probe ++ "{") != null) return .gemma;
     if (std.mem.indexOf(u8, rendered, mm ++ "<invoke name=\"" ++ probe ++ "\">") != null) return .minimax;
     const at = std.mem.lastIndexOf(u8, rendered, "<tool_call>") orelse return null;
@@ -51,7 +52,7 @@ pub fn structure(srv: *Server, cx: *Cx, tools: []const Value, parallel: bool, th
     // measured for one call: parallel calls repeat that call's rule, and the limit counts each tool once
     const once = if (markup) try lfmBuild(cx, tools, false) else try build(cx.a, s, tools, false);
     try fits(cx, once);
-    const text = if (!parallel) once else if (markup) try lfmBuild(cx, tools, true) else try build(cx.a, s, tools, true);
+    const text = if (!parallel or s == .atem) once else if (markup) try lfmBuild(cx, tools, true) else try build(cx.a, s, tools, true);
     const reason = try std.fmt.allocPrint(cx.a, "tool_choice \"required\" or a named function on backend '{s}'", .{srv.backendName()});
     var st = try srv.compiledToolStructure(cx, text, reason, thinking);
     // The structure names the request's field; the sentence above words the 400.
@@ -75,6 +76,7 @@ pub fn optionalStructure(srv: *Server, cx: *Cx, tools: []const Value, all: bool,
     const rendered = try probed(srv, cx);
     if (lfm2.isStyle(rendered, probe, key)) return null; // its call list is one grammar rule, not a tag a trigger opens
     const s = style(rendered) orelse .json;
+    if (s == .atem) return null; // Muse writes one call per message; no auto grammar v1
     const once = try optional(cx.a, s, tools, all, false);
     try fits(cx, once);
     const text = if (parallel) try optional(cx.a, s, tools, all, true) else once;
@@ -244,6 +246,11 @@ fn call(a: Allocator, s: Style, name: []const u8, schema: Value, constrained: bo
             if (constrained) try arguments(a, schema, "minimax_m3_xml") else try node(a, "regex", &.{.{ "pattern", .{ .string = "[\\s\\S]*" } }}),
             try constant(a, mm ++ "</invoke>\n"),
         }),
+        .atem => try list(a, &.{ // v1 envelope-only regex fallback until xgrammar adds atem_xml
+            try constant(a, try std.fmt.allocPrint(a, " to={s}<|message|><atem:function_calls>\n<atem:invoke name=\"{s}\">\n", .{ name, name })),
+            try node(a, "regex", &.{.{ "pattern", .{ .string = "[\\s\\S]*" } }}),
+            try constant(a, "</atem:invoke>\n</atem:function_calls>"),
+        }),
         // GLM's template writes NAME<arg_key>K</arg_key><arg_value>V</arg_value>... with no blanks: xgrammar's glm_xml
         .glm => try list(a, &.{
             try constant(a, try std.fmt.allocPrint(a, "<tool_call>{s}", .{name})), try arguments(a, schema, "glm_xml"),
@@ -290,6 +297,21 @@ pub fn node(a: Allocator, kind: []const u8, entries: []const struct { []const u8
 
 test {
     _ = inkling;
+}
+
+test "ATEM markup selects .atem and builds envelope grammar with regex fallback" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const picked = style("<|start|>assistant to=tfprobe_fn<|message|><atem:function_calls>\n<atem:invoke name=\"tfprobe_fn\">\n<atem:parameter name=\"tfprobe_k\">v</atem:parameter>\n</atem:invoke>\n</atem:function_calls>") orelse return error.TestExpectedStyle;
+    try std.testing.expectEqual(Style.atem, picked);
+    const tools = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}}]")).ok;
+    const built = try build(a, .atem, tools.array, false);
+    try std.testing.expect(std.mem.indexOf(u8, built, " to=get_weather<|message|>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, built, "<atem:invoke name=\\\"get_weather\\\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, built, "</atem:invoke>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, built, "</atem:function_calls>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, built, "atem_xml") == null);
 }
 
 test "the probe call's markup picks the style" {

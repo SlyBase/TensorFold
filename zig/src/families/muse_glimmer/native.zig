@@ -250,6 +250,58 @@ const Engine = struct {
         return @intCast(out_id[0]);
     }
 
+    fn runVerifyTileMasked(e: *Engine, ids: []const u32, pos0: usize, masks: []const u32, sampled: []u32) !void {
+        if (ids.len == 0 or pos0 + ids.len > e.context) return error.ContextOverflow;
+        if (ids.len > e.logits_rows_cap or ids.len > max_chunk) return error.ChunkTooWide;
+        const vocab = e.weights.cfg.vocab;
+        const words = (vocab + 31) / 32;
+        if (masks.len != ids.len * words) return error.InvalidGrammarMasks;
+        if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
+        var i32_buf: [verify_tile_rows]i32 = undefined;
+        for (ids, 0..) |tok, i| i32_buf[i] = @intCast(tok);
+        try e.ids_buf.upload(0, std.mem.sliceAsBytes(i32_buf[0..ids.len]));
+        e.arena.reset();
+        const tap_ptr: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
+        try fwd.forwardOpts(e.makeOps(false), &e.weights, &e.kv, e.ids_buf.base(), pos0, ids.len, e.logits_buf.base(), false, .{
+            .taps = tap_ptr,
+            .tap_skip_rows = 0,
+            .kv_only_final_layer = false,
+            .emit_logits = true,
+        });
+        if (e.draft_active) if (e.tap_ring) |*tr| {
+            if (tr.written == 0 or pos0 < tr.from) tr.from = pos0;
+            tr.written = pos0 + ids.len;
+        };
+        try e.stream.synchronize();
+        const rows_buf = try e.gpa.alloc(f32, ids.len * vocab);
+        defer e.gpa.free(rows_buf);
+        try e.logits_buf.download(0, std.mem.sliceAsBytes(rows_buf));
+        if (e.target_graph) |*tg| tg.afterRead();
+        for (0..ids.len) |r| {
+            const row = rows_buf[r * vocab .. (r + 1) * vocab];
+            const mask = masks[r * words .. (r + 1) * words];
+            sampled[r] = try pickAllowedF32(row, mask);
+        }
+    }
+
+    fn runVerifyRowMasked(e: *Engine, tok: u32, pos: usize, mask: []const u32, tap_ptr: ?*const taps_mod.TapRing) !u32 {
+        const vocab = e.weights.cfg.vocab;
+        const words = (vocab + 31) / 32;
+        if (mask.len != words) return error.InvalidGrammarMasks;
+        if (pos + 1 > e.context) return error.ContextOverflow;
+        if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
+        var i32_buf: [1]i32 = .{@intCast(tok)};
+        try e.ids_buf.upload(0, std.mem.sliceAsBytes(&i32_buf));
+        e.arena.reset();
+        try fwd.forwardOpts(e.makeOps(false), &e.weights, &e.kv, e.ids_buf.base(), pos, 1, e.logits_buf.base(), true, .{ .taps = tap_ptr });
+        try e.stream.synchronize();
+        const row = try e.gpa.alloc(f32, vocab);
+        defer e.gpa.free(row);
+        try e.logits_buf.download(0, std.mem.sliceAsBytes(row));
+        if (e.target_graph) |*tg| tg.afterRead();
+        return pickAllowedF32(row, mask);
+    }
+
     fn runVerifyTile(e: *Engine, ids: []const u32, pos0: usize, sampled: []u32) !void {
         if (ids.len == 0 or pos0 + ids.len > e.context) return error.ContextOverflow;
         if (ids.len > e.logits_rows_cap or ids.len > max_chunk) return error.ChunkTooWide;
@@ -375,6 +427,7 @@ const Engine = struct {
         .prepare_features = bPrepareFeatures,
         .features = bFeatures,
         .first = bFirst,
+        .first_masked = bFirstMasked,
         .queue = bQueue,
         .read = bRead,
         .verify = bVerify,
@@ -465,6 +518,22 @@ const Engine = struct {
         return e.stash(e.last_tok);
     }
 
+    fn bFirstMasked(ptr: *anyopaque, s: *Stream, position: u64, mask: []const u32) anyerror!u64 {
+        const e = of(ptr);
+        if (position != s.prompt_len) return error.PositionMismatch;
+        const vocab = e.weights.cfg.vocab;
+        const words = (vocab + 31) / 32;
+        if (mask.len != words) return error.InvalidGrammarMasks;
+        if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
+        try e.stream.synchronize();
+        const row = try e.gpa.alloc(f32, vocab);
+        defer e.gpa.free(row);
+        try e.logits_buf.download(0, std.mem.sliceAsBytes(row));
+        const tok = try pickAllowedF32(row, mask);
+        e.last_tok = tok;
+        return e.stash(tok);
+    }
+
     fn bQueue(ptr: *anyopaque, _: *Stream, feed: Feed, position: u64) anyerror!u64 {
         const e = of(ptr);
         const tok: u32 = switch (feed) {
@@ -495,6 +564,9 @@ const Engine = struct {
             if (n == 0 or w.positions.len != n or out[wi].sampled.len < n or out[wi].drafts.len < w.tokens.len) return error.BadWindow;
             if (w.held > 0) return error.HeldDraftsOnTarget;
             if (w.positions[0] == 0) return error.InvalidPosition;
+            const words = (e.weights.cfg.vocab + 31) / 32;
+            if (w.masks.len != 0 and w.masks.len != n * words) return error.InvalidGrammarMasks;
+            const masked = w.masks.len > 0;
             const p0: usize = @intCast(w.positions[0] - 1);
             if (e.logits_rows_cap > 1 and positionsContiguous(w.positions)) {
                 var tile_ids: [verify_tile_rows]u32 = undefined;
@@ -505,7 +577,11 @@ const Engine = struct {
                         const idx = done + r;
                         tile_ids[r] = if (idx == 0) w.pending else w.tokens[idx - 1];
                     }
-                    try e.runVerifyTile(tile_ids[0..take], p0 + done, out[wi].sampled[done .. done + take]);
+                    if (masked) {
+                        try e.runVerifyTileMasked(tile_ids[0..take], p0 + done, w.masks[done * words .. (done + take) * words], out[wi].sampled[done .. done + take]);
+                    } else {
+                        try e.runVerifyTile(tile_ids[0..take], p0 + done, out[wi].sampled[done .. done + take]);
+                    }
                     done += take;
                 }
                 if (w.tokens.len > 0) @memcpy(out[wi].drafts[0..w.tokens.len], w.tokens);
@@ -514,7 +590,10 @@ const Engine = struct {
             }
             const tap_ptr: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
             var cur_p: usize = p0;
-            out[wi].sampled[0] = try e.runIdsOpts(&.{w.pending}, cur_p, false, true, .{ .taps = tap_ptr });
+            out[wi].sampled[0] = if (masked)
+                try e.runVerifyRowMasked(w.pending, cur_p, w.masks[0..words], tap_ptr)
+            else
+                try e.runIdsOpts(&.{w.pending}, cur_p, false, true, .{ .taps = tap_ptr });
             if (e.draft_active) if (e.tap_ring) |*tr| {
                 if (tr.written == 0 or cur_p < tr.from) tr.from = cur_p;
                 tr.written = cur_p + 1;
@@ -522,7 +601,10 @@ const Engine = struct {
             for (w.tokens, 0..) |t, ti| {
                 if (w.positions[ti + 1] == 0) return error.InvalidPosition;
                 cur_p = @intCast(w.positions[ti + 1] - 1);
-                out[wi].sampled[ti + 1] = try e.runIdsOpts(&.{t}, cur_p, false, true, .{ .taps = tap_ptr });
+                out[wi].sampled[ti + 1] = if (masked)
+                    try e.runVerifyRowMasked(t, cur_p, w.masks[(ti + 1) * words .. (ti + 2) * words], tap_ptr)
+                else
+                    try e.runIdsOpts(&.{t}, cur_p, false, true, .{ .taps = tap_ptr });
                 if (e.draft_active) if (e.tap_ring) |*tr| {
                     if (tr.written == 0 or cur_p < tr.from) tr.from = cur_p;
                     tr.written = cur_p + 1;
@@ -730,8 +812,35 @@ pub fn open(
     };
 }
 
+/// Greedy pick among `mask`'s allowed f32 logits (first largest; non-finite is an error).
+pub fn pickAllowedF32(row: []const f32, mask: []const u32) !u32 {
+    var best: f32 = 0;
+    var id: ?u32 = null;
+    for (row, 0..) |v, t| {
+        if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+        if ((mask[t / 32] >> @intCast(t % 32)) & 1 == 0) continue;
+        if (id == null or v > best) {
+            best = v;
+            id = @intCast(t);
+        }
+    }
+    return id orelse error.InvalidGrammarMasks;
+}
+
 pub fn follow(a: Allocator, _: Allocator, _: std.Io, _: hip.Device, _: []const u8, _: anytype, problem: *[]const u8) anyerror!void {
     return refuse(a, problem, "{s}", .{tp_refusal});
+}
+
+test "muse_glimmer vtable exposes first_masked and pickAllowedF32 honors bitset and errors" {
+    try std.testing.expect(Engine.vtable.first_masked != null);
+    const logits = [_]f32{ 10.0, 2.0, 5.0, 5.0, -1.0 };
+    try std.testing.expectEqual(@as(u32, 2), try pickAllowedF32(&logits, &.{0b11110}));
+    try std.testing.expectEqual(@as(u32, 4), try pickAllowedF32(&logits, &.{0b10000}));
+    try std.testing.expectError(error.InvalidGrammarMasks, pickAllowedF32(&logits, &.{0}));
+    const bad = [_]f32{ 1.0, std.math.nan(f32) };
+    try std.testing.expectError(error.NonFiniteLogits, pickAllowedF32(&bad, &.{0b01}));
+    const inf = [_]f32{ 1.0, std.math.inf(f32) };
+    try std.testing.expectError(error.NonFiniteLogits, pickAllowedF32(&inf, &.{0b01}));
 }
 
 test "positionsContiguous detects contiguous and gapped verify positions" {
