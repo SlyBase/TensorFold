@@ -232,9 +232,11 @@ fn holdBatch(self: *Drafter, items: []const dr.Hold) !void {
             self.succ_cb,
             it.pending,
             l.held[0..it.depth],
+            l.probs[0..it.depth],
         );
         if (got < it.depth) return error.DraftNonfinite;
         l.held_len = it.depth;
+        l.greedy = it.sampling == null;
     }
 }
 

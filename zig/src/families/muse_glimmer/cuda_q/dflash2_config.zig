@@ -206,6 +206,8 @@ pub const Lane = struct {
     end: u64 = 0,
     held: [draft_depth]u32 = @splat(0),
     held_len: usize = 0,
+    probs: [draft_depth]f32 = @splat(0), // each held draft's share of its row's candidate scores
+    greedy: bool = false, // held for a greedy stream: a sampled one's drafts have no chances
 };
 
 pub const Piece = struct {
@@ -253,6 +255,7 @@ pub fn selWalk(
     succ: []const u16,
     anchor: u32,
     out: []u32,
+    probs: []f32,
 ) usize {
     var ah: [512]f32 = undefined;
     var prev: usize = anchor;
@@ -262,8 +265,10 @@ pub fn selWalk(
         for (ah[0..rank], a, h) |*x, p, q| x.* = bfr.round32(bfr.value(p) * bfr.value(q));
         var best: f32 = -std.math.inf(f32);
         var pick: usize = 0;
+        var scores: [16]f32 = undefined;
         for (0..top) |cand_i| {
             const id = ids[e * top + cand_i];
+            scores[cand_i] = -std.math.inf(f32);
             if (id >= vocab) continue;
             const b = succ[@as(usize, id) * rank ..][0..rank];
             var pair: f32 = 0;
@@ -274,6 +279,7 @@ pub fn selWalk(
                 pair += part;
             }
             const s = values[e * top + cand_i] + pair;
+            scores[cand_i] = s;
             if (s > best) {
                 best = s;
                 pick = cand_i;
@@ -283,6 +289,9 @@ pub fn selWalk(
         if (id >= vocab) return e;
         o.* = id;
         prev = id;
+        var sum: f32 = 0;
+        for (scores[0..top]) |s| sum += @exp(s - best);
+        probs[e] = 1 / sum;
     }
     return out.len;
 }
@@ -317,6 +326,8 @@ test "selWalk picks highest logit + bilinear codebook score" {
     const vals = [_]f32{ 3.0, 1.0 };
     const ids = [_]u32{ 1, 2 };
     var out: [1]u32 = undefined;
-    try std.testing.expectEqual(@as(usize, 1), selWalk(top, rank, vocab, &vals, &ids, &hid, &pred, &succ, 0, &out));
+    var probs: [1]f32 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), selWalk(top, rank, vocab, &vals, &ids, &hid, &pred, &succ, 0, &out, &probs));
     try std.testing.expectEqual(@as(u32, 2), out[0]);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / (1.0 + @exp(-2.0))), probs[0], 1e-6); // 1 + 4 against 3
 }

@@ -370,6 +370,7 @@ pub const Drafter = struct {
                 .absorb = run.absorbFn,
                 .hold = run.holdFn,
                 .held = heldFn,
+                .chances = chancesFn,
                 .release = releaseFn,
             },
         };
@@ -391,6 +392,8 @@ pub const Drafter = struct {
             .fixed_block = true,
             .plain_guard = true,
             .batched = true,
+            .chances = true,
+            .slack = draft_depth, // the block drafts them all: every hold offers its whole depth
             .stream_bytes = streamBytesFor(self.cfg, self.kv_heads),
             .window_costs = cs,
             .lane_costs = cs,
@@ -424,6 +427,18 @@ pub const Drafter = struct {
             if (o.len > l.held_len) return error.DraftHeldFewer;
             @memcpy(o, l.held[0..o.len]);
         }
+    }
+
+    /// Each held draft's chance of landing: the product of its chain's shares up to it.
+    fn chancesFn(ptr: *anyopaque, st: *Stream, out: []f64) anyerror!bool {
+        const l = cast(ptr).lanes.get(st) orelse return false;
+        if (!l.greedy or l.held_len == 0 or out.len > l.held_len) return false;
+        var reach: f64 = 1;
+        for (out, l.probs[0..out.len]) |*o, p| {
+            reach *= p;
+            o.* = reach;
+        }
+        return true;
     }
 
     pub fn calibrate(self: *Drafter) !dr.Facts {
