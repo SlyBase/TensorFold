@@ -7,6 +7,7 @@ const rig_ = @import("contract_rig.zig");
 const w4a4_k = @import("contract_muse_glimmer_gemm.zig");
 const prefill_k = @import("contract_muse_glimmer_prefill.zig");
 const kv8_k = @import("contract_muse_glimmer_kv8.zig");
+const draft_k = @import("contract_muse_glimmer_draft.zig");
 
 const c = core.contract.spec;
 const g = core.contract.gates;
@@ -160,6 +161,7 @@ pub const Set = struct {
     w4a4: w4a4_k.Set = .{},
     prefill: prefill_k.Set = .{},
     kv8: kv8_k.Set = .{},
+    draft: draft_k.Set = .{},
 
     pub fn add(self: *Set, gpu: check.Gpu, s: cuda.Stream, ctl_mod: cuda.Module, kernels: *std.ArrayList(g.Kernel)) !void {
         self.mod = try cuda.Module.load(gpu.d, cuda.kernels.muse_glimmer);
@@ -180,9 +182,11 @@ pub const Set = struct {
         try self.w4a4.add(gpu, s, kernels);
         try self.prefill.add(gpu, s, kernels);
         try self.kv8.add(gpu, s, kernels);
+        try self.draft.add(gpu, s, ctl_mod, kernels);
     }
 
     pub fn deinit(self: *Set) void {
+        self.draft.deinit();
         self.kv8.deinit();
         self.prefill.deinit();
         self.w4a4.deinit();

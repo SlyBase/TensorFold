@@ -18,7 +18,7 @@ pub const head_dim: usize = 128;
 pub const num_layers: usize = 5;
 pub const num_taps: usize = 5;
 pub const attn_chunk: usize = 128;
-pub const attn_shared: u32 = 2 * attn_chunk * head_dim * 2; // 65536
+pub const attn_shared: u32 = attn_chunk * head_dim * 2 + 4 * block * (head_dim * 2 + 8); // K then V, 4 heads' Q then weights
 pub const max_batch: usize = 16; // streams drafted in one GPU batch (16 * 16 = 256 rows)
 pub const absorb_rows: usize = 512;
 pub const max_pieces: usize = 64;
@@ -127,10 +127,10 @@ fn optF64(o: std.json.ObjectMap, k: []const u8) ?f64 {
 /// Segment for tf_rcd_prep: K and V ring pointers, first row in batch, starting token position.
 pub const PrepSeg = extern struct { k: u64, v: u64, begin: i64, pos: i64 };
 
-/// Segment for tf_rcd_attn_part: ring K/V base, anchor, lowest absorbed pos, span, ring rows.
+/// Segment for tf_mg_draft_attn_part: ring K/V base, anchor, lowest absorbed pos, span, ring rows.
 pub const AttnSeg = extern struct { ring: u64, anchor: i32, from: i32, span: i32, rows: i32 };
 
-/// Args passed by value to tf_fn_df2_topk16.
+/// Args passed by value to tf_mg_draft_topk_part and tf_fn_df2_topk16_merge.
 pub const TopkArgs = extern struct { rows: u32, vocab: u32, k: u32, stride: u32 };
 
 pub const DConv = struct {
@@ -158,12 +158,12 @@ pub const DKernels = struct {
     mod_d: cuda.Module, // ricursive_dflash2
     mod_a: cuda.Module, // ricursive_dflash2_attn
     mod_t: cuda.Module, // flashnext_dflash2
+    mod_m: cuda.Module, // muse_glimmer_draft
     add_norm: Function,
     prep: Function,
     conv: Function,
     attn_part: Function,
     attn_merge: Function,
-    topk16: Function,
     topk_part: Function, // tf_fn_df2_topk16 in two launches: 16 vocab chunks a row, then their merge
     topk_merge: Function,
 
@@ -175,24 +175,27 @@ pub const DKernels = struct {
         errdefer mod_a.unload();
         var mod_t = try cuda.Module.load(d, cuda.kernels.flashnext_dflash2);
         errdefer mod_t.unload();
-        const attn_part = try mod_a.function("tf_rcd_attn_part");
+        var mod_m = try cuda.Module.load(d, cuda.kernels.muse_glimmer_draft);
+        errdefer mod_m.unload();
+        const attn_part = try mod_m.function("tf_mg_draft_attn_part");
         try attn_part.allowDynamicShared(attn_shared);
         return .{
             .mod_d = mod_d,
             .mod_a = mod_a,
             .mod_t = mod_t,
+            .mod_m = mod_m,
             .add_norm = try mod_d.function("tf_rcd_add_norm"),
             .prep = try mod_d.function("tf_rcd_prep"),
             .conv = try mod_d.function("tf_rcd_conv"),
             .attn_part = attn_part,
             .attn_merge = try mod_a.function("tf_rcd_attn_merge"),
-            .topk16 = try mod_t.function("tf_fn_df2_topk16"),
-            .topk_part = try mod_t.function("tf_fn_df2_topk16_part"),
+            .topk_part = try mod_m.function("tf_mg_draft_topk_part"),
             .topk_merge = try mod_t.function("tf_fn_df2_topk16_merge"),
         };
     }
 
     pub fn unload(k: *DKernels) void {
+        k.mod_m.unload();
         k.mod_t.unload();
         k.mod_a.unload();
         k.mod_d.unload();
@@ -242,7 +245,7 @@ pub fn streamBytes(cfg: DConfig) usize {
 }
 
 /// Host selector walk: greedy chain over each slot top-k candidates scoring logit + <pred[prev]*hid[e], succ[cand]>.
-pub const topk_chunks = 16; // tf_fn_df2_topk16_part's vocab chunks a row, 16 candidates each
+pub const topk_chunks = 16; // tf_mg_draft_topk_part's vocab chunks a row, 16 candidates each
 
 pub fn selWalk(
     top: usize,

@@ -135,6 +135,26 @@ pub const cuda = [_]R{
             .{ .regs = 35, .static = 0, .bound = 256 },
         },
     },
+    .{
+        .launch = .{ .name = "muse_glimmer_draft tf_mg_draft_attn_part", .image = "muse_glimmer_draft", .symbol = "tf_mg_draft_attn_part", .threads = 256, .dynamic = 49664, .opt_in = true, .min_sm = 80 },
+        .usage = .{
+            .{ .regs = 78, .static = 0, .bound = 256 },
+            .{ .regs = 64, .static = 0, .bound = 256 },
+            .{ .regs = 64, .static = 0, .bound = 256 },
+            .{ .regs = 80, .static = 0, .bound = 256 },
+            .{ .regs = 80, .static = 0, .bound = 256 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer_draft tf_mg_draft_topk_part", .image = "muse_glimmer_draft", .symbol = "tf_mg_draft_topk_part", .threads = 256, .min_sm = 80 },
+        .usage = .{
+            .{ .regs = 102, .static = 2128, .bound = 256 },
+            .{ .regs = 102, .static = 2128, .bound = 256 },
+            .{ .regs = 102, .static = 2128, .bound = 256 },
+            .{ .regs = 127, .static = 2128, .bound = 256 },
+            .{ .regs = 127, .static = 2128, .bound = 256 },
+        },
+    },
 };
 
 test "Muse Glimmer records: each launch fits every SM by its measured record" {

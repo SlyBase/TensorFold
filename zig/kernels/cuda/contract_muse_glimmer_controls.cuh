@@ -5,6 +5,7 @@
 #include <cuda_fp8.h>
 #include <stdint.h>
 #include "common/fp_pairs.cuh"
+#include "muse_glimmer_draft.cuh"
 
 extern "C" __global__ void __launch_bounds__(256) tf_ctl_mg_embed_nvfp4(
     const int* __restrict__ ids,
@@ -44,4 +45,24 @@ extern "C" __global__ void __launch_bounds__(256) tf_ctl_mg_embed_nvfp4(
     __nv_bfloat16* row = out + r * d + g * 16;
     *reinterpret_cast<uint4*>(row) = o0;
     *reinterpret_cast<uint4*>(row + 8) = o1;
+}
+
+extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS)
+    tf_ctl_mg_draft_attn_floor(const __nv_bfloat16* __restrict__ Q, const tf_mg_draft::Segment* __restrict__ segs,
+                               float* __restrict__ PM, float* __restrict__ PL, float* __restrict__ PO, int kv_heads,
+                               int cap, float scale) {
+    tf_mg_draft::attn_part<tf_mg_draft::FLOOR>(Q, segs, PM, PL, PO, kv_heads, cap, scale);
+}
+
+extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS)
+    tf_ctl_mg_draft_attn_no_block(const __nv_bfloat16* __restrict__ Q, const tf_mg_draft::Segment* __restrict__ segs,
+                                  float* __restrict__ PM, float* __restrict__ PL, float* __restrict__ PO, int kv_heads,
+                                  int cap, float scale) {
+    tf_mg_draft::attn_part<tf_mg_draft::NO_BLOCK>(Q, segs, PM, PL, PO, kv_heads, cap, scale);
+}
+
+extern "C" __global__ void __launch_bounds__(tf_mg_draft::THREADS)
+    tf_ctl_mg_draft_topk_ties(const uint16_t* __restrict__ logits, tf_mg_draft::TopkArgs a, float* __restrict__ pv,
+                              int* __restrict__ pi, int* __restrict__ pbad) {
+    tf_mg_draft::topk_part<tf_mg_draft::TIES>(logits, a, pv, pi, pbad);
 }

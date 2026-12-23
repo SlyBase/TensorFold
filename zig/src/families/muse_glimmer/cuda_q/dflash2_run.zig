@@ -308,7 +308,6 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
     const kv_w = self.kv_heads * head_dim;
     const chunks = cfg.attnChunks();
     const attn_scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
-    const grp = self.heads / self.kv_heads;
 
     for (0..cfg.layers) |i| {
         const L = &self.layers[i];
@@ -344,7 +343,6 @@ fn runBlockBody(self: *Drafter, S: usize) !void {
             var a: cuda.Args = .{};
             for ([_]u64{ self.q_rot, aseg, self.pm, self.pl, self.po }) |v| a.add(v);
             a.add(int(self.kv_heads));
-            a.add(int(grp));
             a.add(int(chunks));
             a.add(attn_scale);
             try cuda.launch.launch(self.dk.attn_part, .{ .grid = .{ .x = @intCast(self.kv_heads), .y = @intCast(S), .z = @intCast(chunks) }, .block = .{ .x = 256 }, .shared = attn_shared }, self.s, &a);

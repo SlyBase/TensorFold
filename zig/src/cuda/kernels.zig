@@ -289,6 +289,7 @@ pub const attn_train: []const u8 = if (available) &Blob("fatbin_attn_train").byt
 pub const qwen27_train: []const u8 = if (available) &Blob("fatbin_qwen27_train").bytes else &.{};
 pub const muse_glimmer: []const u8 = if (available) &Blob("fatbin_muse_glimmer").bytes else &.{};
 pub const muse_glimmer_kv8: []const u8 = if (available) &Blob("fatbin_muse_glimmer_kv8").bytes else &.{};
+pub const muse_glimmer_draft: []const u8 = if (available) &Blob("fatbin_muse_glimmer_draft").bytes else &.{};
 pub const muse_glimmer_w4a4: []const u8 = if (available) &Blob("fatbin_muse_glimmer_w4a4").bytes else &.{};
 pub const muse_glimmer_w4a4_frag: []const u8 = if (available) &Blob("fatbin_muse_glimmer_w4a4_frag").bytes else &.{};
 
