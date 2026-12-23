@@ -23,7 +23,7 @@ pub const Config = struct {
     qk_scale: f64,
     out_mult: f64,
     softcap: f64,
-    eos: [4]u32 = @splat(0),
+    eos: [8]u32 = @splat(0),
     eos_len: usize = 0,
 
     pub fn isEos(c: Config, t: u32) bool {
@@ -110,12 +110,14 @@ pub const Config = struct {
         } else {
             for (0..layers) |i| c.theta[i] = default_theta;
         }
-        if (o.get("eos_token_id")) |ev| appendEos(&c, ev);
+        if (top.get("eos_token_id")) |ev| appendEos(&c, ev);
+        if (c.eos_len == 0) {
+            if (o.get("eos_token_id")) |ev| appendEos(&c, ev);
+        }
         if (generation_json) |gj| {
             const gp = try std.json.parseFromSlice(std.json.Value, gpa, gj, .{});
             defer gp.deinit();
             if (gp.value == .object) if (gp.value.object.get("eos_token_id")) |ev| {
-                c.eos_len = 0;
                 appendEos(&c, ev);
             };
         }
@@ -123,17 +125,20 @@ pub const Config = struct {
     }
 };
 
+fn addEosId(c: *Config, n: i64) void {
+    if (n < 0) return;
+    const id = std.math.cast(u32, n) orelse return;
+    if (id >= c.vocab or c.isEos(id) or c.eos_len >= c.eos.len) return;
+    c.eos[c.eos_len] = id;
+    c.eos_len += 1;
+}
+
 fn appendEos(c: *Config, v: std.json.Value) void {
     switch (v) {
-        .integer => |n| if (n >= 0 and c.eos_len < c.eos.len) {
-            c.eos[c.eos_len] = @intCast(n);
-            c.eos_len += 1;
-        },
-        .array => |arr| for (arr.items) |it| {
-            if (it == .integer and it.integer >= 0 and c.eos_len < c.eos.len) {
-                c.eos[c.eos_len] = @intCast(it.integer);
-                c.eos_len += 1;
-            }
+        .integer => |n| addEosId(c, n),
+        .array => |arr| for (arr.items) |it| switch (it) {
+            .integer => |n| addEosId(c, n),
+            else => {},
         },
         else => {},
     }

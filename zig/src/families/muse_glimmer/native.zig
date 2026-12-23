@@ -151,8 +151,7 @@ const Engine = struct {
         var i: usize = 0;
         while (i < prompt.len) {
             const end = @min(i + max_chunk, prompt.len);
-            const last = (end == prompt.len);
-            e.last_tok = try e.runIds(prompt[i..end], i, true, last);
+            e.last_tok = try e.runIds(prompt[i..end], i, true, true);
             i = end;
         }
         e.active_pos = prompt.len;

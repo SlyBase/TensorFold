@@ -15,6 +15,13 @@ test "parses real Muse-Glimmer-1.5-30B EXL3 config" {
     try std.testing.expectEqual(@as(usize, 0), c.windowPast(3));
     try std.testing.expectApproxEqAbs(@as(f32, 0.3420629), c.smScale(), 1e-5);
     try std.testing.expect(c.isEos(200001) and c.isEos(200002) and !c.isEos(42));
+    try std.testing.expectEqual(@as(usize, 2), c.eos_len);
+    const c_eot = try cfg.Config.parse(std.testing.allocator, j, "{\"eos_token_id\":[200001,200008]}");
+    try std.testing.expect(c_eot.isEos(200001) and c_eot.isEos(200008) and !c_eot.isEos(42));
+    try std.testing.expectEqual(@as(usize, 2), c_eot.eos_len);
+    const c_merge = try cfg.Config.parse(std.testing.allocator, j, "{\"eos_token_id\":[200008]}");
+    try std.testing.expect(c_merge.isEos(200001) and c_merge.isEos(200008));
+    try std.testing.expectEqual(@as(usize, 2), c_merge.eos_len);
 }
 
 test "refuses non-exl3 or unsupported codebook" {
