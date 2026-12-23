@@ -83,6 +83,7 @@ const Loader = struct {
     r: *const hip.Runtime,
     ck: *core.checkpoint.Checkpoint,
     kernels: *const wmma.Kernels,
+    fp8: *const hip.nvfp4_fp8.Kernels,
     stream: hip.Stream,
 
     const Stored = struct { codes: []const u8, scales: []const u8, global: f32 };
@@ -107,8 +108,11 @@ const Loader = struct {
         var pack = try hip.DeviceBuffer.alloc(x.r, wmma.packBytes(n, k));
         errdefer pack.free();
         try x.kernels.pack(x.r, codes.base(), scales.base(), pack.base(), n, k, x.stream.handle);
+        var cf = try hip.DeviceBuffer.alloc(x.r, n * @sizeOf(f32));
+        errdefer cf.free();
+        try x.fp8.colFold(x.r, pack.base(), n, k, cf.base(), x.stream.handle);
         try x.stream.synchronize();
-        return .{ .pack = try x.w.keep(pack), .global = t.global, .n = n, .k = k };
+        return .{ .pack = try x.w.keep(pack), .cfold = try x.w.keep(cf), .global = t.global, .n = n, .k = k };
     }
 
     fn table(x: Loader, name: []const u8, n: usize, k: usize) !ops.Table {
@@ -128,14 +132,14 @@ const Loader = struct {
 };
 
 /// The NVFP4 text decoder and head; a BF16 checkpoint is refused (this family serves the ModelOpt one on HIP).
-pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *const hip.Runtime, dir: []const u8, kernels: *const wmma.Kernels, stream: hip.Stream) !Weights {
+pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *const hip.Runtime, dir: []const u8, kernels: *const wmma.Kernels, fp8: *const hip.nvfp4_fp8.Kernels, stream: hip.Stream) !Weights {
     const cfg = try c.Config.read(gpa, io, dir);
     if (cfg.scheme != .nvfp4) return error.MuseGlimmerHipNeedsNvfp4;
     var w: Weights = .{ .gpa = gpa, .config = cfg };
     errdefer w.deinit();
     var ck = try core.checkpoint.Checkpoint.openModel(gpa, io, dir);
     defer ck.close();
-    const x: Loader = .{ .w = &w, .r = r, .ck = &ck, .kernels = kernels, .stream = stream };
+    const x: Loader = .{ .w = &w, .r = r, .ck = &ck, .kernels = kernels, .fp8 = fp8, .stream = stream };
     const pre = if (cfg.text_prefix) "model.language_model." else "model.";
     var b1: [192]u8 = undefined;
     var b2: [192]u8 = undefined;

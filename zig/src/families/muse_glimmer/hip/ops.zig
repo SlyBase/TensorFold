@@ -13,6 +13,7 @@ pub const kv_heads: usize = 2;
 /// One NVFP4 projection on the device as the WMMA kernels' load-time records (nvfp4_wmma.packBytes), its global scale.
 pub const Proj = struct {
     pack: u64,
+    cfold: u64 = 0,
     global: f32,
     n: usize,
     k: usize,
@@ -20,6 +21,11 @@ pub const Proj = struct {
     /// This projection writing its (rows, n) output at `out`.
     pub fn part(p: Proj, out: u64) hip.nvfp4_wmma.Part {
         return .{ .pack = p.pack, .out = out, .global = p.global, .n = p.n, .ldo = p.n };
+    }
+
+    /// This projection for W4A8 FP8 WMMA writing its (rows, n) output at `out`.
+    pub fn partFp8(p: Proj, out: u64) hip.nvfp4_fp8.Part {
+        return .{ .pack = p.pack, .cfold = p.cfold, .out = out, .global = p.global, .n = p.n, .ldo = p.n };
     }
 };
 
@@ -81,7 +87,9 @@ pub const Ops = struct {
     module: hip.Module,
     embed_norm: Function,
     rms_fn: Function,
+    rms_q8_fn: Function,
     post_add: Function,
+    post_add_q8: Function,
     qk_fn: Function,
     qk_kv_fn: Function,
     qk_kv_i8_wht_fn: Function,
@@ -99,7 +107,9 @@ pub const Ops = struct {
             .module = module,
             .embed_norm = try module.function("tf_mg_embed_norm"),
             .rms_fn = try module.function("tf_mg_rms"),
+            .rms_q8_fn = try module.function("tf_mg_rms_q8"),
             .post_add = try module.function("tf_mg_post_add_rms"),
+            .post_add_q8 = try module.function("tf_mg_post_add_rms_q8"),
             .qk_fn = try module.function("tf_mg_qk"),
             .qk_kv_fn = try module.function("tf_mg_qk_kv"),
             .qk_kv_i8_wht_fn = try module.function("tf_mg_qk_kv_i8_wht"),
@@ -135,9 +145,19 @@ pub const Ops = struct {
         try go(o.rms_fn, s, .{ .x = @intCast(rows) }, threads, .{ x, w, out, @as(c_int, @intCast(n)), eps });
     }
 
+    /// Fused rmsnorm(x) * w + E4M3 quantization into (xq, xsc).
+    pub fn rmsQ8(o: *const Ops, s: Stream, x: u64, w: u64, xq: u64, xsc: u64, rows: usize, n: usize, eps: f32) !void {
+        try go(o.rms_q8_fn, s, .{ .x = @intCast(rows) }, threads, .{ x, w, xq, xsc, @as(c_int, @intCast(n)), eps });
+    }
+
     /// h += rmsnorm(o) * pw; x = rmsnorm(h) * nw.
     pub fn postAddRms(o: *const Ops, s: Stream, out: u64, h: u64, pw: u64, peps: f32, nw: u64, neps: f32, x: u64, rows: usize, n: usize) !void {
         try go(o.post_add, s, .{ .x = @intCast(rows) }, threads, .{ out, h, pw, peps, nw, neps, x, @as(c_int, @intCast(n)) });
+    }
+
+    /// Fused h += rmsnorm(o) * pw; (xq, xsc) = quant_e4m3(rmsnorm(h) * nw).
+    pub fn postAddRmsQ8(o: *const Ops, s: Stream, out: u64, h: u64, pw: u64, peps: f32, nw: u64, neps: f32, xq: u64, xsc: u64, rows: usize, n: usize) !void {
+        try go(o.post_add_q8, s, .{ .x = @intCast(rows) }, threads, .{ out, h, pw, peps, nw, neps, xq, xsc, @as(c_int, @intCast(n)) });
     }
 
     /// Per-head QK norms and RoPE where `inv` is set: the q rows into `q_out`, the k rows into `k_out` (may be `k`).

@@ -21,6 +21,8 @@ pub const Scratch = struct {
     k: u64,
     v: u64,
     act: u64,
+    xq: u64,
+    xsc: u64,
     part_o: u64,
     part_ml: u64,
     logits: u64,
@@ -65,6 +67,8 @@ pub const Scratch = struct {
             Take.f(&at, r * c.kv_width * 2),
             Take.f(&at, r * c.kv_width * 2),
             Take.f(&at, r * c.intermediate * 2),
+            Take.f(&at, round_rows * c.intermediate),
+            Take.f(&at, round_rows * @sizeOf(f32)),
             Take.f(&at, attn.partOBytes(units(window), 1)),
             Take.f(&at, attn.partMlBytes(units(window), 1)),
             Take.f(&at, round_rows * c.vocab * 2),
@@ -86,14 +90,16 @@ pub const Scratch = struct {
             s.k = b + offs[7];
             s.v = b + offs[8];
             s.act = b + offs[9];
-            s.part_o = b + offs[10];
-            s.part_ml = b + offs[11];
-            s.logits = b + offs[12];
-            s.ids = b + offs[13];
-            s.pos = b + offs[14];
-            s.slot = b + offs[15];
-            s.meta = b + offs[16];
-            s.groups = b + offs[17];
+            s.xq = b + offs[10];
+            s.xsc = b + offs[11];
+            s.part_o = b + offs[12];
+            s.part_ml = b + offs[13];
+            s.logits = b + offs[14];
+            s.ids = b + offs[15];
+            s.pos = b + offs[16];
+            s.slot = b + offs[17];
+            s.meta = b + offs[18];
+            s.groups = b + offs[19];
         }
         return at;
     }

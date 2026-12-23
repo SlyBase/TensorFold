@@ -28,6 +28,10 @@ extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_merge(MergeArgs a) 
 
 extern "C" __global__ __launch_bounds__(512) void tf_mg_attn_merge_wht(MergeArgs a) { merge<Exact, true>(a); }
 
+extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_merge128(MergeArgs a) { merge128<Exact, false>(a); }
+
+extern "C" __global__ __launch_bounds__(128) void tf_mg_attn_merge128_wht(MergeArgs a) { merge128<Exact, true>(a); }
+
 extern "C" __global__ __launch_bounds__(256) void tf_mg_kv_write_bf16(KvWriteArgs a) { kv_write<Exact>(a); }
 
 // FP8 (e4m3) KV with per-key scales.

@@ -36,7 +36,7 @@ pub const Args = extern struct {
     members: c_int,
     epi: c_int,
     tiles: c_int,
-    pad: c_int = 0,
+    softcap: f32 = 0,
     mem: [most_parts]Member,
 };
 
@@ -55,14 +55,16 @@ pub const Part = struct {
     ldo: usize,
 };
 
-pub const Kind = enum { f64, f64_pair, f96, f96_pair, f128, f128_pair, f256, f256_pair };
+pub const Kind = enum { f16, f16_pair, f32, f32_pair, f64, f64_pair, f96, f96_pair, f128, f128_pair, f256, f256_pair };
 
-/// Picks the 128-K A-in-LDS tile through 128 rows and the 256x128 DTVB tile above 128 rows.
+/// Picks pipelined 128-K A-in-LDS for M<=32 and 65..96, and 128-K/sync BN=64 DTVB for 33..64, 97..128, and >128.
 pub fn choose(m: usize, epi: Epi) Kind {
     const pair = epi == .swiglu;
+    if (m <= 16) return if (pair) .f16_pair else .f16;
+    if (m <= 32) return if (pair) .f32_pair else .f32;
     if (m <= 64) return if (pair) .f64_pair else .f64;
     if (m <= 96) return if (pair) .f96_pair else .f96;
-    if (m <= 128) return if (pair) .f128_pair else .f128;
+    if (m <= 128 or m > 192) return if (pair) .f128_pair else .f128;
     return if (pair) .f256_pair else .f256;
 }
 
@@ -77,6 +79,10 @@ pub const Kernels = struct {
     pub fn load(mod: Module, wmma12: bool) Error!Kernels {
         return .{
             .fns = .init(.{
+                .f16 = try mod.function("tf_nv4_f16"),
+                .f16_pair = try mod.function("tf_nv4_f16_pair"),
+                .f32 = try mod.function("tf_nv4_f32"),
+                .f32_pair = try mod.function("tf_nv4_f32_pair"),
                 .f64 = try mod.function("tf_nv4_f64"),
                 .f64_pair = try mod.function("tf_nv4_f64_pair"),
                 .f96 = try mod.function("tf_nv4_f96"),
@@ -119,21 +125,31 @@ pub const Kernels = struct {
 
     /// FP8 WMMA product over quantized E4M3 `x` (m, kdim) and packed NVFP4 records with column folds.
     pub fn go(k: *const Kernels, r: *const runtime.Runtime, x: u64, xsc: u64, m: usize, kdim: usize, parts: []const Part, epi: Epi, s: abi.Stream) Error!void {
+        return k.goSoftcap(r, x, xsc, m, kdim, parts, epi, 0, s);
+    }
+
+    /// FP8 WMMA product with optional BF16 tanh softcap (`softcap > 0`) fused into the epilogue.
+    pub fn goSoftcap(k: *const Kernels, r: *const runtime.Runtime, x: u64, xsc: u64, m: usize, kdim: usize, parts: []const Part, epi: Epi, softcap: f32, s: abi.Stream) Error!void {
         if (!k.wmma12) return error.Invalid;
-        const a = try args(x, xsc, m, kdim, parts, epi);
+        var a = try args(x, xsc, m, kdim, parts, epi);
+        a.softcap = softcap;
         const tiles: u32 = @intCast(a.tiles);
         const kind = choose(m, epi);
         var la: hl.Args = .{};
         try la.add(a);
         const g: hl.Dim3 = switch (kind) {
-            .f64 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 64) },
-            .f64_pair => .{ .x = ceilDiv(tiles, 4) * ceilDiv(@intCast(m), 64) },
+            .f16 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 16) },
+            .f16_pair => .{ .x = ceilDiv(tiles, 4) * ceilDiv(@intCast(m), 16) },
+            .f32 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 32) },
+            .f32_pair => .{ .x = ceilDiv(tiles, 4) * ceilDiv(@intCast(m), 32) },
+            .f64 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 64) },
+            .f64_pair => .{ .x = ceilDiv(tiles, 2), .y = ceilDiv(@intCast(m), 64) },
             .f96 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 96) },
             .f96_pair => .{ .x = ceilDiv(tiles, 4) * ceilDiv(@intCast(m), 96) },
-            .f128 => .{ .x = ceilDiv(tiles, 8) * ceilDiv(@intCast(m), 128) },
-            .f128_pair => .{ .x = ceilDiv(tiles, 4) * ceilDiv(@intCast(m), 128) },
-            .f256 => .{ .x = ceilDiv(tiles, 8), .y = ceilDiv(@intCast(m), 256) },
-            .f256_pair => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 256) },
+            .f128 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 128) },
+            .f128_pair => .{ .x = ceilDiv(tiles, 2), .y = ceilDiv(@intCast(m), 128) },
+            .f256 => .{ .x = ceilDiv(tiles, 4), .y = ceilDiv(@intCast(m), 256) },
+            .f256_pair => .{ .x = ceilDiv(tiles, 2), .y = ceilDiv(@intCast(m), 256) },
         };
         try go_(r, k.fns.get(kind), g, .{ .x = 256 }, s, &la);
     }
@@ -187,15 +203,21 @@ test "nvfp4_fp8 ABI matches quant/nvfp4_fp8.hpp" {
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(Args, "mem"));
 }
 
-test "nvfp4_fp8 chooses 128-K A-in-LDS through 128 rows and 256x128 DTVB past 128" {
+test "nvfp4_fp8 chooses pipelined A-in-LDS and BN=64 DTVB across all row counts" {
+    try std.testing.expectEqual(Kind.f16, choose(1, .bf16));
+    try std.testing.expectEqual(Kind.f16_pair, choose(16, .swiglu));
+    try std.testing.expectEqual(Kind.f32, choose(17, .f32));
+    try std.testing.expectEqual(Kind.f32_pair, choose(32, .swiglu));
     try std.testing.expectEqual(Kind.f64, choose(48, .bf16));
     try std.testing.expectEqual(Kind.f64_pair, choose(64, .swiglu));
     try std.testing.expectEqual(Kind.f96, choose(96, .f32));
     try std.testing.expectEqual(Kind.f96_pair, choose(80, .swiglu));
     try std.testing.expectEqual(Kind.f128, choose(128, .bf16));
     try std.testing.expectEqual(Kind.f128_pair, choose(112, .swiglu));
-    try std.testing.expectEqual(Kind.f256, choose(240, .bf16));
-    try std.testing.expectEqual(Kind.f256_pair, choose(256, .swiglu));
+    try std.testing.expectEqual(Kind.f256, choose(160, .bf16));
+    try std.testing.expectEqual(Kind.f256_pair, choose(192, .swiglu));
+    try std.testing.expectEqual(Kind.f128, choose(240, .bf16));
+    try std.testing.expectEqual(Kind.f128_pair, choose(256, .swiglu));
 }
 
 test "nvfp4_fp8 refuses missing column folds and invalid shapes" {

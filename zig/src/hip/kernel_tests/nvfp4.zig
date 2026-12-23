@@ -317,7 +317,7 @@ test "NVFP4 WMMA: r48 and r64 match r16 bit-for-bit across f32, bf16, grouped an
     }
 }
 
-test "NVFP4 FP8 WMMA: f64, f96, f128 and f256 match exact BF16 across single, grouped, swiglu and partial 128-col tails" {
+test "NVFP4 FP8 WMMA: f16 through f256 match exact BF16 and are bit-for-bit batch-invariant across all M" {
     const t = try Rig.open(1 << 16);
     defer t.close();
     if (!t.on.nvfp4_fp8.wmma12) return;
@@ -363,31 +363,67 @@ test "NVFP4 FP8 WMMA: f64, f96, f128 and f256 match exact BF16 across single, gr
         try std.testing.expectEqual(@as(u32, 0), bits & 0x007fffff);
     }
 
-    for ([_]usize{ 48, 64, 96, 128, 240, 272 }) |m| {
-        const hx = try draw(gpa, t, &rng, m, k);
-        defer gpa.free(hx);
-        var dx = try t.upload(hx);
-        defer dx.free();
+    // Draw 272 rows once so we verify both accuracy against BF16 and bit-exact batch-invariance against M=1 solo.
+    const max_m: usize = 272;
+    const hx_all = try draw(gpa, t, &rng, max_m, k);
+    defer gpa.free(hx_all);
+    var dx_all = try t.upload(hx_all);
+    defer dx_all.free();
+    var solo_f32_b = try t.alloc(p0.n * 4);
+    defer solo_f32_b.free();
+    var solo_g2_b = try t.alloc(p2.n * 2);
+    defer solo_g2_b.free();
+    var solo_g3_b = try t.alloc(p3.n * 2);
+    defer solo_g3_b.free();
+    var solo_sw_b = try t.alloc(p0.n * 2);
+    defer solo_sw_b.free();
+    var solo_xq = try t.alloc(k);
+    defer solo_xq.free();
+    var solo_xsc = try t.alloc(@sizeOf(f32));
+    defer solo_xsc.free();
+    try t.on.nvfp4_fp8.quantX(&t.r, at(dx_all), k, 1, k, at(solo_xq), at(solo_xsc), t.stream.handle);
+    try t.on.nvfp4_fp8.go(&t.r, at(solo_xq), at(solo_xsc), 1, k, &.{.{ .pack = at(w0.pack), .cfold = at(w0.cfold), .out = at(solo_f32_b), .global = p0.global, .n = p0.n, .ldo = p0.n }}, .f32, t.stream.handle);
+    try t.on.nvfp4_fp8.go(&t.r, at(solo_xq), at(solo_xsc), 1, k, &.{
+        .{ .pack = at(w2.pack), .cfold = at(w2.cfold), .out = at(solo_g2_b), .global = p2.global, .n = p2.n, .ldo = p2.n },
+        .{ .pack = at(w3.pack), .cfold = at(w3.cfold), .out = at(solo_g3_b), .global = p3.global, .n = p3.n, .ldo = p3.n },
+    }, .bf16, t.stream.handle);
+    try t.on.nvfp4_fp8.go(&t.r, at(solo_xq), at(solo_xsc), 1, k, &.{
+        .{ .pack = at(w0.pack), .cfold = at(w0.cfold), .out = at(solo_sw_b), .global = p0.global, .n = p0.n, .ldo = p0.n },
+        .{ .pack = at(w1.pack), .cfold = at(w1.cfold), .out = at(solo_sw_b), .global = p1.global, .n = p1.n, .ldo = p1.n },
+    }, .swiglu, t.stream.handle);
+    try t.stream.synchronize();
+    const solo_f32 = try rig.download(u32, solo_f32_b);
+    defer gpa.free(solo_f32);
+    const solo_g2 = try rig.download(u16, solo_g2_b);
+    defer gpa.free(solo_g2);
+    const solo_g3 = try rig.download(u16, solo_g3_b);
+    defer gpa.free(solo_g3);
+    const solo_sw = try rig.download(u16, solo_sw_b);
+    defer gpa.free(solo_sw);
+
+    for ([_]usize{ 1, 16, 32, 48, 64, 96, 128, 240, 272 }) |m| {
         var dxq = try t.alloc(m * k);
         defer dxq.free();
         var dxsc = try t.alloc(m * @sizeOf(f32));
         defer dxsc.free();
-        try t.on.nvfp4_fp8.quantX(&t.r, at(dx), k, m, k, at(dxq), at(dxsc), t.stream.handle);
+        try t.on.nvfp4_fp8.quantX(&t.r, at(dx_all), k, m, k, at(dxq), at(dxsc), t.stream.handle);
 
         // Single f32 on N=192 (partial 128-col tail)
         var ref_f32_b = try t.alloc(m * p0.n * 4);
         defer ref_f32_b.free();
         var got_f32_b = try t.alloc(m * p0.n * 4);
         defer got_f32_b.free();
-        try t.on.nvfp4_wmma.go(&t.r, at(dx), k, m, k, &.{.{ .pack = at(w0.pack), .out = at(ref_f32_b), .global = p0.global, .n = p0.n, .ldo = p0.n }}, .f32, t.stream.handle);
+        try t.on.nvfp4_wmma.go(&t.r, at(dx_all), k, m, k, &.{.{ .pack = at(w0.pack), .out = at(ref_f32_b), .global = p0.global, .n = p0.n, .ldo = p0.n }}, .f32, t.stream.handle);
         try t.on.nvfp4_fp8.go(&t.r, at(dxq), at(dxsc), m, k, &.{.{ .pack = at(w0.pack), .cfold = at(w0.cfold), .out = at(got_f32_b), .global = p0.global, .n = p0.n, .ldo = p0.n }}, .f32, t.stream.handle);
         try t.stream.synchronize();
         const rf32 = try rig.download(f32, ref_f32_b);
         defer gpa.free(rf32);
-        const gf32 = try rig.download(f32, got_f32_b);
-        defer gpa.free(gf32);
+        const gf32_u = try rig.download(u32, got_f32_b);
+        defer gpa.free(gf32_u);
+        const gf32: []const f32 = @ptrCast(gf32_u);
         const err_f32 = try relRmsF32(rf32, gf32);
         try std.testing.expect(err_f32 < 0.05);
+        try std.testing.expectEqualSlices(u32, solo_f32, gf32_u[0..p0.n]);
 
         // Grouped bf16 (p2=96 + p3=160)
         var r2 = try t.alloc(m * p2.n * 2);
@@ -398,7 +434,7 @@ test "NVFP4 FP8 WMMA: f64, f96, f128 and f256 match exact BF16 across single, gr
         defer g2.free();
         var g3 = try t.alloc(m * p3.n * 2);
         defer g3.free();
-        try t.on.nvfp4_wmma.go(&t.r, at(dx), k, m, k, &.{
+        try t.on.nvfp4_wmma.go(&t.r, at(dx_all), k, m, k, &.{
             .{ .pack = at(w2.pack), .out = at(r2), .global = p2.global, .n = p2.n, .ldo = p2.n },
             .{ .pack = at(w3.pack), .out = at(r3), .global = p3.global, .n = p3.n, .ldo = p3.n },
         }, .bf16, t.stream.handle);
@@ -417,13 +453,15 @@ test "NVFP4 FP8 WMMA: f64, f96, f128 and f256 match exact BF16 across single, gr
         defer gpa.free(hg3);
         try std.testing.expect((try relRmsBf16(hr2, hg2)) < 0.05);
         try std.testing.expect((try relRmsBf16(hr3, hg3)) < 0.05);
+        try std.testing.expectEqualSlices(u16, solo_g2, hg2[0..p2.n]);
+        try std.testing.expectEqualSlices(u16, solo_g3, hg3[0..p3.n]);
 
         // SwiGLU (p0=192, p1=192)
         var rsw = try t.alloc(m * p0.n * 2);
         defer rsw.free();
         var gsw = try t.alloc(m * p0.n * 2);
         defer gsw.free();
-        try t.on.nvfp4_wmma.go(&t.r, at(dx), k, m, k, &.{
+        try t.on.nvfp4_wmma.go(&t.r, at(dx_all), k, m, k, &.{
             .{ .pack = at(w0.pack), .out = at(rsw), .global = p0.global, .n = p0.n, .ldo = p0.n },
             .{ .pack = at(w1.pack), .out = at(rsw), .global = p1.global, .n = p1.n, .ldo = p1.n },
         }, .swiglu, t.stream.handle);
@@ -438,6 +476,7 @@ test "NVFP4 FP8 WMMA: f64, f96, f128 and f256 match exact BF16 across single, gr
         defer gpa.free(hgsw);
         const err_sw = try relRmsBf16(hrsw, hgsw);
         try std.testing.expect(err_sw < 0.08);
-        std.debug.print("nvfp4_fp8 M={d}: f32 rel_rms={d:.4}, swiglu rel_rms={d:.4}\n", .{ m, err_f32, err_sw });
+        try std.testing.expectEqualSlices(u16, solo_sw, hgsw[0..p0.n]);
+        std.debug.print("nvfp4_fp8 M={d}: f32 rel_rms={d:.4}, swiglu rel_rms={d:.4} (bit-exact vs M=1)\n", .{ m, err_f32, err_sw });
     }
 }

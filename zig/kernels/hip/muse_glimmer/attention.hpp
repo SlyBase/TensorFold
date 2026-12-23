@@ -474,6 +474,60 @@ __device__ __forceinline__ void merge(const MergeArgs& a) {
     a.out[static_cast<long long>(row) * a.o_ld + h * kD + d] = static_cast<__bf16>(v);
 }
 
+// grid (32 heads, rows), 128 threads (a d each): same 4-group reduction order as merge, 4x fewer waves and 0 LDS/syncs without WHT.
+template <class F, bool WHT = false>
+__device__ __forceinline__ void merge128(const MergeArgs& a) {
+    const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;
+    const int P = a.meta[row].pos;
+    const int n = row_chunks(P, a.window) - (F::merge_drop_last ? 1 : 0);
+    const long long slot = (static_cast<long long>(row) * kHeads + h) * a.max_chunks;
+    float v = 0.f;
+    if (n == 1 && a.part_ml[slot * 2] > -INFINITY) {
+        v = a.part_o[slot * kD + d] / a.part_ml[slot * 2 + 1];
+    } else {
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
+        for (int j = 0; j < n; j += 4) m0 = fmaxf(m0, a.part_ml[(slot + j) * 2]);
+        for (int j = 1; j < n; j += 4) m1 = fmaxf(m1, a.part_ml[(slot + j) * 2]);
+        for (int j = 2; j < n; j += 4) m2 = fmaxf(m2, a.part_ml[(slot + j) * 2]);
+        for (int j = 3; j < n; j += 4) m3 = fmaxf(m3, a.part_ml[(slot + j) * 2]);
+        const float M = fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
+        float L[4] = {0.f, 0.f, 0.f, 0.f}, O[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int gq = 0; gq < 4; ++gq) {
+            for (int j = gq; j < n; j += 4) {
+                const float e = __builtin_amdgcn_exp2f(a.part_ml[(slot + j) * 2] - M);
+                L[gq] = fmaf(a.part_ml[(slot + j) * 2 + 1], e, L[gq]);
+                O[gq] = fmaf(a.part_o[(slot + j) * kD + d], e, O[gq]);
+            }
+        }
+        v = (((O[0] + O[1]) + O[2]) + O[3]) / (((L[0] + L[1]) + L[2]) + L[3]);
+    }
+    if constexpr (WHT) {
+        __shared__ float so[kD];
+#pragma unroll
+        for (int step = 1; step < 32; step <<= 1) {
+            const float y = __shfl_xor(v, step, 32);
+            v = (d & step) ? (y - v) : (v + y);
+        }
+        so[d] = v;
+        __syncthreads();
+        {
+            const float y = so[d ^ 32];
+            v = (d & 32) ? (y - v) : (v + y);
+        }
+        __syncthreads();
+        so[d] = v;
+        __syncthreads();
+        {
+            const float y = so[d ^ 64];
+            v = (d & 64) ? (y - v) : (v + y);
+        }
+        v *= 0.08838834764831844f;
+    }
+    if (a.gate) v *= 1.f / (1.f + __expf(-static_cast<float>(a.gate[static_cast<long long>(row) * a.g_ld + h * kD + d])));
+    a.out[static_cast<long long>(row) * a.o_ld + h * kD + d] = static_cast<__bf16>(v);
+}
+
 // grid ceil(rows * 32 / 256), 256 threads: a thread a (row, KV head, 8-dim piece) into its pages' fragment order.
 template <class F>
 __device__ __forceinline__ void kv_write(const KvWriteArgs& a) {

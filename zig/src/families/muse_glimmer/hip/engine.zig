@@ -129,7 +129,7 @@ pub const Engine = struct {
         errdefer e.pre_mod.unload();
         e.pre = try pre.Kernels.load(e.pre_mod, hip.kernels.arch);
         if (!e.pre.gfx12) return error.MuseGlimmerHipNeedsGfx12;
-        e.w = try wts.load(a, io, &e.driver, dir, &e.launcher.nvfp4_wmma, e.stream);
+        e.w = try wts.load(a, io, &e.driver, dir, &e.launcher.nvfp4_wmma, &e.launcher.nvfp4_fp8, e.stream);
         errdefer e.w.deinit();
         e.arena = try hip.Arena.init(&e.driver, 8 << 20);
         errdefer e.arena.deinit();
@@ -220,19 +220,27 @@ pub const Engine = struct {
         return .{ .l = &e.launcher, .bf16 = true, .stream = e.stream.handle, .arena = &e.arena };
     }
 
-    /// out = x times the records in one launch: prompt rows by the GEMM at any count (cuts keep bits), others the GEMV.
-    fn project(e: *Engine, x: u64, parts: []const hip.nvfp4_wmma.Part, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi, gemm: bool) !void {
-        if (!gemm) return e.launcher.nvfp4_wmma.go(&e.driver, x, k, rows, k, parts, epi, e.stream.handle);
-        const a = try gemmArgs(x, parts, k, rows, epi);
+    /// out = x times the records: prompt rows by BF16 GEMM, decode/verify rows by batch-invariant FP8 WMMA.
+    fn project(e: *Engine, x: u64, ps: []const ops.Proj, outs: []const u64, k: usize, rows: usize, epi: hip.nvfp4_wmma.Epi, gemm: bool, prequant: bool) !void {
+        if (!gemm) {
+            var fp: [hip.nvfp4_fp8.most_parts]hip.nvfp4_fp8.Part = undefined;
+            for (ps, outs, 0..) |p, o, i| fp[i] = p.partFp8(o);
+            if (!prequant) try e.launcher.nvfp4_fp8.quantX(&e.driver, x, k, rows, k, e.scratch.xq, e.scratch.xsc, e.stream.handle);
+            return e.launcher.nvfp4_fp8.go(&e.driver, e.scratch.xq, e.scratch.xsc, rows, k, fp[0..ps.len], epi, e.stream.handle);
+        }
+        var wp: [hip.nvfp4_wmma.most_parts]hip.nvfp4_wmma.Part = undefined;
+        for (ps, outs, 0..) |p, o, i| wp[i] = p.part(o);
+        const a = try gemmArgs(x, wp[0..ps.len], k, rows, epi);
         if (epi == .swiglu) return e.pre.swiglu(&e.driver, a, e.stream.handle);
         try e.pre.gemm(&e.driver, a, e.stream.handle);
     }
 
-    /// o = x . p then h += rms(o)*pw, x = rms(h)*nw (unfused r16/DTVB1 + postAddRms beats atomic tail on gfx12).
+    /// o = x . p then h += rms(o)*pw; decode/verify fuses next-sublayer E4M3 quantization into (xq, xsc).
     fn projectAdd(e: *Engine, x: u64, p: ops.Proj, k: usize, rows: usize, pw: u64, nw: u64, gemm: bool) !void {
         const d = e.scratch;
         const cfg = &e.w.config;
-        try e.project(x, &.{p.part(d.o)}, k, rows, .bf16, gemm);
+        try e.project(x, &.{p}, &.{d.o}, k, rows, .bf16, gemm, false);
+        if (!gemm) return e.ops.postAddRmsQ8(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.xq, d.xsc, rows, c.hidden);
         try e.ops.postAddRms(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, rows, c.hidden);
     }
 
@@ -411,14 +419,18 @@ pub const Engine = struct {
             };
             at += seg.tokens.len;
         }
-        try e.ops.rms(s, d.h, e.w.layers[0].input_norm, d.x, rows, hidden, cfg.rms_norm_eps);
+        if (prompt) {
+            try e.ops.rms(s, d.h, e.w.layers[0].input_norm, d.x, rows, hidden, cfg.rms_norm_eps);
+        } else {
+            try e.ops.rmsQ8(s, d.h, e.w.layers[0].input_norm, d.xq, d.xsc, rows, hidden, cfg.rms_norm_eps);
+        }
         for (e.w.layers, 0..) |l, li| {
-            try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16, prompt);
+            try e.project(d.x, &.{ l.q, l.k, l.v, l.gate }, &.{ d.q, d.k, d.v, d.g }, hidden, rows, .bf16, prompt, !prompt);
             const inv = if (l.sliding) e.w.inv else 0;
             try e.qkKv(li, inv, rows, if (use_wide) segments[0].slot else null);
             try e.attend(li, segments, rows, prompt, use_wide);
             try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt);
-            try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, prompt);
+            try e.project(d.x, &.{ l.mlp_gate, l.mlp_up }, &.{ d.act, d.act }, hidden, rows, .swiglu, prompt, !prompt);
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
             try e.projectAdd(d.act, l.mlp_down, c.intermediate, rows, l.post_ffn_norm, next, prompt);
             if (e.taps) |t| if (std.mem.indexOfScalar(u32, t.layers, @intCast(li)) != null) {
@@ -430,8 +442,14 @@ pub const Engine = struct {
             };
         }
         if (heads == 0) return;
+        const head_part = [_]hip.nvfp4_fp8.Part{e.w.head.partFp8(d.logits)};
+        if (!prompt) {
+            const off = rows - heads;
+            try e.launcher.nvfp4_fp8.goSoftcap(&e.driver, d.xq + off * hidden, d.xsc + off * 4, heads, hidden, &head_part, .bf16, cfg.final_logit_softcapping, s.handle);
+            return;
+        }
         var hx = d.x + (rows - heads) * hidden * 2;
-        if (prompt and segments.len > 1) {
+        if (segments.len > 1) {
             var end: usize = 0;
             for (segments, 0..) |seg, i| {
                 end += seg.tokens.len;
@@ -439,9 +457,8 @@ pub const Engine = struct {
             }
             hx = d.h;
         }
-        // vocab (202048) is not a multiple of mg_prefill's 256-col tile; exact WMMA serves every head count
-        try e.project(hx, &.{e.w.head.part(d.logits)}, hidden, heads, .bf16, false);
-        try e.ops.softcap(s, d.logits, heads * c.vocab, cfg.final_logit_softcapping);
+        try e.launcher.nvfp4_fp8.quantX(&e.driver, hx, hidden, heads, hidden, d.xq, d.xsc, s.handle);
+        try e.launcher.nvfp4_fp8.goSoftcap(&e.driver, d.xq, d.xsc, heads, hidden, &head_part, .bf16, cfg.final_logit_softcapping, s.handle);
     }
 
     /// Decoder forward over segments: K/V written; logits [heads, vocab] of the last rows (or one per prompt seg).

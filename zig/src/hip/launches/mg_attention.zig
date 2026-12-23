@@ -136,6 +136,8 @@ pub const Kernels = struct {
     verify: Function,
     merge: Function,
     merge_wht: Function,
+    merge128: Function,
+    merge128_wht: Function,
     kv_write: Function,
     prefill8: Function,
     decode8: Function,
@@ -154,6 +156,8 @@ pub const Kernels = struct {
             .verify = try m.function("tf_mg_attn_verify_bf16"),
             .merge = try m.function("tf_mg_attn_merge"),
             .merge_wht = try m.function("tf_mg_attn_merge_wht"),
+            .merge128 = try m.function("tf_mg_attn_merge128"),
+            .merge128_wht = try m.function("tf_mg_attn_merge128_wht"),
             .kv_write = try m.function("tf_mg_kv_write_bf16"),
             .prefill8 = try m.function("tf_mg_attn_prefill_fp8"),
             .decode8 = try m.function("tf_mg_attn_decode_fp8"),
@@ -463,15 +467,19 @@ pub fn merge(l: *const Launcher, r: Rows, m: Merge, s: S) Error!void {
     try mergeWith(l, l.mg_attention.merge, r, m, s);
 }
 
-/// `merge` for `cache`: applies inverse WHT-128 before gating when `cache == .i8_wht`.
+/// `merge` for `cache`: applies inverse WHT-128 before gating when `cache == .i8_wht` (128-thread bit-exact kernel).
 pub fn mergeFor(l: *const Launcher, cache: Cache, r: Rows, m: Merge, s: S) Error!void {
     if (!l.mg_attention.served) return invalid("mg_attention merge");
-    const f = if (cache == .i8_wht) l.mg_attention.merge_wht else l.mg_attention.merge;
-    try mergeWith(l, f, r, m, s);
+    const f = if (cache == .i8_wht) l.mg_attention.merge128_wht else l.mg_attention.merge128;
+    try mergeWithBlock(l, f, 128, r, m, s);
 }
 
-/// `merge` on another kernel of the same ABI.
+/// `merge` on another kernel of the same ABI (512-thread contract kernels).
 pub fn mergeWith(l: *const Launcher, f: Function, r: Rows, m: Merge, s: S) Error!void {
+    try mergeWithBlock(l, f, 512, r, m, s);
+}
+
+fn mergeWithBlock(l: *const Launcher, f: Function, blk: u32, r: Rows, m: Merge, s: S) Error!void {
     if (r.rows == 0 or r.rows > 65535 or r.max_chunks == 0 or r.max_chunks > std.math.maxInt(c_int)) return invalid("mg_attention merge");
     if (!aligned(r.part_o, 32) or !aligned(r.part_ml, 8) or !aligned(r.meta, 8) or r.window > std.math.maxInt(c_int)) return invalid("mg_attention merge");
     if (!rowsOk(m.out, m.o_ld, q_width) or (m.gate != 0 and !rowsOk(m.gate, m.g_ld, q_width))) return invalid("mg_attention merge");
@@ -487,7 +495,7 @@ pub fn mergeWith(l: *const Launcher, f: Function, r: Rows, m: Merge, s: S) Error
         .window = @intCast(r.window),
         .max_chunks = @intCast(r.max_chunks),
     });
-    try l.go(f, dim(heads, r.rows, 1), dim(512, 1, 1), 0, s, &a);
+    try l.go(f, dim(heads, r.rows, 1), dim(blk, 1, 1), 0, s, &a);
 }
 
 /// New rows' keys and values [rows][ld] bf16 into their pages (FP8: e4m3 at absmax / 448 a key and KV head, RNE).

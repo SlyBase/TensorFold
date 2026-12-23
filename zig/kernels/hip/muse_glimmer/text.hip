@@ -46,6 +46,30 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
     return t;
 }
 
+// The block's max |v| (256 threads, wave32), returned to every thread.
+__device__ __forceinline__ float block_amax256(float v, float* red) {
+    float m = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    __syncthreads();
+    if (lane == 0) red[wave] = m;
+    __syncthreads();
+    float t = 0.f;
+#pragma unroll
+    for (int w = 0; w < kThreads / 32; ++w) t = fmaxf(t, red[w]);
+    return t;
+}
+
+__device__ __forceinline__ uint8_t f32_to_e4m3(float v) {
+#if TF_DEVICE_WMMA_GFX12
+    return static_cast<uint8_t>(__builtin_amdgcn_cvt_pk_fp8_f32(v, 0.f, 0, false) & 0xffu);
+#else
+    (void)v;
+    return 0;
+#endif
+}
+
 }  // namespace
 
 // The embedding row of each id, dequantized (level x E4M3 scale x global) and rounded, then a weight-less RMSNorm.
@@ -82,11 +106,56 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_rms(const B* x, con
     for (int i = threadIdx.x; i < n; i += kThreads) yr[i] = B(float(xr[i]) * inv * (w ? w[i] : 1.f));
 }
 
+// Fused tf_mg_rms + E4M3 quantization (xq, xsc), bit-identical to tf_mg_rms followed by tf_nv4_quant_x.
+extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_rms_q8(const B* x, const float* w, uint8_t* xq, float* xsc,
+                                                                    int n, float eps) {
+    __shared__ float red[kThreads / 32];
+    const long long row = blockIdx.x;
+    const B* xr = x + row * n;
+    uint8_t* qr = xq + row * n;
+    if (n == kHidden) {
+        constexpr int P = kHidden / kThreads;
+        float xv[P];
+        float sq = 0.f;
+#pragma unroll
+        for (int j = 0; j < P; ++j) {
+            xv[j] = float(xr[threadIdx.x + j * kThreads]);
+            sq += xv[j] * xv[j];
+        }
+        const float inv = rsqrtf(block_sum(sq, red) / static_cast<float>(n) + eps);
+        float amax = 0.f;
+#pragma unroll
+        for (int j = 0; j < P; ++j) {
+            const int i = threadIdx.x + j * kThreads;
+            xv[j] = float(B(xv[j] * inv * (w ? w[i] : 1.f)));
+            amax = fmaxf(amax, fabsf(xv[j]));
+        }
+        const float m = block_amax256(amax, red);
+        const float s = m > 0.f ? m / 448.f : 1.f;
+        const float inv_s = 1.f / s;
+        if (threadIdx.x == 0) xsc[row] = s;
+#pragma unroll
+        for (int j = 0; j < P; ++j) qr[threadIdx.x + j * kThreads] = f32_to_e4m3(xv[j] * inv_s);
+        return;
+    }
+    float sq = 0.f;
+    for (int i = threadIdx.x; i < n; i += kThreads) sq += float(xr[i]) * float(xr[i]);
+    const float inv = rsqrtf(block_sum(sq, red) / static_cast<float>(n) + eps);
+    float amax = 0.f;
+    for (int i = threadIdx.x; i < n; i += kThreads) amax = fmaxf(amax, fabsf(float(B(float(xr[i]) * inv * (w ? w[i] : 1.f)))));
+    const float m = block_amax256(amax, red);
+    const float s = m > 0.f ? m / 448.f : 1.f;
+    const float inv_s = 1.f / s;
+    if (threadIdx.x == 0) xsc[row] = s;
+    for (int i = threadIdx.x; i < n; i += kThreads) qr[i] = f32_to_e4m3(float(B(float(xr[i]) * inv * (w ? w[i] : 1.f))) * inv_s);
+}
+
 // The tail below for rows of kThreads * P: the row stays in registers, one round of loads, the looped sums' order.
-template <int P>
+template <int P, bool Q8 = false>
 __device__ __forceinline__ void post_add_held(const B* o, B* h, const float* pw, float peps, const float* nw,
-                                              float neps, B* x, long long base, float* red) {
+                                              float neps, B* x, uint8_t* xq, float* xsc, long long row, float* red) {
     constexpr int n = kThreads * P;
+    const long long base = row * n;
     float ov[P], hv[P], pv[P], nv[P];
 #pragma unroll
     for (int j = 0; j < P; ++j) {
@@ -110,31 +179,70 @@ __device__ __forceinline__ void post_add_held(const B* o, B* h, const float* pw,
         sq2 += v * v;
     }
     const float inv2 = rsqrtf(block_sum(sq2, red) / static_cast<float>(n) + neps);
+    if constexpr (Q8) {
+        float amax = 0.f;
 #pragma unroll
-    for (int j = 0; j < P; ++j) x[base + threadIdx.x + j * kThreads] = B(hv[j] * inv2 * nv[j]);
+        for (int j = 0; j < P; ++j) {
+            ov[j] = float(B(hv[j] * inv2 * nv[j]));
+            amax = fmaxf(amax, fabsf(ov[j]));
+        }
+        const float m = block_amax256(amax, red);
+        const float s = m > 0.f ? m / 448.f : 1.f;
+        const float inv_s = 1.f / s;
+        if (threadIdx.x == 0) xsc[row] = s;
+#pragma unroll
+        for (int j = 0; j < P; ++j) xq[base + threadIdx.x + j * kThreads] = f32_to_e4m3(ov[j] * inv_s);
+    } else {
+#pragma unroll
+        for (int j = 0; j < P; ++j) x[base + threadIdx.x + j * kThreads] = B(hv[j] * inv2 * nv[j]);
+    }
 }
 
 // A sublayer's tail: r = rms(o) * pw (peps), h += r rounded, x = rms(h) * nw (neps) for the next sublayer or the head.
 extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms(const B* o, B* h, const float* pw, float peps,
                                                                           const float* nw, float neps, B* x, int n) {
     __shared__ float red[kThreads / 32];
-    const long long base = static_cast<long long>(blockIdx.x) * n;
-    if (n == kHidden) return post_add_held<kHidden / kThreads>(o, h, pw, peps, nw, neps, x, base, red);
+    const long long row = blockIdx.x;
+    if (n == kHidden) return post_add_held<kHidden / kThreads, false>(o, h, pw, peps, nw, neps, x, nullptr, nullptr, row, red);
+    const long long base = row * n;
     float sq = 0.f;
-    for (int i = threadIdx.x; i < n; i += kThreads) {
-        const float v = float(o[base + i]);
-        sq += v * v;
-    }
+    for (int i = threadIdx.x; i < n; i += kThreads) sq += float(o[base + i]) * float(o[base + i]);
     const float inv = rsqrtf(block_sum(sq, red) / static_cast<float>(n) + peps);
     float sq2 = 0.f;
     for (int i = threadIdx.x; i < n; i += kThreads) {
-        const float r = float(B(float(o[base + i]) * inv * pw[i]));
-        const float v = float(B(float(h[base + i]) + r));
+        const float v = float(B(float(h[base + i]) + float(B(float(o[base + i]) * inv * pw[i]))));
         h[base + i] = B(v);
         sq2 += v * v;
     }
     const float inv2 = rsqrtf(block_sum(sq2, red) / static_cast<float>(n) + neps);
     for (int i = threadIdx.x; i < n; i += kThreads) x[base + i] = B(float(h[base + i]) * inv2 * nw[i]);
+}
+
+// Fused tf_mg_post_add_rms + E4M3 quantization (xq, xsc), bit-identical to post_add_rms followed by quant_x.
+extern "C" __global__ void __launch_bounds__(kThreads) tf_mg_post_add_rms_q8(const B* o, B* h, const float* pw,
+                                                                             float peps, const float* nw, float neps,
+                                                                             uint8_t* xq, float* xsc, int n) {
+    __shared__ float red[kThreads / 32];
+    const long long row = blockIdx.x;
+    if (n == kHidden) return post_add_held<kHidden / kThreads, true>(o, h, pw, peps, nw, neps, nullptr, xq, xsc, row, red);
+    const long long base = row * n;
+    float sq = 0.f;
+    for (int i = threadIdx.x; i < n; i += kThreads) sq += float(o[base + i]) * float(o[base + i]);
+    const float inv = rsqrtf(block_sum(sq, red) / static_cast<float>(n) + peps);
+    float sq2 = 0.f;
+    for (int i = threadIdx.x; i < n; i += kThreads) {
+        const float v = float(B(float(h[base + i]) + float(B(float(o[base + i]) * inv * pw[i]))));
+        h[base + i] = B(v);
+        sq2 += v * v;
+    }
+    const float inv2 = rsqrtf(block_sum(sq2, red) / static_cast<float>(n) + neps);
+    float amax = 0.f;
+    for (int i = threadIdx.x; i < n; i += kThreads) amax = fmaxf(amax, fabsf(float(B(float(h[base + i]) * inv2 * nw[i]))));
+    const float m = block_amax256(amax, red);
+    const float s = m > 0.f ? m / 448.f : 1.f;
+    const float inv_s = 1.f / s;
+    if (threadIdx.x == 0) xsc[row] = s;
+    for (int i = threadIdx.x; i < n; i += kThreads) xq[base + i] = f32_to_e4m3(float(B(float(h[base + i]) * inv2 * nw[i])) * inv_s);
 }
 
 // o or down with tf_mg_post_add_rms inside: after a ticket each, the last min(rows, grid) run the tail once all stored.
@@ -169,8 +277,7 @@ struct SandwichTail {
         __threadfence();
         const B* o = static_cast<const B*>(a.mem[0].out);
         for (int r = mine; r < a.m; r += tails)
-            post_add_held<kHidden / kThreads>(o, t.h, t.pw, t.peps, t.nw, t.neps, t.x, static_cast<long long>(r) * kHidden,
-                                              red);
+            post_add_held<kHidden / kThreads, false>(o, t.h, t.pw, t.peps, t.nw, t.neps, t.x, nullptr, nullptr, r, red);
         __syncthreads();
         if (threadIdx.x == 0 && atomicAdd(t.ticket + 1, 1u) == static_cast<unsigned>(tails - 1)) {
             t.ticket[0] = 0;
