@@ -11,6 +11,8 @@ pub const edge_weight: f64 = 0.6;
 pub const scale: f64 = 1.5;
 /// A sampled stream's candidates carry the draw's own Gumbel noise at this weight (the 27B engine's draft_tree).
 pub const noise_weight: f64 = 0.7;
+/// TF_DRAFT_NOISE_WEIGHT (0..2): the effective weight above, read once (the hot path must not getenv per candidate).
+var noise_weight_env: ?f64 = null;
 const default_nodes = 15;
 /// Candidates a row at most (the arrays the walker sizes by it).
 pub const lp_top = 20;
@@ -77,7 +79,14 @@ fn wide(h: anytype) f32 {
 fn drawn(c: Candidates, r: usize, token: u32, logit: f64) f64 {
     const s = c.sampling orelse return logit;
     const u = @min(gpu_rule.uniform24(s.seed, @intCast(c.position + r), token), @as(f32, @bitCast(@as(u32, 0x3F7FFFFF))));
-    return logit / @max(s.temperature, 1e-6) + noise_weight * -@log(-@log(@as(f64, u)));
+    return logit / @max(s.temperature, 1e-6) + noiseWeight() * -@log(-@log(@as(f64, u)));
+}
+
+/// A sampled stream's noise weight: the default, or TF_DRAFT_NOISE_WEIGHT's finite 0..2 setting (one read,
+/// malformed text keeps the default).
+pub fn noiseWeight() f64 {
+    if (noise_weight_env == null) noise_weight_env = platform.environment.read(f64, "TF_DRAFT_NOISE_WEIGHT", noise_weight) catch noise_weight;
+    return noise_weight_env.?;
 }
 
 /// A tree's nodes at most under `most_window` rows: 0 for chains and lane trees (`no_trees`, TF_DRAFT_NODES=0).
@@ -521,4 +530,17 @@ test "rows apart walk as their words do: a chain, the planner's lanes and a grow
         try std.testing.expect(capture.len > n);
         try expectGrowTrace(64, b, 6, 2, 6, &capture);
     }
+}
+
+test "noise weight: TF_DRAFT_NOISE_WEIGHT reads 0 to 2, and a value past it or no number is a refusal" {
+    const env = platform.environment;
+    try std.testing.expectEqual(@as(f64, 0), try env.value(f64, "TF_DRAFT_NOISE_WEIGHT", "0", noise_weight));
+    try std.testing.expectEqual(@as(f64, 0.7), try env.value(f64, "TF_DRAFT_NOISE_WEIGHT", "0.7", noise_weight));
+    try std.testing.expectEqual(@as(f64, 2), try env.value(f64, "TF_DRAFT_NOISE_WEIGHT", "2", noise_weight));
+    try std.testing.expectEqual(noise_weight, try env.value(f64, "TF_DRAFT_NOISE_WEIGHT", null, noise_weight));
+    try std.testing.expectEqual(noise_weight, try env.value(f64, "TF_DRAFT_NOISE_WEIGHT", "  ", noise_weight));
+    try std.testing.expectError(error.InvalidEnvironment, env.value(f64, "TF_DRAFT_NOISE_WEIGHT", "2.5", noise_weight));
+    try std.testing.expectError(error.InvalidEnvironment, env.value(f64, "TF_DRAFT_NOISE_WEIGHT", "-0.1", noise_weight));
+    try std.testing.expectError(error.InvalidEnvironment, env.value(f64, "TF_DRAFT_NOISE_WEIGHT", "noise", noise_weight));
+    try std.testing.expectError(error.InvalidEnvironment, env.value(f64, "TF_DRAFT_NOISE_WEIGHT", "nan", noise_weight));
 }

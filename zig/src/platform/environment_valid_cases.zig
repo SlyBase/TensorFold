@@ -215,6 +215,8 @@ pub const valid = [_]Case{
     .{ .name = "TF_DSPINE_WINDOW", .raw = "4096", .n = 4096 },
     .{ .name = "TF_DRAFT_NODES", .raw = "0", .n = 0 },
     .{ .name = "TF_DRAFT_NODES", .raw = "64", .n = 64 },
+    .{ .name = "TF_DRAFT_NOISE_WEIGHT", .raw = "0.7", .n = @bitCast(@as(f64, 0.7)) },
+    .{ .name = "TF_DRAFT_NOISE_WEIGHT", .raw = "2", .n = @bitCast(@as(f64, 2)) },
     .{ .name = "TF_QMMF_HALF_BELOW", .raw = "0", .n = 0 },
     .{ .name = "TF_DENSE_DECODE_GRAPH", .raw = "0", .n = 0 },
     .{ .name = "TF_DENSE_DECODE_GRAPH", .raw = "1", .n = 1 },
