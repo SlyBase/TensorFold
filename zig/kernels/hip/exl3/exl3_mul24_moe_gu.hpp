@@ -32,17 +32,29 @@ __device__ __forceinline__ void m24_moe_256x256_bk64(
         rx = *gl(reinterpret_cast<const u32x4*>(x_base + xoff));
         const uint32_t* w0 = uniform_ptr(t_w + static_cast<long long>(2 * k32) * stride_k);
         const uint32_t* w1 = uniform_ptr(w0 + stride_k);
-        we0 = __builtin_nontemporal_load(gl(w0 + static_cast<uint32_t>(lane)));
-        wo0 = __builtin_nontemporal_load(gl(w1 + static_cast<uint32_t>(lane)));
-        if constexpr (K2 == 12) {
-            we1 = __builtin_nontemporal_load(gl(w0 + lhi_off));
-            wo1 = __builtin_nontemporal_load(gl(w1 + lhi_off));
+        if constexpr (K2 == 6) {
+            we0 = (lane < TW) ? __builtin_nontemporal_load(gl(w0 + static_cast<uint32_t>(lane))) : 0u;
+            wo0 = (lane < TW) ? __builtin_nontemporal_load(gl(w1 + static_cast<uint32_t>(lane))) : 0u;
+        } else {
+            we0 = __builtin_nontemporal_load(gl(w0 + static_cast<uint32_t>(lane)));
+            wo0 = __builtin_nontemporal_load(gl(w1 + static_cast<uint32_t>(lane)));
+            if constexpr (K2 == 12) {
+                we1 = __builtin_nontemporal_load(gl(w0 + lhi_off));
+                wo1 = __builtin_nontemporal_load(gl(w1 + lhi_off));
+            }
         }
     };
     auto stash32 = [&](int buf, int s) {
         *reinterpret_cast<u32x2*>(km.xs[buf][s] + i8c_a_off(a_row, 0) + a_half * 8) = u32x2{rx[0], rx[1]};
         *reinterpret_cast<u32x2*>(km.xs[buf][s] + i8c_a_off(a_row, 1) + a_half * 8) = u32x2{rx[2], rx[3]};
-        if constexpr (K2 == 8) {
+        if constexpr (K2 == 6) {
+            const i32x2 b0 = decode_mul24_i8_k6_words(we0, lane);
+            const i32x2 b1 = decode_mul24_i8_k6_words(wo0, lane);
+            *reinterpret_cast<u32x4*>(km.ws[buf][s][w_nb_sel] + (w_tile * 32 + lane) * 4) = u32x4{
+                static_cast<uint32_t>(b0[0]), static_cast<uint32_t>(b0[1]),
+                static_cast<uint32_t>(b1[0]), static_cast<uint32_t>(b1[1]),
+            };
+        } else if constexpr (K2 == 8) {
             const i32x2 b0 = decode_mul24_i8_k8_words(__shfl(we0, (lane - 1) & 31, 32), we0);
             const i32x2 b1 = decode_mul24_i8_k8_words(__shfl(wo0, (lane - 1) & 31, 32), wo0);
             *reinterpret_cast<u32x4*>(km.ws[buf][s][w_nb_sel] + (w_tile * 32 + lane) * 4) = u32x4{

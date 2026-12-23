@@ -225,7 +225,68 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
     const uint32_t* wp = t_nb + static_cast<long long>(kb_start << 3) * mat.stride_k + wn * TW;
     const long long step_stride = mat.stride_k;
 
-    if constexpr (K2 == 8) {
+    if constexpr (K2 == 6) {
+        const bool l_ok = (lane < TW);
+        uint32_t c0 = l_ok ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
+        wp += step_stride;
+        uint32_t n0 = (total_steps > 1 && l_ok) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
+        wp += step_stride;
+        uint32_t p0 = (total_steps > 2 && l_ok) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
+        wp += step_stride;
+        int pref_rem = total_steps - 3;
+
+        for (int kb = 0; kb < n_kb; ++kb) {
+            if (kb > 0) lds_barrier();
+            const long long kb_row = static_cast<long long>(kb_start + kb) * M;
+            const int8_t* xq_g = mat.xq + kb_row * 128;
+#pragma unroll
+            for (int it = 0; it < (MT >> 1); ++it) {
+                const int i = it * 256 + tid;
+                if (i < n_vec) {
+                    const int r = i >> 3;
+                    const int q = i & 7;
+                    const uint4 v = *reinterpret_cast<const uint4*>(xq_g + static_cast<long long>(r) * 128 + q * 16);
+                    uint2* dst = reinterpret_cast<uint2*>(&sm.st.xs[r][q * 16]);
+                    dst[0] = make_uint2(v.x, v.y);
+                    dst[1] = make_uint2(v.z, v.w);
+                }
+            }
+            if (tid < M) sm.st.xsc[tid] = mat.xsc[kb_row + tid];
+            lds_barrier();
+
+            i32x8 g[MT];
+#pragma unroll
+            for (int t = 0; t < MT; ++t) g[t] = i32x8{};
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                uint32_t f0 = 0u;
+                if (pref_rem > 0) {
+                    if (l_ok) f0 = __builtin_nontemporal_load(gl(wp + lane));
+                    wp += step_stride;
+                    --pref_rem;
+                }
+                const i32x2 b0 = decode_mul24_i8_k6_words(c0, lane);
+#pragma unroll
+                for (int t = 0; t < MT; ++t) {
+                    const i32x2 xa = *reinterpret_cast<const i32x2*>(xs_r[t] + s * 16);
+                    g[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, b0, g[t], false);
+                }
+                c0 = n0;
+                n0 = p0;
+                p0 = f0;
+                __builtin_amdgcn_sched_barrier(0);
+            }
+#pragma unroll
+            for (int t = 0; t < MT; ++t) {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int rr = t * 16 + 8 * h + r;
+                    const float sc = (rr < M) ? sm.st.xsc[rr] : 0.f;
+                    acc[t][r] = __builtin_fmaf(sc, static_cast<float>(g[t][r]), acc[t][r]);
+                }
+            }
+        }
+    } else if constexpr (K2 == 8) {
         uint32_t c0 = __builtin_nontemporal_load(gl(wp + lane));
         wp += step_stride;
         uint32_t n0 = (total_steps > 1) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
@@ -504,7 +565,52 @@ __device__ __forceinline__ void m24_mm16_f16_pr_core_sm(
     const long long step_stride = mat.stride_k;
     const _Float16* xh_base = reinterpret_cast<const _Float16*>(mat.xh);
 
-    if constexpr (K2 == 8) {
+    if constexpr (K2 == 6) {
+        const bool l_ok = (lane < TW);
+        uint32_t c0 = l_ok ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
+        wp += step_stride;
+        uint32_t n0 = (total_steps > 1 && l_ok) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
+        wp += step_stride;
+        int pref_rem = total_steps - 2;
+
+        for (int kb = 0; kb < n_kb; ++kb) {
+            if (kb > 0) lds_barrier();
+            const long long kb_row = static_cast<long long>(kb_start + kb) * M;
+            const _Float16* xh_g = xh_base + kb_row * 128;
+#pragma unroll
+            for (int it = 0; it < MT; ++it) {
+                const int i = it * 256 + tid;
+                if (i < n_vec) {
+                    const int r = i >> 4;
+                    const int c = i & 15;
+                    const int sw_c = c ^ (r & 7);
+                    *reinterpret_cast<uint4*>(&sm.xh[r][sw_c * 8]) =
+                        *reinterpret_cast<const uint4*>(xh_g + static_cast<long long>(r) * 128 + c * 8);
+                }
+            }
+            lds_barrier();
+
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                uint32_t f0 = 0u;
+                if (pref_rem > 0) {
+                    if (l_ok) f0 = __builtin_nontemporal_load(gl(wp + lane));
+                    wp += step_stride;
+                    --pref_rem;
+                }
+                const f16x8 b0 = i8_frag_to_f16(decode_mul24_i8_k6_words(c0, lane));
+                const uint32_t sx = static_cast<uint32_t>(s * 32);
+#pragma unroll
+                for (int t = 0; t < MT; ++t) {
+                    const f16x8 xa = *reinterpret_cast<const f16x8*>(reinterpret_cast<const char*>(sm.xh) + (xh_off0[t] ^ sx));
+                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b0, acc[t]);
+                }
+                c0 = n0;
+                n0 = f0;
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+    } else if constexpr (K2 == 8) {
         uint32_t c0 = __builtin_nontemporal_load(gl(wp + lane));
         wp += step_stride;
         uint32_t n0 = (total_steps > 1) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
@@ -693,7 +799,7 @@ __device__ __forceinline__ void m24_mm16_f16_pr_group_body(const Exl3M24PrF16Gro
     const Exl3M24PrF16Mat& m = a.mats[mi];
     const int nb = gnb - m.nb_off;
     if (nb < 0 || nb * 128 >= m.N) return;
-    if (m.k2 == 8) {
+    if (m.k2 == 6) { m24_mm16_f16_pr_core_sm<6, MT>(m, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, nb, gnb, sm); } else if (m.k2 == 8) {
         m24_mm16_f16_pr_core_sm<8, MT>(m, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, nb, gnb, sm);
     } else {
         m24_mm16_f16_pr_core_sm<12, MT>(m, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, nb, gnb, sm);

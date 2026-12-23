@@ -17,7 +17,7 @@ const Matrix = quant.exl3.Matrix;
 
 pub const prepack_min_rows: usize = 512;
 
-/// Prepacks 1..4 mul24 mats (possibly mixed K2 in {8, 12}) into N-block-major signed int8 B fragments.
+/// Prepacks 1..4 mul24 mats (possibly mixed K2 in {6, 8, 12}) into N-block-major signed int8 B fragments.
 pub fn prepackI8Mats(o: Ops, hs: []const Matrix, mats: []w4a8.DenseMat, k: usize) Error!bool {
     if (k % 64 != 0 or hs.len == 0 or hs.len > m24.max_group) return false;
     for (hs, mats[0..hs.len]) |h, mat| {
@@ -63,7 +63,7 @@ pub fn prepackI8Mats(o: Ops, hs: []const Matrix, mats: []w4a8.DenseMat, k: usize
     return true;
 }
 
-/// Prepacks 1..4 mul24 mats (possibly mixed K2 in {8, 12}) into N-block-major exact f16x8 B fragments for ptw1 F16 wide.
+/// Prepacks 1..4 mul24 mats (possibly mixed K2 in {6, 8, 12}) into N-block-major exact f16x8 B fragments for ptw1 F16 wide.
 pub fn prepackF16Mats(o: Ops, hs: []const Matrix, mats: []pre.DenseMat, k: usize) Error!bool {
     if (k % 32 != 0 or hs.len == 0 or hs.len > m24.max_group) return false;
     for (hs, mats[0..hs.len]) |h, mat| {

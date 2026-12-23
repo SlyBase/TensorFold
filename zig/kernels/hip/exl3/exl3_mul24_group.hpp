@@ -129,7 +129,8 @@ __device__ __forceinline__ void m24_mm16_f16_group_body(const Exl3M24GroupArgs& 
     one.K = a.K;
     one.SK = a.SK;
     one.rot = 1;
-    if (m.k2 == 8) m24_mm16_f16_slot<8>(one, nb, gnb, sm);
+    if (m.k2 == 6) m24_mm16_f16_slot<6>(one, nb, gnb, sm);
+    else if (m.k2 == 8) m24_mm16_f16_slot<8>(one, nb, gnb, sm);
     else m24_mm16_f16_slot<12>(one, nb, gnb, sm);
 #else
     (void)a;
@@ -364,7 +365,8 @@ __device__ __forceinline__ void m24_mm16_f16_group_m32_body(const Exl3M24GroupAr
     one.K = a.K;
     one.SK = a.SK;
     one.rot = 1;
-    if (m.k2 == 8) m24_mm16_f16_m32_slot<8>(one, nb, gnb, sm);
+    if (m.k2 == 6) m24_mm16_f16_m32_slot<6>(one, nb, gnb, sm);
+    else if (m.k2 == 8) m24_mm16_f16_m32_slot<8>(one, nb, gnb, sm);
     else m24_mm16_f16_m32_slot<12>(one, nb, gnb, sm);
 #else
     (void)a;

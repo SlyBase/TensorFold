@@ -25,12 +25,12 @@ pub fn halvesOf(last: usize) ?u8 {
 
 /// True when an EXL3 matrix can be packed into N-block-major [N/128, K/16, 8_tiles, 4*halves] bursts without padding.
 pub fn canPackNb(k: usize, n: usize, halves: u8) bool {
-    return (halves == 8 or halves == 10 or halves == 12 or halves == 16) and k >= 128 and n >= 128 and k % 128 == 0 and n % 128 == 0;
+    return (halves == 6 or halves == 8 or halves == 10 or halves == 12 or halves == 16) and k >= 128 and n >= 128 and k % 128 == 0 and n % 128 == 0;
 }
 
 /// True when a mul24 matrix can be packed into N-block-major kb128 u32x4 wave bursts without padding.
 pub fn canPackMul24Nb(k: usize, n: usize, halves: u8) bool {
-    return (halves == 8 or halves == 12) and k >= 128 and n >= 128 and k % 128 == 0 and n % 128 == 0;
+    return (halves == 6 or halves == 8 or halves == 12) and k >= 128 and n >= 128 and k % 128 == 0 and n % 128 == 0;
 }
 
 /// Exact same-size permutation of raw [K/16, N/16, 4*halves] u32 -> N-block-major [N/128, K/16, 8_tiles, 4*halves].
@@ -66,7 +66,7 @@ test "a trellis's width from its tiles: whole bits only" {
 }
 
 test "packMul24Nb is a bijection preserving every word across k8 and k12" {
-    for ([_]u8{ 8, 12 }) |halves| {
+    for ([_]u8{ 6, 8, 12 }) |halves| {
         const k: usize = 256;
         const n: usize = 256;
         const tw: usize = @as(usize, halves) * 4;

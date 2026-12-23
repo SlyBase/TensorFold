@@ -44,6 +44,31 @@ __device__ __forceinline__ i32x2 decode_mul24_i8_k8_words(uint32_t w0, uint32_t 
     return i32x2{q0, q1};
 }
 
+// Register-only K=3 (K2=6) decode from single loaded word c = (lane < 24) ? tw[lane] : 0u (0 LDS, 0 barrier).
+__device__ __forceinline__ i32x2 decode_mul24_i8_k6_words(uint32_t c, int lane) {
+    const int w0 = (lane == 0) ? 23 : ((3 * lane - 2) >> 2);
+    const int w1 = (w0 == 23) ? 0 : (w0 + 1);
+    const int w2 = (w1 == 23) ? 0 : (w1 + 1);
+    const uint32_t u0 = __shfl(c, w0, 32);
+    const uint32_t u1 = __shfl(c, w1, 32);
+    const uint32_t u2 = __shfl(c, w2, 32);
+    const uint32_t sh = static_cast<uint32_t>((13 + 8 * (lane & 3)) & 31);
+    const uint32_t v_hi  = __builtin_amdgcn_alignbit(u0, u1, sh);
+    const uint32_t v_lo  = __builtin_amdgcn_alignbit(u1, u2, sh);
+    const uint32_t v_mid = __builtin_amdgcn_alignbit(v_hi, v_lo, 27u);
+    const int q0 = static_cast<int>(pack4_mul24_i8(
+        v_hi >> 16,
+        __builtin_amdgcn_ubfe(v_hi, 13, 16),
+        __builtin_amdgcn_ubfe(v_hi, 10, 16),
+        __builtin_amdgcn_ubfe(v_hi,  7, 16)));
+    const int q1 = static_cast<int>(pack4_mul24_i8(
+        __builtin_amdgcn_ubfe(v_hi,  4, 16),
+        __builtin_amdgcn_ubfe(v_hi,  1, 16),
+        __builtin_amdgcn_ubfe(v_mid, 3, 16),
+        v_mid & 0xFFFFu));
+    return i32x2{q0, q1};
+}
+
 // Register-only K=6 (K2=12) decode from lo=tw[lane], hi=tw[32+(lane&15)] via unconditional shfl (0 LDS, 0 barrier).
 __device__ __forceinline__ i32x2 decode_mul24_i8_k12_words(uint32_t lo, uint32_t hi, int lane) {
     const int m = lane >> 1;
@@ -74,13 +99,36 @@ __device__ __forceinline__ i32x2 decode_mul24_i8_k12_words(uint32_t lo, uint32_t
     return i32x2{q0, q1};
 }
 
-// Decode a 16x16 EXL3-INT8 tile at `tw` (K2 in {8, 12}) directly into lane's signed i8 WMMA B-frag.
+// Decode a 16x16 EXL3-INT8 tile at `tw` (K2 in {6, 8, 12}) directly into lane's signed i8 WMMA B-frag.
 template <int K2>
 __device__ __forceinline__ i32x2 decode_mul24_i8(const uint32_t* tw, int lane) {
+    if constexpr (K2 == 6) {
+        const int w0 = (lane == 0) ? 23 : ((3 * lane - 2) >> 2);
+        const int w1 = (w0 == 23) ? 0 : (w0 + 1);
+        const int w2 = (w1 == 23) ? 0 : (w1 + 1);
+        const uint32_t sh = static_cast<uint32_t>((13 + 8 * (lane & 3)) & 31);
+        const uint32_t u0 = tw[w0];
+        const uint32_t u1 = tw[w1];
+        const uint32_t u2 = tw[w2];
+        const uint32_t v_hi  = __builtin_amdgcn_alignbit(u0, u1, sh);
+        const uint32_t v_lo  = __builtin_amdgcn_alignbit(u1, u2, sh);
+        const uint32_t v_mid = __builtin_amdgcn_alignbit(v_hi, v_lo, 27u);
+        const int q0 = static_cast<int>(pack4_mul24_i8(
+            v_hi >> 16,
+            __builtin_amdgcn_ubfe(v_hi, 13, 16),
+            __builtin_amdgcn_ubfe(v_hi, 10, 16),
+            __builtin_amdgcn_ubfe(v_hi,  7, 16)));
+        const int q1 = static_cast<int>(pack4_mul24_i8(
+            __builtin_amdgcn_ubfe(v_hi,  4, 16),
+            __builtin_amdgcn_ubfe(v_hi,  1, 16),
+            __builtin_amdgcn_ubfe(v_mid, 3, 16),
+            v_mid & 0xFFFFu));
+        return i32x2{q0, q1};
+    } else
     if constexpr (K2 == 8) {
         return decode_mul24_i8_k8_words(tw[(lane - 1) & 31], tw[lane]);
     } else {
-        static_assert(K2 == 12, "EXL3-INT8 supports K2=8 (4bpw) and K2=12 (6bpw)");
+        static_assert(K2 == 12, "EXL3-INT8 supports K2=6 (3bpw), K2=8 (4bpw) and K2=12 (6bpw)");
         const int m = lane >> 1;
         const int odd = lane & 1;
         const int i0 = odd ? (3 * m + 1) : (lane == 0 ? 47 : (3 * m - 1));
@@ -211,11 +259,17 @@ namespace {
 }  // namespace
 
 // Extern C kernel entry points (25 gfx1201 kernels, 0 spills, 0 scratch).
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_f16_k6(const Exl3M24DenseF16Args a) {
+    m24_dense_f16_body<6>(a);
+}
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_f16_k8(const Exl3M24DenseF16Args a) {
     m24_dense_f16_body<8>(a);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_f16_k12(const Exl3M24DenseF16Args a) {
     m24_dense_f16_body<12>(a);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_gu_f16_k6(const Exl3M24MoeGuF16Args a) {
+    m24_moe_gu_f16_body<6>(a);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_gu_f16_k8(const Exl3M24MoeGuF16Args a) {
     m24_moe_gu_f16_body<8>(a);
@@ -223,11 +277,17 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_gu_f16_k8(cons
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_gu_f16_k12(const Exl3M24MoeGuF16Args a) {
     m24_moe_gu_f16_body<12>(a);
 }
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dn_f16_k6(const Exl3M24MoeDnF16Args a) {
+    m24_moe_dn_f16_body<6>(a);
+}
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dn_f16_k8(const Exl3M24MoeDnF16Args a) {
     m24_moe_dn_f16_body<8>(a);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dn_f16_k12(const Exl3M24MoeDnF16Args a) {
     m24_moe_dn_f16_body<12>(a);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_i8_k6(const Exl3W4A8DenseArgs a) {
+    m24_dense_i8_body<6>(a);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_i8_k8(const Exl3W4A8DenseArgs a) {
     m24_dense_i8_body<8>(a);
@@ -235,17 +295,26 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_i8_k8(const 
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_i8_k12(const Exl3W4A8DenseArgs a) {
     m24_dense_i8_body<12>(a);
 }
+extern "C" __global__ void __launch_bounds__(512) tf_exl3_m24_moe_gu_i8_k6(const Exl3W4A8MoeGateUpArgs a) {
+    m24_moe_gu_i8_body<6>(a);
+}
 extern "C" __global__ void __launch_bounds__(512) tf_exl3_m24_moe_gu_i8_k8(const Exl3W4A8MoeGateUpArgs a) {
     m24_moe_gu_i8_body<8>(a);
 }
 extern "C" __global__ void __launch_bounds__(512) tf_exl3_m24_moe_gu_i8_k12(const Exl3W4A8MoeGateUpArgs a) {
     m24_moe_gu_i8_body<12>(a);
 }
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dn_i8_k6(const Exl3W4A8MoeDownArgs a) {
+    m24_moe_dn_i8_body<6>(a);
+}
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dn_i8_k8(const Exl3W4A8MoeDownArgs a) {
     m24_moe_dn_i8_body<8>(a);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dn_i8_k12(const Exl3W4A8MoeDownArgs a) {
     m24_moe_dn_i8_body<12>(a);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_k6(const Exl3M24MmArgs a) {
+    m24_mm16_f16_body<6>(a, blockIdx.x);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_k8(const Exl3M24MmArgs a) {
     m24_mm16_f16_body<8>(a, blockIdx.x);
@@ -256,6 +325,10 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_k12(const
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_group(const Exl3M24GroupArgs a) {
     m24_mm16_f16_group_body(a);
 }
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_list_k6(const Exl3M24MmArgs a, const int* list) {
+    const int nb = list[blockIdx.x];
+    if (nb >= 0) m24_mm16_f16_body<6>(a, nb);
+}
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_list_k8(const Exl3M24MmArgs a, const int* list) {
     const int nb = list[blockIdx.x];
     if (nb >= 0) m24_mm16_f16_body<8>(a, nb);
@@ -264,17 +337,26 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_list_k12(cons
     const int nb = list[blockIdx.x];
     if (nb >= 0) m24_mm16_f16_body<12>(a, nb);
 }
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_k6(const Exl3M24MmArgs a) {
+    m24_dec_i8_body<6>(a, blockIdx.x);
+}
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_k8(const Exl3M24MmArgs a) {
     m24_dec_i8_body<8>(a, blockIdx.x);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_k12(const Exl3M24MmArgs a) {
     m24_dec_i8_body<12>(a, blockIdx.x);
 }
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_group_k6(const Exl3M24GroupArgs a) {
+    m24_dec_i8_group_body<6>(a);
+}
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_group_k8(const Exl3M24GroupArgs a) {
     m24_dec_i8_group_body<8>(a);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_group_k12(const Exl3M24GroupArgs a) {
     m24_dec_i8_group_body<12>(a);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gnorm_k6(const Exl3M24GnormArgs a) {
+    m24_dec_i8_gnorm_body<6>(a);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gnorm_k8(const Exl3M24GnormArgs a) {
     m24_dec_i8_gnorm_body<8>(a);
@@ -321,8 +403,14 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dec_gudn_i8_mi
     (void)a; __builtin_trap();
 #endif
 }
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gdn_k6(const tf_exl3::Exl3MmGdnArgs a) {
+    m24_dec_i8_gdn_body<6, false>(a, blockIdx.x, blockIdx.y);
+}
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gdn_k8(const tf_exl3::Exl3MmGdnArgs a) {
     m24_dec_i8_gdn_body<8, false>(a, blockIdx.x, blockIdx.y);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gdn_k6_f16(const tf_exl3::Exl3MmGdnArgs a) {
+    m24_dec_i8_gdn_body<6, true>(a, blockIdx.x, blockIdx.y);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gdn_k8_f16(const tf_exl3::Exl3MmGdnArgs a) {
     m24_dec_i8_gdn_body<8, true>(a, blockIdx.x, blockIdx.y);
@@ -342,11 +430,17 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gdn_k12_f16
 #define TF_M24_WIDE_LB256 __launch_bounds__(256)
 #endif
 
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_prepack_nb_group_k6(const Exl3W4A8PrepackGroupArgs a) {
+    m24_prepack_nb_group_body<6>(a);
+}
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_prepack_nb_group_k8(const Exl3W4A8PrepackGroupArgs a) {
     m24_prepack_nb_group_body<8>(a);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_prepack_nb_group_k12(const Exl3W4A8PrepackGroupArgs a) {
     m24_prepack_nb_group_body<12>(a);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_prepack_f16_nb_group_k6(const Exl3F16PrepackGroupArgs a) {
+    m24_prepack_f16_nb_group_body<6>(a);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_prepack_f16_nb_group_k8(const Exl3F16PrepackGroupArgs a) {
     m24_prepack_f16_nb_group_body<8>(a);
@@ -369,17 +463,26 @@ extern "C" __global__ void TF_M24_WIDE_LB256 tf_exl3_m24_dense_i8_nb128(const Ex
 extern "C" __global__ void TF_M24_WIDE_LB256 tf_exl3_m24_dense_i8_group_nb128(const Exl3W4A8DenseGroupArgs a) {
     m24_dense_group_nb128_body(a);
 }
+extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_gu_split_i8_k6(const Exl3W4A8MoeGateUpSplitArgs a) {
+    m24_moe_gu_split_i8_body<6>(a);
+}
 extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_gu_split_i8_k8(const Exl3W4A8MoeGateUpSplitArgs a) {
     m24_moe_gu_split_i8_body<8>(a);
 }
 extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_gu_split_i8_k12(const Exl3W4A8MoeGateUpSplitArgs a) {
     m24_moe_gu_split_i8_body<12>(a);
 }
+extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_dn_i8_q_k6(const Exl3W4A8MoeDownArgs a) {
+    m24_moe_dn_i8_q_body<6>(a);
+}
 extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_dn_i8_q_k8(const Exl3W4A8MoeDownArgs a) {
     m24_moe_dn_i8_q_body<8>(a);
 }
 extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_dn_i8_q_k12(const Exl3W4A8MoeDownArgs a) {
     m24_moe_dn_i8_q_body<12>(a);
+}
+extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_dn_acc_i8_k6(const Exl3W4A8MoeDownAccArgs a) {
+    m24_moe_dn_acc_i8_body<6>(a);
 }
 extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_dn_acc_i8_k8(const Exl3W4A8MoeDownAccArgs a) {
     m24_moe_dn_acc_i8_body<8>(a);
@@ -396,11 +499,17 @@ extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_gu_fused_i8_k8(cons
 extern "C" __global__ void __launch_bounds__(128) tf_exl3_m24_moe_rot_in_tok(const Exl3W4A8MoeRotInTokArgs a) {
     m24_moe_rot_in_tok_body(a);
 }
+extern "C" __global__ void __launch_bounds__(256, 3) tf_exl3_m24_dec_i8_gdn_anchor_m8_k6(const Exl3M24GdnAnchorArgs a) {
+    m24_dec_i8_gdn_anchor_body<6, 8>(a);
+}
 extern "C" __global__ void __launch_bounds__(256, 3) tf_exl3_m24_dec_i8_gdn_anchor_m8_k8(const Exl3M24GdnAnchorArgs a) {
     m24_dec_i8_gdn_anchor_body<8, 8>(a);
 }
 extern "C" __global__ void __launch_bounds__(256, 3) tf_exl3_m24_dec_i8_gdn_anchor_m8_k12(const Exl3M24GdnAnchorArgs a) {
     m24_dec_i8_gdn_anchor_body<12, 8>(a);
+}
+extern "C" __global__ void __launch_bounds__(256, 3) tf_exl3_m24_dec_i8_gdn_anchor_k6(const Exl3M24GdnAnchorArgs a) {
+    m24_dec_i8_gdn_anchor_body<6, 16>(a);
 }
 extern "C" __global__ void __launch_bounds__(256, 3) tf_exl3_m24_dec_i8_gdn_anchor_k8(const Exl3M24GdnAnchorArgs a) {
     m24_dec_i8_gdn_anchor_body<8, 16>(a);
@@ -410,6 +519,9 @@ extern "C" __global__ void __launch_bounds__(256, 3) tf_exl3_m24_dec_i8_gdn_anch
 }
 
 
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_m32_k6(const Exl3M24MmArgs a) {
+    m24_mm16_f16_m32_body<6>(a, blockIdx.x);
+}
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_m32_k8(const Exl3M24MmArgs a) {
     m24_mm16_f16_m32_body<8>(a, blockIdx.x);
 }
@@ -419,17 +531,26 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_m32_k12(c
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_group_m32(const Exl3M24GroupArgs a) {
     m24_mm16_f16_group_m32_body(a);
 }
+extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_m32_k6(const Exl3M24MmArgs a) {
+    m24_dec_i8_m32_body<6>(a, blockIdx.x);
+}
 extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_m32_k8(const Exl3M24MmArgs a) {
     m24_dec_i8_m32_body<8>(a, blockIdx.x);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_m32_k12(const Exl3M24MmArgs a) {
     m24_dec_i8_m32_body<12>(a, blockIdx.x);
 }
+extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_group_m32_k6(const Exl3M24GroupArgs a) {
+    m24_dec_i8_group_m32_body<6>(a);
+}
 extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_group_m32_k8(const Exl3M24GroupArgs a) {
     m24_dec_i8_group_m32_body<8>(a);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_group_m32_k12(const Exl3M24GroupArgs a) {
     m24_dec_i8_group_m32_body<12>(a);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gnorm_m32_k6(const Exl3M24GnormArgs a) {
+    m24_dec_i8_gnorm_m32_body<6>(a);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gnorm_m32_k8(const Exl3M24GnormArgs a) {
     m24_dec_i8_gnorm_m32_body<8>(a);
@@ -445,11 +566,17 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_rot_q128_group(con
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_gnorm_rot_q128(const Exl3M24GnormRotQ128Args a) {
     m24_gnorm_rot_q128_body(a);
 }
+extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_pr_m32_k6(const Exl3M24PrArgs a) {
+    m24_dec_i8_pr_core<6, 2>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
+}
 extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_pr_m32_k8(const Exl3M24PrArgs a) {
     m24_dec_i8_pr_core<8, 2>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
 }
 extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_pr_m32_k12(const Exl3M24PrArgs a) {
     m24_dec_i8_pr_core<12, 2>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_pr_m64_k6(const Exl3M24PrArgs a) {
+    m24_dec_i8_pr_core<6, 4>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_pr_m64_k8(const Exl3M24PrArgs a) {
     m24_dec_i8_pr_core<8, 4>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
@@ -457,11 +584,17 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_pr_m64_k8(c
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_pr_m64_k12(const Exl3M24PrArgs a) {
     m24_dec_i8_pr_core<12, 4>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
 }
+extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_pr_group_m32_k6(const Exl3M24PrGroupArgs a) {
+    m24_dec_i8_pr_group_body<6, 2>(a);
+}
 extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_pr_group_m32_k8(const Exl3M24PrGroupArgs a) {
     m24_dec_i8_pr_group_body<8, 2>(a);
 }
 extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_pr_group_m32_k12(const Exl3M24PrGroupArgs a) {
     m24_dec_i8_pr_group_body<12, 2>(a);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_pr_group_m64_k6(const Exl3M24PrGroupArgs a) {
+    m24_dec_i8_pr_group_body<6, 4>(a);
 }
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_pr_group_m64_k8(const Exl3M24PrGroupArgs a) {
     m24_dec_i8_pr_group_body<8, 4>(a);
@@ -473,11 +606,17 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_pr_group_m6
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_rot_f16_group(const Exl3M24RotF16Args a) {
     m24_rot_f16_group_body(a);
 }
+extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_m32_k6(const Exl3M24PrF16Args a) {
+    m24_mm16_f16_pr_core<6, 2>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
+}
 extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_m32_k8(const Exl3M24PrF16Args a) {
     m24_mm16_f16_pr_core<8, 2>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
 }
 extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_m32_k12(const Exl3M24PrF16Args a) {
     m24_mm16_f16_pr_core<12, 2>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
+}
+extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_m64_k6(const Exl3M24PrF16Args a) {
+    m24_mm16_f16_pr_core<6, 4>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
 }
 extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_m64_k8(const Exl3M24PrF16Args a) {
     m24_mm16_f16_pr_core<8, 4>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);

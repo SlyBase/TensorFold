@@ -122,7 +122,7 @@ fn loadExl3(a: Allocator, up: *hip.Upload, ck: *Checkpoint, stem: []const u8, ex
     if (tr.dtype != .i16 or tr.rank != 3) return error.UnexpectedExl3Tensor;
     const halves = quant.exl3.halvesOf(tr.shape[2]) orelse return error.UnsupportedExl3Width;
     if (hip.launches.exl3.widthIndex(halves) == null) return error.UnsupportedExl3Width;
-    if (mul24 and halves != 8 and halves != 12) return error.UnsupportedExl3Width;
+    if (mul24 and halves != 6 and halves != 8 and halves != 12) return error.UnsupportedExl3Width;
     const k = tr.shape[0] * 16;
     const n = tr.shape[1] * 16;
     if (k != expect_k or n < min_n) return error.UnexpectedExl3Tensor;
