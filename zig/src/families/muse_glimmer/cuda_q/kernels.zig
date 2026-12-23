@@ -405,13 +405,13 @@ pub const W4a4 = struct {
         try q.rows2Pre(s, w, codes, sf, inv, w.scale, out, rows);
     }
 
-    /// Two-term GEMM on quantized rows: 1-row-tile kernels to 256 rows, Pair2 past; the same bits either way.
+    /// Two-term GEMM on quantized rows: 1-row-tile kernels to 128 rows, Pair2 past; the same bits either way.
     pub fn rows2Pre(q: *const W4a4, s: Stream, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv: u64, alpha: f32, out: u64, rows: usize) !void {
         if (rows <= 16 and w.k % 128 == 0) {
             try productTile(s, q.gemm2_d16, 16, 128, smem2_d16n, 64, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
         } else if (rows <= 64) {
             try productTile(s, q.gemm2_d64, 64, 128, smem2_d64n, 64, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
-        } else if (rows <= 256 and w.n <= 16384) {
+        } else if (rows <= 128 and w.n <= 16384) {
             try productTile(s, q.gemm2_narrow, bm, threads, smem2_narrow, 192, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
         } else {
             const b: usize = if (w.k > 8192) 4 else band;
@@ -425,15 +425,13 @@ pub const W4a4 = struct {
         try gateUp2Rows(q, s, gate, up, y, codes, sf, inv, rows);
     }
 
-    /// gateUp2 on quantized rows (addRmsQuant2): 1-row-tile kernels to 256 rows, Pair2 64-feature tiles past.
+    /// gateUp2 on quantized rows (addRmsQuant2): 1-row-tile kernels to 128 rows, Pair2 64-feature tiles past.
     pub fn gateUp2Rows(q: *const W4a4, s: Stream, gate: cuda.qmmf.Weight, up: cuda.qmmf.Weight, y: u64, codes: u64, sf: u64, inv: u64, rows: usize) !void {
         if (rows <= 16 and gate.k % 128 == 0) {
             try productTile(s, q.gemm2_swiglu_d16, 16, 128, smem2_d16, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
-        } else if (rows <= 192) {
+        } else if (rows <= 128) {
             try productTile(s, q.gemm2_swiglu_d64, 64, 256, smem2_d64, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
-        } else if (rows <= 256) {
-            try productTile(s, q.gemm2_swiglu_d256, 256, 256, smem2_d256, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, true);
-        } else try productEx(s, q.gemm2_swiglu, threads2, smem2, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, false);
+        } else try productEx(s, q.gemm2_swiglu, threads2, smem2, 64, band, codes, sf, inv, gate, gate.scale, up, up.scale, y, rows, rows <= 256);
     }
 
     /// One-pass two-term per-token quant using precomputed bit-exact row_amax (uint32_t order-preserving abs max).

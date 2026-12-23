@@ -59,9 +59,18 @@ fn takes(p: q.Plan, mode: q.Mode) bool {
     return mode == .fp4 and p.cluster and rowTile(p) != null;
 }
 
+/// A split weight this narrow leaves SMs idle on 64-row tiles: its calls of up to 256 rows take 32-row ones.
+const narrow_columns = 512;
+
+fn fitted(p: q.Plan, w: q.Weight, m: usize) q.Plan {
+    if (w.n > narrow_columns or m > 256 or p.bm != 64 or !(p.cluster or p.fused)) return p;
+    return .{ .bm = 32, .sk = p.sk, .fused = false, .cluster = true, .reduce = false };
+}
+
 /// Launches `w`'s split call through the fixup tiles; false leaves it to the lane's own tiles.
-pub fn tile(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, y: u64, out: q.Out, p: q.Plan) !bool {
+pub fn tile(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, y: u64, out: q.Out, base: q.Plan) !bool {
     const f = l.fix orelse return false;
+    const p = fitted(base, w, m);
     if (!takes(p, w.mode)) return false;
     const bm: usize = p.bm;
     const blocks = (m + bm - 1) / bm * ((w.n + 63) / 64);
@@ -125,5 +134,8 @@ test "qmmf fix: only split FP4 decode tiles of 16 or 32 rows meet through the sc
     try std.testing.expect(!takes(q.planFor(16, .{ .mode = .fp4, .codes = 0, .scales = 0, .n = 6656, .k = 4096, .npad = 6656 }, false), .fp4));
     try std.testing.expect(!takes(q.planFor(16, .{ .mode = .fp4, .codes = 0, .scales = 0, .n = 39936, .k = 6656, .npad = 39936 }, true), .fp4));
     try std.testing.expect(!takes(q.planFor(64, .{ .mode = .fp4, .codes = 0, .scales = 0, .n = 6656, .k = 4096, .npad = 6656 }, true), .fp4));
+    const kv: q.Weight = .{ .mode = .fp4, .codes = 0, .scales = 0, .n = 512, .k = 6656, .npad = 512 };
+    for ([_]usize{ 33, 128, 256 }) |m| try std.testing.expect(takes(fitted(q.planFor(m, kv, true), kv, m), .fp4));
+    try std.testing.expect(!takes(fitted(q.planFor(257, kv, true), kv, 257), .fp4));
     try std.testing.expect(!takes(q.planFor(16, .{ .mode = .fp8g, .codes = 0, .scales = 0, .n = 6656, .k = 4096, .npad = 6656 }, true), .fp8g));
 }

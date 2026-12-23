@@ -208,6 +208,11 @@ const Pass = struct {
     }
 };
 
+/// Two projections in one buffer as one decode weight, on the K slices each takes alone: the same bits.
+fn sliced(both: wts.Proj, one: wts.Proj) !wts.Proj {
+    return .{ .nvfp4 = try cuda.qmmf.pinned(both.nvfp4, cuda.qmmf.slices(one.nvfp4)) };
+}
+
 /// gate and up when they take two-term rows (TF_MG_MLP4=two): NVFP4, one shape.
 fn gateUpTwo(l: wts.Layer) ?[2]cuda.qmmf.Weight {
     if (l.mlp_gate != .nvfp4 or l.mlp_up != .nvfp4) return null;
@@ -397,21 +402,29 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             }
         }
 
-        // Prompt: [q | gate] two-term W4A4 + [k | v] W4A16 when TF_MG_ATTN4=qg, else one [q | gate | k | v] GEMM.
-        const use_qg = prompt and k.attn4 == .qg and k.w4a4 != null and l.qg != null and l.kv != null and l.qg.? == .nvfp4 and kern.W4a4.eligible2(l.qg.?.nvfp4);
+        // [q | gate] two-term W4A4 + [k | v] W4A16 when TF_MG_ATTN4=qg, else one [q | gate | k | v] prompt GEMM.
+        const use_qg = k.attn4 == .qg and k.w4a4 != null and l.qg != null and l.kv != null and l.qg.? == .nvfp4 and kern.W4a4.eligible2(l.qg.?.nvfp4);
         const one = if (prompt and !use_qg) l.qkvg else null;
         var ld: [4]usize = .{ qw, kvw, kvw, qw };
         var at: [4]u64 = .{ q_raw, k_raw, v_raw, g_raw };
         if (use_qg) {
             if (!pre_q2) try k.w4a4.?.quantize2(s, x.x, c.hidden, c.hidden, rows, x.q4_codes, x.q4_scales, x.q4_inv);
             try k.w4a4.?.rows2Pre(s, l.qg.?.nvfp4, x.q4_codes, x.q4_scales, x.q4_inv, l.qg.?.nvfp4.scale, x.wide, rows);
-            try p.project(l.kv.?, x.x, x.att, rows);
+            // [k | v] past [q | gate]: a round of several attention groups reads it after the first group wrote x.att
+            const kv = x.wide + rows * 2 * qw * 2;
+            try p.project(if (prompt) l.kv.? else try sliced(l.kv.?, l.k), x.x, kv, rows);
             ld = .{ 2 * qw, 2 * kvw, 2 * kvw, 2 * qw };
-            at = .{ x.wide, x.att, x.att + kvw * 2, x.wide + qw * 2 };
+            at = .{ x.wide, kv, kv + kvw * 2, x.wide + qw * 2 };
         } else if (one) |f| {
             try p.attnProject(f, true, x.x, x.wide, rows);
             ld = @splat(qkvg_w);
             at = .{ x.wide, x.wide + 2 * qw * 2, x.wide + (2 * qw + kvw) * 2, x.wide + qw * 2 };
+        } else if (!prompt and l.qg != null and l.kv != null) {
+            const kv = x.wide + rows * 2 * qw * 2;
+            try p.project(try sliced(l.qg.?, l.q), x.x, x.wide, rows);
+            try p.project(try sliced(l.kv.?, l.k), x.x, kv, rows);
+            ld = .{ 2 * qw, 2 * kvw, 2 * kvw, 2 * qw };
+            at = .{ x.wide, kv, kv + kvw * 2, x.wide + qw * 2 };
         } else {
             try p.projectMany(&.{ l.q, l.gate }, x.x, &.{ q_raw, g_raw }, rows);
             try p.projectMany(&.{ l.k, l.v }, x.x, &.{ k_raw, v_raw }, rows);
@@ -499,7 +512,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         } else try p.mlpW4a16(l, mg, mu, rows);
         // Post-FFN norm, residual add, and next input (or final) norm; fuse next two-term [q | gate] quant when active.
         const next_norm = if (li + 1 < w.layers.len) w.layers[li + 1].input_norm else w.final_norm_scaled;
-        const next_qg = if (li + 1 < w.layers.len and prompt and k.attn4 == .qg and k.w4a4 != null) blk: {
+        const next_qg = if (li + 1 < w.layers.len and k.attn4 == .qg and k.w4a4 != null) blk: {
             const nl = w.layers[li + 1];
             break :blk nl.qg != null and nl.kv != null and nl.qg.? == .nvfp4 and kern.W4a4.eligible2(nl.qg.?.nvfp4);
         } else false;
