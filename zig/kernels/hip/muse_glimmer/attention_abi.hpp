@@ -36,6 +36,7 @@ struct PrefillArgs {
     int rows, p0, window;  // rows at positions p0 .. p0 + rows - 1; window 0 (full) or keys > pos - window
     float scale_log2;      // softmax scale * log2(e)
     int pad;
+    const int* p0_dev;  // optional device pointer holding p0 (for hipGraph capture); null: use p0
 };
 
 struct RowMeta {

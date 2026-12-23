@@ -95,6 +95,8 @@ const mg_text_rows = [_]Row{
     affineTrap("tf_mg_attn_prefill_i8_wht", 256),
     affineTrap("tf_mg_attn_decode_i8", 128),
     affineTrap("tf_mg_attn_verify_i8", 512),
+    affineTrap("tf_mg_qk_kv_row", 256),
+    affineTrap("tf_mg_qk_kv_i8_wht_row", 256),
 };
 
 pub fn find(symbol: []const u8) ?*const Row {
@@ -178,6 +180,8 @@ pub const unserved = [_][]const u8{
     nv4_rows[6].symbol,
     mg_text_rows[3].symbol,
     mg_text_rows[4].symbol,
+    mg_text_rows[8].symbol,
+    mg_text_rows[9].symbol,
 };
 
 pub const Architecture = struct { name: []const u8, wave: u32, vector_total: u32, lds: u32, threads: u32 };

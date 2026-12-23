@@ -92,10 +92,13 @@ pub const Ops = struct {
     post_add_q8: Function,
     qk_fn: Function,
     qk_kv_fn: Function,
+    qk_kv_row_fn: Function,
     qk_kv_i8_wht_fn: Function,
+    qk_kv_i8_wht_row_fn: Function,
     softcap_fn: Function,
     /// tf_mg_nv4_tail_r16 and _r32: the NVFP4 projection with tf_mg_post_add_rms inside.
     tail_fns: [2]Function,
+    gfx12: bool,
 
     pub fn load(r: *hip.Runtime, device: c_int) !Ops {
         var buf: [64]u8 = undefined;
@@ -112,9 +115,12 @@ pub const Ops = struct {
             .post_add_q8 = try module.function("tf_mg_post_add_rms_q8"),
             .qk_fn = try module.function("tf_mg_qk"),
             .qk_kv_fn = try module.function("tf_mg_qk_kv"),
+            .qk_kv_row_fn = try module.function("tf_mg_qk_kv_row"),
             .qk_kv_i8_wht_fn = try module.function("tf_mg_qk_kv_i8_wht"),
+            .qk_kv_i8_wht_row_fn = try module.function("tf_mg_qk_kv_i8_wht_row"),
             .softcap_fn = try module.function("tf_mg_softcap"),
             .tail_fns = .{ try module.function("tf_mg_nv4_tail_r16"), try module.function("tf_mg_nv4_tail_r32") },
+            .gfx12 = std.mem.startsWith(u8, arch, "gfx12"),
         };
     }
 
@@ -168,12 +174,18 @@ pub const Ops = struct {
     /// `qk` with the normed k rows and the v rows written into the bf16 KV pages (tf_mg_kv_write_bf16's layout).
     pub fn qkKv(o: *const Ops, s: Stream, a: QkKvArgs, rows: usize) !void {
         if (rows == 0 or a.count == 0 or a.table_ld <= 0 or a.meta % 8 != 0 or a.tables % 4 != 0) return error.Invalid;
+        if (o.gfx12 and rows >= 64) {
+            return go(o.qk_kv_row_fn, s, .{ .x = @intCast(rows) }, threads, .{a});
+        }
         try go(o.qk_kv_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{a});
     }
 
     /// `qk` with WHT-128 and symmetric INT8 K/V + per-key f32 scales written into the KV pages.
     pub fn qkKvI8Wht(o: *const Ops, s: Stream, a: QkKvI8Args, rows: usize) !void {
         if (rows == 0 or a.count == 0 or a.table_ld <= 0 or a.meta % 8 != 0 or a.tables % 4 != 0 or a.kscale == 0 or a.vscale == 0) return error.Invalid;
+        if (o.gfx12 and rows >= 64) {
+            return go(o.qk_kv_i8_wht_row_fn, s, .{ .x = @intCast(rows) }, threads, .{a});
+        }
         try go(o.qk_kv_i8_wht_fn, s, .{ .x = @intCast(rows), .y = q_heads + kv_heads }, head_dim, .{a});
     }
 

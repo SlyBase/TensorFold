@@ -43,6 +43,18 @@ pub const records = [_]Record{
         .{ .vgprs = 26, .sgprs = 37, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
         .{ .vgprs = 26, .sgprs = 40, .lds = 528, .private = 0, .bound = 128, .wave = 32 },
     } },
+    .{ .launch = .{ .name = "Muse Glimmer tf_mg_qk_kv_row", .symbol = "tf_mg_qk_kv_row", .image = "muse_glimmer", .threads = 256 }, .usage = .{
+        .{ .vgprs = 0, .served = false },
+        .{ .vgprs = 0, .served = false },
+        .{ .vgprs = 0, .served = false },
+        .{ .vgprs = 30, .sgprs = 33, .lds = 512, .private = 0, .bound = 256, .wave = 32 },
+    } },
+    .{ .launch = .{ .name = "Muse Glimmer tf_mg_qk_kv_i8_wht_row", .symbol = "tf_mg_qk_kv_i8_wht_row", .image = "muse_glimmer", .threads = 256 }, .usage = .{
+        .{ .vgprs = 0, .served = false },
+        .{ .vgprs = 0, .served = false },
+        .{ .vgprs = 0, .served = false },
+        .{ .vgprs = 31, .sgprs = 37, .lds = 512, .private = 0, .bound = 256, .wave = 32 },
+    } },
     .{ .launch = .{ .name = "Muse Glimmer tf_mg_nv4_tail_r16", .symbol = "tf_mg_nv4_tail_r16", .image = "muse_glimmer", .threads = 128 }, .usage = .{
         .{ .vgprs = 0, .served = false },
         .{ .vgprs = 0, .served = false },

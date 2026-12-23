@@ -198,9 +198,10 @@ __device__ __forceinline__ void prefill_f8mm(const PrefillArgs& a) {
     const int row = r0 + wave;
     const bool live = row < a.rows;
     const int rr = live ? row : a.rows - 1;
-    const int P = a.p0 + rr, lo = row_lo(P, a.window), tl = last_tile<F>(P);
+    const int p0 = a.p0_dev ? *a.p0_dev : a.p0;
+    const int P = p0 + rr, lo = row_lo(P, a.window), tl = last_tile<F>(P);
     const int last = min(r0 + W, a.rows) - 1;
-    const int t0 = row_lo(a.p0 + r0, a.window) >> 6, t1 = (a.p0 + last) >> 6;
+    const int t0 = row_lo(p0 + r0, a.window) >> 6, t1 = (p0 + last) >> 6;
     uint2 qf[8];
     const float sl = a.scale_log2 * load_q8(a.q, a.q_ld, rr, kvh, qf);
     f32x8 o[8];

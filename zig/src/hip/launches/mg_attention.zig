@@ -57,6 +57,7 @@ pub const PrefillArgs = extern struct {
     window: c_int,
     scale_log2: f32,
     pad: c_int = 0,
+    p0_dev: u64 = 0,
 };
 
 /// A decode or verify row: its position and the row of `tables` its sequence's pages are in.
@@ -119,12 +120,12 @@ pub const KvWriteArgs = extern struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(PrefillArgs) == 104);
+    std.debug.assert(@sizeOf(PrefillArgs) == 112);
     std.debug.assert(@sizeOf(DecodeArgs) == 112);
     std.debug.assert(@sizeOf(MergeArgs) == 56);
     std.debug.assert(@sizeOf(KvWriteArgs) == 88);
     std.debug.assert(@sizeOf(RowMeta) == 8 and @sizeOf(Group) == 8);
-    std.debug.assert(@offsetOf(PrefillArgs, "q_ld") == 64 and @offsetOf(PrefillArgs, "scale_log2") == 96);
+    std.debug.assert(@offsetOf(PrefillArgs, "q_ld") == 64 and @offsetOf(PrefillArgs, "scale_log2") == 96 and @offsetOf(PrefillArgs, "p0_dev") == 104);
     std.debug.assert(@offsetOf(DecodeArgs, "q_ld") == 80 and @offsetOf(DecodeArgs, "scale_log2") == 104);
     std.debug.assert(@offsetOf(KvWriteArgs, "ld") == 64 and @offsetOf(KvWriteArgs, "rows") == 80);
 }
@@ -310,6 +311,7 @@ pub const Chunk = struct {
     table: u64,
     rows: u32,
     p0: u32,
+    p0_dev: u64 = 0,
     window: u32 = 0,
 };
 
@@ -324,6 +326,7 @@ pub fn spanPages(p0: u32, rows: u32, window: u32) u32 {
 fn chunkOk(pool: Pool, c: Chunk) bool {
     if (c.rows == 0 or @as(u64, c.p0) + c.rows > std.math.maxInt(c_int) or c.window > std.math.maxInt(c_int)) return false;
     if (!rowsOk(c.q, c.q_ld, q_width) or !rowsOk(c.out, c.o_ld, q_width) or c.table == 0 or c.table % 4 != 0) return false;
+    if (c.p0_dev != 0 and !aligned(c.p0_dev, 4)) return false;
     if (c.gate != 0 and !rowsOk(c.gate, c.g_ld, q_width)) return false;
     if (!aligned(pool.k, 16) or !aligned(pool.v, 16) or pool.count == 0 or !scalesOk(pool)) return false;
     if (@as(u64, pool.count) * kv_heads * page_elems > std.math.maxInt(i64) / 2) return false;
@@ -370,6 +373,7 @@ pub fn prefillWith(l: *const Launcher, f: Function, pool: Pool, c: Chunk, scale:
         .p0 = @intCast(c.p0),
         .window = @intCast(c.window),
         .scale_log2 = scaleLog2(scale),
+        .p0_dev = c.p0_dev,
     });
     try l.go(f, dim(util.cdiv(c.rows, 8), kv_heads, 1), dim(256, 1, 1), 0, s, &a);
 }

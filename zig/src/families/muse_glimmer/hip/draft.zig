@@ -139,10 +139,12 @@ pub const Taps = struct {
         const t: *Taps = @ptrCast(@alignCast(ctx));
         const index = t.spec.of(layer) orelse return error.BadTaps;
         const o = t.e.drawOps();
-        const x: hip.ops.Tensor = .{ .ptr = h, .kind = .bf16 };
+        // a prompt chunk wider than the ring writes only the rows the ring keeps, so no two rows share one
+        const skip = rows -| t.spec.rows;
+        const x: hip.ops.Tensor = .{ .ptr = h + skip * c.hidden * 2, .kind = .bf16 };
         const p: hip.plan_ops.Plan = .{
-            .args = .{ .pos = pos, .slot = slot, .desc = t.plan_desc, .pages = 1 },
-            .rows = rows,
+            .args = .{ .pos = pos + skip * 4, .slot = slot + skip * 4, .desc = t.plan_desc, .pages = 1 },
+            .rows = rows - skip,
             .slots = t.rings.len,
         };
         try hip.plan_ops.tap(o, x, p, c.hidden, index, t.spec.n, t.spec.rows);

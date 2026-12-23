@@ -112,10 +112,12 @@ __device__ __forceinline__ void lds_sync() {
 
 // One 64-key tile at k0 for a row at P seeing [lo, P]; P's scale comes from the row's visible keys alone, so a row's
 // bits never depend on its block.
-template <bool PART, class F, class KF, class VF>
+template <bool PART, class F>
 __device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (&ql)[8], f32x8 (&o)[8], float& l,
-                                             int k0, int lo, int P, float sl, float sl_hi, LdsScale sf, KF kf, VF vf) {
-    const int hi = (threadIdx.x & 31) >> 4;
+                                             int k0, int lo, int P, float sl_hi, LdsScale sf, const uint2* k2,
+                                             const uint2* v2) {
+    const int lane = threadIdx.x & 31, hi = lane >> 4;
+    const auto kf = [&](int b, int st) { return k2[(8 * b + st) * 32 + lane]; };
     const auto seen = [&](int b, int i) {
         const int key = k0 + 16 * b + 8 * hi + i;
         return key >= lo && key <= P;
@@ -145,7 +147,8 @@ __device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (
             __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
         }
         __builtin_amdgcn_sched_barrier(0);
-        const f32x2 sl2 = pair_of((!low) ? sl_hi : sl);
+        const float sl_lo = F::high_unscaled ? sl_hi : sl_hi * (1.f / 256.f);
+        const f32x2 sl2 = pair_of((!low) ? sl_hi : sl_lo);
         pm = 0.f;
         if (!low) {
 #pragma unroll
@@ -199,22 +202,32 @@ __device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (
 #pragma unroll
     for (int j = 0; j < 8; ++j) oi[j] = i32x8(kRoundBits);
     __builtin_amdgcn_sched_barrier(0);
+    // Split base pointer keeps all 16 ds_load_2addr_b64 offsets in immediate range (j=4..7 don't split into two loads).
+    const uint2* v2_lo = v2 + lane;
+    const uint2* v2_hi = v2 + 16 * 32 + lane;
+    const auto vf = [&](int b, int j) {
+        return (j < 4) ? v2_lo[(4 * j + b) * 32] : v2_hi[(4 * (j - 4) + b) * 32];
+    };
 #pragma unroll
     for (int b = 0; b < 4; ++b)
 #pragma unroll
         for (int j = 0; j < 8; ++j) oi[j] = mmai<F::signed_p>(vf(b, j), pf[b], oi[j]);
-#pragma unroll
-    for (int b = 0; b < 4; ++b) {
-        __builtin_amdgcn_sched_group_barrier(kDs, 8, 0);
-        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
-    }
-    __builtin_amdgcn_sched_barrier(0);
+    // 8 ds_load_2addr (b=0,1), 8 wmma (b=0), interleave 8 ds_load_2addr (b=2,3) with 8 wmma (b=1), then 16 wmma (b=2,3).
+    __builtin_amdgcn_sched_group_barrier(kDs, 8, 0);
+    __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const f32x8 x = __builtin_bit_cast(f32x8, oi[j]) - kRound;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) o[j][i] = fmaf(x[i], ps2[i & 1], o[j][i]);
+        __builtin_amdgcn_sched_group_barrier(kDs, 1, 0);
+        __builtin_amdgcn_sched_group_barrier(0x008, 1, 0);
     }
+    __builtin_amdgcn_sched_group_barrier(0x008, 16, 0);
+    f32x8 xf[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) xf[j] = __builtin_bit_cast(f32x8, oi[j]) - kRound;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[j][i] = fmaf(xf[j][i], ps2[i & 1], o[j][i]);
 }
 
 // grid (ceil(rows / 8), 2), 256 threads over an INT8 cache: a wave a row, each page staged once for the block's 8 rows.
@@ -226,13 +239,14 @@ __device__ __forceinline__ void prefill_i8mm(const PrefillArgs& a) {
     constexpr int W = kPrefillWaves;
     const int kvh = blockIdx.y;
     const int r0 = (gridDim.x - 1 - blockIdx.x) * W;  // longest rows first
-    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
     const int row = r0 + wave;
     const bool live = row < a.rows;
     const int rr = live ? row : a.rows - 1;
-    const int P = a.p0 + rr, lo = row_lo(P, a.window), tl = last_tile<F>(P);
+    const int p0 = a.p0_dev ? *a.p0_dev : a.p0;
+    const int P = p0 + rr, lo = row_lo(P, a.window), tl = last_tile<F>(P);
     const int last = min(r0 + W, a.rows) - 1;
-    const int t0 = row_lo(a.p0 + r0, a.window) >> 6, t1 = (a.p0 + last) >> 6;
+    const int t0 = row_lo(p0 + r0, a.window) >> 6, t1 = (p0 + last) >> 6;
     uint2 qf[8], ql[8];
     const float sl = a.scale_log2 * load_q16(a.q, a.q_ld, rr, kvh, qf, ql);
     const float sl_hi = F::high_unscaled ? sl : sl * 256.f;
@@ -257,10 +271,8 @@ __device__ __forceinline__ void prefill_i8mm(const PrefillArgs& a) {
             const uint2* k2 = reinterpret_cast<const uint2*>(sK[buf]);
             const uint2* v2 = reinterpret_cast<const uint2*>(sV[buf]);
             const LdsScale sf{reinterpret_cast<const float*>(sS[buf])};
-            const auto kf = [&](int b, int s) { return k2[(8 * b + s) * 32 + lane]; };
-            const auto vf = [&](int b, int j) { return v2[(4 * j + b) * 32 + lane]; };
-            if (k0 >= lo && k0 + 63 <= P) tile_i8_step<false, F>(qf, ql, o, l, k0, lo, P, sl, sl_hi, sf, kf, vf);
-            else tile_i8_step<true, F>(qf, ql, o, l, k0, lo, P, sl, sl_hi, sf, kf, vf);
+            if (k0 >= lo && k0 + 63 <= P) tile_i8_step<false, F>(qf, ql, o, l, k0, lo, P, sl_hi, sf, k2, v2);
+            else tile_i8_step<true, F>(qf, ql, o, l, k0, lo, P, sl_hi, sf, k2, v2);
         }
         if (has_next) {
             st.stash(sK[buf ^ 1], sV[buf ^ 1], sS[buf ^ 1]);
