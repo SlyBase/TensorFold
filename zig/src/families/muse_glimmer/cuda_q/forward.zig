@@ -491,8 +491,8 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         // SwiGLU MLP + post-FFN centered RMSNorm (eps=1e-8) (2-way fused on NVFP4 decode; W4A4 as trained on prompts)
         const w4a4 = if (mlp4) mlpW4a4(l) else null;
         if (two) |gu| {
-            // prompt rows: gate|up + SwiGLU + row_amax (x.xs scratch) -> 1-pass two-term down; decode: 1-row tiles
-            if (prompt and k.down4 == .two and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
+            // prompt or >128 verify rows: gate|up + SwiGLU + row_amax (x.xs scratch) -> 1-pass two-term down
+            if ((prompt or rows > 128) and k.down4 == .two and l.mlp_down == .nvfp4 and kern.W4a4.eligible2(l.mlp_down.nvfp4)) {
                 try k.w4a4.?.gateUp2RowsAmax(m.d, s, gu[0], gu[1], x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, rows);
                 try k.w4a4.?.rows2Amax(s, l.mlp_down.nvfp4, x.y, x.xs, x.q4_codes, x.q4_scales, x.q4_inv, x.o, rows);
             } else {
@@ -541,6 +541,10 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         }
         hx = x.r;
     }
-    try k.linear().decode(s, w.head, .{ .x = hx, .part = x.part }, x.logits, heads);
+    if (k.mlp4 == .two and k.w4a4 != null and w.head == .nvfp4 and kern.W4a4.eligible2(w.head.nvfp4)) {
+        try k.w4a4.?.rows2(s, w.head.nvfp4, hx, x.q4_codes, x.q4_scales, x.q4_inv, x.logits, heads);
+    } else {
+        try k.linear().decode(s, w.head, .{ .x = hx, .part = x.part }, x.logits, heads);
+    }
     try k.act.softcap(s, x.logits, x.logits, heads, c.vocab, cfg.final_logit_softcapping);
 }

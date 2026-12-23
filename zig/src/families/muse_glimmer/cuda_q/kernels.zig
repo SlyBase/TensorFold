@@ -463,7 +463,7 @@ pub const W4a4 = struct {
         a.add(y);
         for ([_]usize{ rows, gate.n, gate.k, @min(rows_t, band) }) |v| a.add(int(v));
         a.add(row_amax);
-        try goDep(q.gemm2_swiglu_amax, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, threads2, smem2, &a, false);
+        try goDep(q.gemm2_swiglu_amax, s, .{ rows_t * ((gate.n + 63) / 64), 1, 1 }, threads2, smem2, &a, rows <= 256);
     }
 
     /// norms.addRmsH (f32 weights) and quantize2 of its output in one launch, the same bytes; y stored unless null.
