@@ -516,28 +516,54 @@ const Engine = struct {
         for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
     }
 
+    fn priceBatchRows(e: *Engine, ids: []const u32, pos0: usize) !void {
+        var segs: [max_streams]fwd.BatchSeg = undefined;
+        const ns = try packEvenSegs(e.slots.cap, ids.len, pos0, e.logits_rows_cap, &segs);
+        var ib: [max_streams * verify_tile_rows]i32 = undefined;
+        for (ids, 0..) |tok, i| ib[i] = @intCast(tok);
+        try e.ids_buf.upload(0, std.mem.sliceAsBytes(ib[0..ids.len]));
+        e.arena.reset();
+        const tp: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
+        try fwd.forwardBatch(e.makeOps(false), &e.weights, &e.kv, e.ids_buf.base(), segs[0..ns], ids.len, e.logits_buf.base(), .{ .taps = tp, .emit_logits = true });
+        const vocab = e.weights.cfg.vocab;
+        const parts = hip.launches.muse_glimmer.argmaxPartCount(vocab);
+        const pv: u64 = if (parts > 1) try e.arena.of(f32, ids.len * parts) else 0;
+        const pi: u64 = if (parts > 1) try e.arena.of(i32, ids.len * parts) else 0;
+        try hip.launches.muse_glimmer.argmaxParts(&e.lib, e.logits_buf.base(), pv, pi, e.tok_buf.base(), ids.len, vocab, parts, e.stream.handle);
+        try e.stream.synchronizeSpin();
+        try e.tok_buf.download(0, std.mem.sliceAsBytes(ib[0..ids.len]));
+        e.logits_owner = null;
+    }
+
     fn priceVerifyWindows(e: *Engine, io: std.Io, d: *serve.draft.Draft) !void {
         var dummy: [256]u32 = undefined;
         for (&dummy, 0..) |*x, i| x.* = @intCast((i + 10) % e.weights.cfg.vocab);
-        _ = try e.runIdsOpts(0, &dummy, 0, true, true, .{ .emit_logits = false });
+        for (0..e.slots.cap) |sl| _ = try e.runIdsOpts(sl, &dummy, 0, true, true, .{ .emit_logits = false });
+        var widths: [16]usize = undefined;
+        const nw = priceWidths(e.logits_rows_cap, e.max_batch_rows, &widths);
         var sampled: [verify_tile_rows]u32 = undefined;
-        var ms_all: [verify_tile_rows]f64 = @splat(0);
-        for (1..e.logits_rows_cap + 1) |rows| {
-            try e.runVerifyTile(0, dummy[0..rows], 256, sampled[0..rows]);
+        var ms_all: [16]f64 = @splat(0);
+        for (widths[0..nw], 0..) |rows, wi| {
+            if (rows <= e.logits_rows_cap) try e.runVerifyTile(0, dummy[0..rows], 256, sampled[0..rows]) else try e.priceBatchRows(dummy[0..rows], 256);
             var best: f64 = std.math.inf(f64);
             for (0..3) |_| {
                 const t0 = std.Io.Clock.awake.now(io);
-                try e.runVerifyTile(0, dummy[0..rows], 256, sampled[0..rows]);
-                const dt = @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6;
-                best = @min(best, dt);
+                if (rows <= e.logits_rows_cap) try e.runVerifyTile(0, dummy[0..rows], 256, sampled[0..rows]) else try e.priceBatchRows(dummy[0..rows], 256);
+                best = @min(best, @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6);
             }
-            ms_all[rows - 1] = best;
+            ms_all[wi] = best;
             d.setCost(@intCast(rows), best);
         }
         if (e.tap_ring) |*tr| tr.reset();
-        e.slots.items[0].active_pos = 0;
+        for (0..e.slots.cap) |sl| e.slots.items[sl].active_pos = 0;
         e.logits_owner = null;
-        std.log.info("muse_glimmer: verify window ms 1:{d:.2} 2:{d:.2} 4:{d:.2} 8:{d:.2} 12:{d:.2} 16:{d:.2}", .{ ms_all[0], ms_all[1], ms_all[3], ms_all[7], ms_all[11], ms_all[15] });
+        if (e.max_batch_rows >= 64 and nw == 16) {
+            std.log.info("muse_glimmer: verify window ms 1:{d:.2} 4:{d:.2} 8:{d:.2} 16:{d:.2} 24:{d:.2} 32:{d:.2} 48:{d:.2} 64:{d:.2} (cap={d})", .{ ms_all[0], ms_all[2], ms_all[4], ms_all[7], ms_all[9], ms_all[11], ms_all[13], ms_all[15], e.max_batch_rows });
+        } else if (e.max_batch_rows > e.logits_rows_cap) {
+            std.log.info("muse_glimmer: verify window ms 1:{d:.2} 4:{d:.2} 8:{d:.2} 16:{d:.2} {d}:{d:.2} (cap={d})", .{ ms_all[0], ms_all[2], ms_all[4], ms_all[7], widths[nw - 1], ms_all[nw - 1], e.max_batch_rows });
+        } else {
+            std.log.info("muse_glimmer: verify window ms 1:{d:.2} 2:{d:.2} 4:{d:.2} 8:{d:.2} 12:{d:.2} 16:{d:.2}", .{ ms_all[0], ms_all[1], ms_all[3], ms_all[7], ms_all[11], ms_all[15] });
+        }
     }
 
     fn stash(e: *Engine, tok: u32) !u64 {
@@ -1045,6 +1071,31 @@ pub fn open(
 }
 
 /// Greedy argmax over a finite f32 logit row (first largest; non-finite is an error).
+pub fn priceWidths(logits_rows_cap: usize, max_batch_rows: usize, out: *[16]usize) usize {
+    if (max_batch_rows <= logits_rows_cap) {
+        const n = @min(logits_rows_cap, out.len);
+        for (0..n) |i| out[i] = i + 1;
+        return n;
+    }
+    const preset = [_]usize{ 1, 2, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64 };
+    var n: usize = 0;
+    for (preset) |w| if (w <= max_batch_rows and n < out.len) { out[n] = w; n += 1; };
+    if (n > 0 and out[n - 1] < max_batch_rows and n < out.len) { out[n] = max_batch_rows; n += 1; }
+    return n;
+}
+pub fn packEvenSegs(streams: usize, rows: usize, pos0: usize, per_cap: usize, out: []fwd.BatchSeg) !usize {
+    if (streams == 0 or rows == 0 or per_cap == 0 or out.len < streams or rows > streams * per_cap) return error.BadWindow;
+    const active = @min(streams, (rows + per_cap - 1) / per_cap);
+    const use_n = @min(streams, @max(active, @min(rows, streams)));
+    const base = rows / use_n; const rem = rows % use_n; var off: usize = 0;
+    for (0..use_n) |s| {
+        const r = base + @as(usize, @intFromBool(s < rem));
+        if (r > per_cap) return error.BadWindow;
+        out[s] = .{ .slot = s, .pos0 = pos0, .rows = r, .row_off = off }; off += r;
+    }
+    return use_n;
+}
+
 pub fn pickArgmaxF32(row: []const f32) !u32 {
     if (row.len == 0) return error.InvalidLogits;
     var best: f32 = row[0];
@@ -1163,4 +1214,17 @@ test "pickArgmaxF32 returns first largest finite index and rejects non-finite" {
     try std.testing.expectEqual(@as(u32, 2), try pickArgmaxF32(&.{ 1.0, 2.0, 5.0, 5.0, -1.0 }));
     try std.testing.expectError(error.NonFiniteLogits, pickArgmaxF32(&.{ 1.0, std.math.nan(f32) }));
     try std.testing.expectError(error.InvalidLogits, pickArgmaxF32(&.{}));
+}
+
+test "priceWidths spans 1..64 and packEvenSegs balances rows" {
+    var w: [16]usize = undefined;
+    try std.testing.expectEqual(@as(usize, 16), priceWidths(16, 16, &w));
+    try std.testing.expectEqual(@as(usize, 16), priceWidths(16, 64, &w));
+    try std.testing.expectEqual(@as(usize, 16), w[7]);
+    try std.testing.expectEqual(@as(usize, 64), w[15]);
+    var segs: [4]fwd.BatchSeg = undefined;
+    try std.testing.expectEqual(@as(usize, 4), try packEvenSegs(4, 25, 256, 16, &segs));
+    try std.testing.expectEqual(@as(usize, 7), segs[0].rows);
+    try std.testing.expectEqual(@as(usize, 6), segs[3].rows);
+    try std.testing.expectError(error.BadWindow, packEvenSegs(4, 65, 256, 16, &segs));
 }
