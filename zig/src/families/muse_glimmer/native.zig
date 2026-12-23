@@ -39,7 +39,7 @@ pub const tp_refusal = "--tp: Muse-Glimmer text-only MVP runs on one HIP GPU; se
 const max_chunk: usize = 2048;
 const verify_tile_rows: usize = 16;
 const default_taps = [_]u32{ 1, 13, 25, 37, 49 };
-const draft_prior = [_]f64{ 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55 };
+const draft_prior = [_]f64{ 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.41, 0.37, 0.33, 0.30, 0.27, 0.24 };
 
 pub fn refusal(o: api.Open) ?[]const u8 {
     return if (o.tp != 1) tp_refusal else null;
