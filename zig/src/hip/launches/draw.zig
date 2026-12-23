@@ -93,11 +93,13 @@ pub fn tf_argmax_parts_masked(
 }
 
 /// Row r's ks[r] largest by (value desc, id asc) into ids and 16-bit values, `stride` apart; ks[r] = 0 skips the row.
-pub fn tf_topk_rows(l: *const Launcher, logits: C, rows: c_int, n: c_int, ks: CI, stride: c_int, ids: I, values: P, s: S) Error!void {
+pub fn tf_topk_rows(l: *const Launcher, logits: C, rows: c_int, n: c_int, row_stride: c_int, ks: CI, stride: c_int, ids: I, values: P, s: S) Error!void {
     if (rows == 0) return;
+    if (n < 0 or row_stride < n) return util.invalid("topk row stride");
     var a: Args = .{};
     try a.add(ad(logits));
     try a.add(n);
+    try a.add(row_stride);
     try a.add(ad(ks));
     try a.add(stride);
     try a.add(ad(ids));
@@ -136,11 +138,13 @@ pub fn tf_topk_merge_tail(
 }
 
 /// tf_topk_rows' picks in three launches: parts' bests, the candidates at or above their k-th, then the row's by rank.
-pub fn tf_topk_parts(l: *const Launcher, logits: C, rows: c_int, n: c_int, parts: c_int, ks: CI, stride: c_int, best: P, counts: I, cand_u: P, cand_b: P, ids: I, values: P, s: S) Error!void {
+pub fn tf_topk_parts(l: *const Launcher, logits: C, rows: c_int, n: c_int, row_stride: c_int, parts: c_int, ks: CI, stride: c_int, best: P, counts: I, cand_u: P, cand_b: P, ids: I, values: P, s: S) Error!void {
     if (rows == 0) return;
+    if (n < 0 or row_stride < n) return util.invalid("topk row stride");
     var a: Args = .{};
     try a.add(ad(logits));
     try a.add(n);
+    try a.add(row_stride);
     try a.add(ad(ks));
     try a.add(ad(best));
     try a.add(ad(counts));
@@ -148,6 +152,7 @@ pub fn tf_topk_parts(l: *const Launcher, logits: C, rows: c_int, n: c_int, parts
     var b: Args = .{};
     try b.add(ad(logits));
     try b.add(n);
+    try b.add(row_stride);
     try b.add(ad(ks));
     try b.add(ad(best));
     try b.add(ad(counts));
@@ -157,6 +162,7 @@ pub fn tf_topk_parts(l: *const Launcher, logits: C, rows: c_int, n: c_int, parts
     var c: Args = .{};
     try c.add(ad(logits));
     try c.add(n);
+    try c.add(row_stride);
     try c.add(ad(ks));
     try c.add(ad(counts));
     try c.add(ad(cand_u));

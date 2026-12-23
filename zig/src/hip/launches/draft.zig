@@ -22,8 +22,10 @@ pub const chunks = 9;
 pub const q_tile = 16;
 /// Max hidden width supported by `tf_draft_dyn_conv_rms` (LDS row buffer).
 pub const dyn_conv_rms_max_d = 2048;
-/// Query heads of one key head a partial block scores (draft.hip kGroup).
-pub const head_group = 8;
+/// Query heads per KV head handled by the fused WMMA12 kernel (draft_fused.hpp kGqa=8); other GQA ratios take the scalar path.
+pub const wmma_gqa = 8;
+/// Back-compat alias for the fused WMMA12 GQA guard.
+pub const head_group = wmma_gqa;
 /// The most rows a gather takes by value, and the most block rows a mask's bits reach.
 pub const most_rows = 64;
 pub const mask_rows = 32;
@@ -331,7 +333,7 @@ pub fn dynConvRms(l: *const Launcher, x: u64, dyn: u64, base: u64, res: u64, nor
 /// qkRope then attention in one gfx12 launch over bf16 q and k rows; false, nothing launched, where it does not fit.
 pub fn attentionRope(l: *const Launcher, q: u64, k: u64, vb: u64, norms: [2]u64, pos: u64, theta: f32, eps: f32, mask: u64, segments: u64, at: Attention, p: Partials, out: u64, s: S) Error!bool {
     if (!at.check(mask != 0)) return invalid("draft attention");
-    if (!gfx12_arch or !l.fuse or at.heads / at.kv_heads != head_group or l.exl3.flags == 0 or at.block_rows > mask_rows) return false;
+    if (!gfx12_arch or !l.fuse or at.heads / at.kv_heads != wmma_gqa or l.exl3.flags == 0 or at.block_rows > mask_rows) return false;
     if (at.rows * at.kv_heads > exl3.Fns.flags_cap or ((q | k | vb | p.o | out) & 15) != 0) return false;
     var wa: Args = .{};
     inline for (.{ q, k, vb, mask, segments }) |v| try wa.add(v);
@@ -352,7 +354,7 @@ pub fn attention(l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segmen
 pub fn attentionWith(kernel: enum { auto, scalar }, l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segments: u64, kind: c_int, at: Attention, p: Partials, out: u64, s: S) Error!void {
     if (!at.check(mask != 0)) return invalid("draft attention");
     const row_kv = at.rows * at.kv_heads;
-    if (kernel == .auto and gfx12_arch and l.fuse and (kind == 1 or kind == 2) and at.heads / at.kv_heads == head_group and
+    if (kernel == .auto and gfx12_arch and l.fuse and (kind == 1 or kind == 2) and at.heads / at.kv_heads == wmma_gqa and
         l.exl3.flags != 0 and row_kv <= exl3.Fns.flags_cap and ((q | kb | vb | p.o | out) & 15) == 0)
     {
         var wa: Args = .{};
@@ -432,4 +434,20 @@ test "the mask rows refuse a block under 2 rows and a zero width" {
     try std.testing.expect(maskRowsFits(1, 2));
     for ([_]usize{ 0, 1 }) |block| try std.testing.expect(!maskRowsFits(256, block));
     try std.testing.expect(!maskRowsFits(0, 8));
+}
+
+test "attention accepts Muse gqa=4 block=16 non-causal shape while keeping WMMA guard at gqa=8" {
+    const muse_at: Attention = .{
+        .rows = 16,
+        .block_rows = 16,
+        .heads = 32,
+        .kv_heads = 8,
+        .ring_rows = 2064,
+        .window = 2048,
+        .layer = 0,
+    };
+    try std.testing.expect(muse_at.check(false));
+    try std.testing.expect(muse_at.check(true));
+    try std.testing.expectEqual(@as(usize, 4), muse_at.heads / muse_at.kv_heads);
+    try std.testing.expect(muse_at.heads / muse_at.kv_heads != wmma_gqa);
 }

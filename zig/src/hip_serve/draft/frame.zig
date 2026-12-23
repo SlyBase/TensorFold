@@ -283,7 +283,8 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
         }
         const screened = if (net.screened) |f| try f(net.ctx, o, xk, k) else null;
         const logits = screened orelse try o.project(xk, net.head, k, false);
-        try o.topkRows(logits, k, net.head.n, dev + l.ks + 4 * r0, c.topk, oid, ovl);
+        const row_stride = if (screened != null) c.vocab else net.head.n;
+        try o.topkRowsStrided(logits, k, c.vocab, row_stride, dev + l.ks + 4 * r0, c.topk, oid, ovl);
     }
     const hp = (if (direct) try dops.projectInto(o, x, net.w.selector, rows, dev + l.hp) else null) orelse try o.project(x, net.w.selector, rows, false);
     return .{ .top_ids = top_ids, .top_vals = top_vals, .hp = hp.ptr };

@@ -138,9 +138,9 @@ pub const Config = struct {
             .bool => |b| b,
             else => return error.BadDraftConfig,
         };
-        // what the kernels fix: the head width, two-tap convolutions, a block of 8, the selector's top-k within a row
+        // what the kernels fix: the head width, two-tap convolutions, a block of 2..16, the selector's top-k within a row
         const kernel = try int(d.object, "conv_kernel_size");
-        if (c.head_dim != 128 or kernel != 2 or c.block != 8 or c.topk > max_top or c.mask >= c.vocab)
+        if (c.head_dim != 128 or kernel != 2 or c.block < 2 or c.block > 16 or c.topk > max_top or c.mask >= c.vocab)
             return error.UnsupportedDraftConfig;
         if (c.hidden != target.hidden or c.vocab != target.vocab or c.hidden % 256 != 0 or c.hidden % c.group != 0)
             return error.UnsupportedDraftConfig;

@@ -98,7 +98,7 @@ pub const Draft = struct {
         var c = try config.Config.read(gpa, io, dir, e.shape);
         c.causal = c.causal and e.causal;
         if (!std.mem.eql(u32, c.tapLayers(), e.taps)) return error.TapsMismatch;
-        if (e.head.n != c.vocab or c.block - 1 > context.most_held) return error.UnsupportedDraftConfig;
+        if (c.vocab == 0 or e.head.n < c.vocab or (e.head.n != c.vocab and e.head.n % 128 != 0) or c.block - 1 > context.most_held) return error.UnsupportedDraftConfig;
         const d = try gpa.create(Draft);
         errdefer gpa.destroy(d);
         d.* = .{

@@ -420,13 +420,13 @@ tf_topk_merge_tail(const uint16_t* tail_logits, int tail_n, int tail_offset, con
 }
 
 extern "C" __global__ void __launch_bounds__(kThreads)
-    tf_topk(const uint16_t* logits, int n, const int* ks, int stride, int* ids, uint16_t* values) {
+    tf_topk(const uint16_t* logits, int n, int row_stride, const int* ks, int stride, int* ids, uint16_t* values) {
     const int r = blockIdx.x, k = ks[r];
     if (k <= 0) return;
-    const uint16_t* row = logits + static_cast<long long>(r) * n;
+    const uint16_t* row = logits + static_cast<long long>(r) * row_stride;
     int* out_ids = ids + static_cast<long long>(r) * stride;
     uint16_t* out_vals = values + static_cast<long long>(r) * stride;
-    if (n % 8 == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0) topk_row<8>(row, n, k, out_ids, out_vals);
+    if (n % 8 == 0 && row_stride % 8 == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0) topk_row<8>(row, n, k, out_ids, out_vals);
     else topk_row<1>(row, n, k, out_ids, out_vals);
 }
 
@@ -442,9 +442,9 @@ __device__ __forceinline__ unsigned long long topk_umax(unsigned long long a, un
     return a > b ? a : b;
 }
 
-__device__ __forceinline__ void topk_part_load(const uint16_t* logits, const uint16_t* row, int n, long long i0,
+__device__ __forceinline__ void topk_part_load(const uint16_t* logits, const uint16_t* row, int n, int row_stride, long long i0,
                                                uint16_t (&bits)[8], bool (&ok)[8]) {
-    if (n % 8 == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0) {
+    if (n % 8 == 0 && row_stride % 8 == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0) {
         topk_load<8>(row, i0, n, bits, ok);
         return;
     }
@@ -457,14 +457,14 @@ __device__ __forceinline__ void topk_part_load(const uint16_t* logits, const uin
 
 // Each part's best candidate into part_best[r * parts + p]; part 0 zeroes the row's candidate count.
 extern "C" __global__ void __launch_bounds__(kTopPartThreads)
-    tf_topk_part(const uint16_t* logits, int n, const int* ks, unsigned long long* part_best, int* counts) {
+    tf_topk_part(const uint16_t* logits, int n, int row_stride, const int* ks, unsigned long long* part_best, int* counts) {
     const int r = blockIdx.y;
     if (ks[r] <= 0) return;
     if (blockIdx.x == 0 && threadIdx.x == 0) counts[r] = 0;
     const long long i0 = static_cast<long long>(blockIdx.x) * kTopPer + 8 * threadIdx.x;
     uint16_t bits[8];
     bool ok[8];
-    topk_part_load(logits, logits + static_cast<long long>(r) * n, n, i0, bits, ok);
+    topk_part_load(logits, logits + static_cast<long long>(r) * row_stride, n, row_stride, i0, bits, ok);
     unsigned long long b = 0ull;
 #pragma unroll
     for (int j = 0; j < 8; ++j)
@@ -483,7 +483,7 @@ extern "C" __global__ void __launch_bounds__(kTopPartThreads)
 
 // The k-th best of the row's part bests (wave 0), then every candidate at or above it appended to the row's list.
 extern "C" __global__ void __launch_bounds__(kTopPartThreads)
-    tf_topk_filter(const uint16_t* logits, int n, const int* ks, const unsigned long long* part_best, int* counts,
+    tf_topk_filter(const uint16_t* logits, int n, int row_stride, const int* ks, const unsigned long long* part_best, int* counts,
                    unsigned long long* cand_u, uint16_t* cand_b) {
     const int r = blockIdx.y, k = ks[r], parts = gridDim.x;
     if (k <= 0) return;
@@ -515,7 +515,7 @@ extern "C" __global__ void __launch_bounds__(kTopPartThreads)
     const long long i0 = static_cast<long long>(blockIdx.x) * kTopPer + 8 * threadIdx.x;
     uint16_t bits[8];
     bool ok[8];
-    topk_part_load(logits, logits + static_cast<long long>(r) * n, n, i0, bits, ok);
+    topk_part_load(logits, logits + static_cast<long long>(r) * row_stride, n, row_stride, i0, bits, ok);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         if (!ok[j]) continue;
@@ -532,7 +532,7 @@ extern "C" __global__ void __launch_bounds__(kTopPartThreads)
 // Row r's ks[r] best of its candidates by rank, laid out as tf_topk lays them: the keys above the k-th by id, then the
 // k-th key's lowest ids. Past kTopCap candidates (a row of ties) the row takes tf_topk's own pass instead.
 extern "C" __global__ void __launch_bounds__(kThreads)
-    tf_topk_join(const uint16_t* logits, int n, const int* ks, const int* counts, const unsigned long long* cand_u,
+    tf_topk_join(const uint16_t* logits, int n, int row_stride, const int* ks, const int* counts, const unsigned long long* cand_u,
                  const uint16_t* cand_b, int stride, int* ids, uint16_t* values) {
     const int r = blockIdx.x, k = ks[r];
     if (k <= 0) return;
@@ -540,8 +540,8 @@ extern "C" __global__ void __launch_bounds__(kThreads)
     uint16_t* ov = values + static_cast<long long>(r) * stride;
     const int m = counts[r];
     if (m > kTopCap || m < k) {
-        const uint16_t* row = logits + static_cast<long long>(r) * n;
-        if (n % 8 == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0) topk_row<8>(row, n, k, oi, ov);
+        const uint16_t* row = logits + static_cast<long long>(r) * row_stride;
+        if (n % 8 == 0 && row_stride % 8 == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0) topk_row<8>(row, n, k, oi, ov);
         else topk_row<1>(row, n, k, oi, ov);
         return;
     }

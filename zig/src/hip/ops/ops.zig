@@ -126,6 +126,7 @@ pub const Ops = struct {
     pub const argmaxRows = draw.argmaxRows;
     pub const argmaxRowsMasked = draw.argmaxRowsMasked;
     pub const topkRows = draw.topkRows;
+    pub const topkRowsStrided = draw.topkRowsStrided;
     pub const topkMergeTail = draw.topkMergeTail;
     pub const tokenProb = draw.tokenProb;
     pub const addWide = tp.addWide;

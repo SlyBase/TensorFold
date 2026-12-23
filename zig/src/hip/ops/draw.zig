@@ -53,7 +53,12 @@ pub fn tokenProb(o: Ops, logits: Tensor, rows: usize, n: usize, ids: u64, out: u
 
 /// Each row's `ks[r]` largest by (value desc, id asc): ids (i32) and the values' 16-bit patterns, `stride` apart.
 pub fn topkRows(o: Ops, logits: Tensor, rows: usize, n: usize, ks: u64, stride: usize, ids: u64, values: u64) Error!void {
-    if (logits.kind == .f32) return error.BadShape;
+    return topkRowsStrided(o, logits, rows, n, n, ks, stride, ids, values);
+}
+
+/// `topkRows` where logits rows are `row_stride` elements apart (>= active vocab `n`, ignoring padded tail columns).
+pub fn topkRowsStrided(o: Ops, logits: Tensor, rows: usize, n: usize, row_stride: usize, ks: u64, stride: usize, ids: u64, values: u64) Error!void {
+    if (logits.kind == .f32 or row_stride < n) return error.BadShape;
     // a wide row's candidates over the card, then their best by rank: the same picks in the same order
     const parts = (n + top_part_values - 1) / top_part_values;
     if (o.fused() and n >= 2 * top_part_values and stride <= top_max and parts <= top_parts) {
@@ -61,9 +66,9 @@ pub fn topkRows(o: Ops, logits: Tensor, rows: usize, n: usize, ks: u64, stride: 
         const counts = try o.arena.of(i32, rows);
         const cu = try o.arena.of(u64, rows * top_cap);
         const cb = try o.arena.of(u16, rows * top_cap);
-        return o.l.tf_topk_parts(p(logits.ptr), int(rows), int(n), int(parts), i(ks), int(stride), p(best), i(counts), p(cu), p(cb), i(ids), p(values), o.stream);
+        return o.l.tf_topk_parts(p(logits.ptr), int(rows), int(n), int(row_stride), int(parts), i(ks), int(stride), p(best), i(counts), p(cu), p(cb), i(ids), p(values), o.stream);
     }
-    try o.l.tf_topk_rows(p(logits.ptr), int(rows), int(n), i(ks), int(stride), i(ids), p(values), o.stream);
+    try o.l.tf_topk_rows(p(logits.ptr), int(rows), int(n), int(row_stride), i(ks), int(stride), i(ids), p(values), o.stream);
 }
 
 /// Merges `tail_n` tail logits at global ids `[tail_offset, tail_offset + tail_n)` into each row's top-k winners.

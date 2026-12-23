@@ -90,7 +90,8 @@ test "the ring holds the window and a whole block more" {
 test "shapes the kernels do not run are refused" {
     try refused(error.UnsupportedDraftConfig, "\"head_dim\": 128", "\"head_dim\": 64");
     try refused(error.UnsupportedDraftConfig, "\"conv_kernel_size\": 2", "\"conv_kernel_size\": 3");
-    try refused(error.UnsupportedDraftConfig, "\"block_size\": 8", "\"block_size\": 16");
+    try refused(error.UnsupportedDraftConfig, "\"block_size\": 8", "\"block_size\": 1");
+    try refused(error.UnsupportedDraftConfig, "\"block_size\": 8", "\"block_size\": 24");
     try refused(error.UnsupportedDraftConfig, "\"selector_top_k\": 16", "\"selector_top_k\": 21");
     try refused(error.UnsupportedDraftConfig, "\"mask_token_id\": 248070", "\"mask_token_id\": 248320");
     try refused(error.UnsupportedDraftConfig, "\"conv_group_size\": 16", "\"conv_group_size\": 3");
@@ -149,4 +150,34 @@ test "is_causal parses as the drafter's block mask; a non-boolean is refused" {
     defer gpa.free(causal);
     try std.testing.expect((try Config.parse(gpa, causal, q27)).causal);
     try refused(error.BadDraftConfig, "\"head_dim\"", "\"is_causal\": 1, \"head_dim\"");
+}
+
+test "block_size 16 and the Muse-Glimmer-1.5-30B DFlash2 config (gqa 4, non-causal) parse cleanly" {
+    const b16 = try edited("\"block_size\": 8", "\"block_size\": 16");
+    defer gpa.free(b16);
+    try std.testing.expectEqual(@as(usize, 16), (try Config.parse(gpa, b16, q27)).block);
+
+    const muse_target: config.Target = .{ .hidden = 6656, .layers = 52, .vocab = 202048 };
+    const muse =
+        \\{"dflash_config": {"block_size": 16, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 201818,
+        \\  "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [1, 13, 25, 37, 49]},
+        \\ "head_dim": 128, "hidden_size": 6656, "intermediate_size": 19968, "is_causal": false,
+        \\ "num_attention_heads": 32, "num_hidden_layers": 5, "num_key_value_heads": 8, "rms_norm_eps": 1e-05,
+        \\ "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "sliding_window": 2048,
+        \\ "vocab_size": 202048}
+    ;
+    const c = try Config.parse(gpa, muse, muse_target);
+    try std.testing.expectEqual(@as(usize, 16), c.block);
+    try std.testing.expectEqual(@as(usize, 6656), c.hidden);
+    try std.testing.expectEqual(@as(usize, 19968), c.intermediate);
+    try std.testing.expectEqual(@as(usize, 5), c.layers);
+    try std.testing.expectEqual(@as(usize, 32), c.heads);
+    try std.testing.expectEqual(@as(usize, 8), c.kv_heads);
+    try std.testing.expectEqual(@as(usize, 4), c.heads / c.kv_heads);
+    try std.testing.expectEqual(@as(usize, 202048), c.vocab);
+    try std.testing.expectEqual(@as(u32, 201818), c.mask);
+    try std.testing.expectEqual(@as(usize, 1664), c.dynamic());
+    try std.testing.expect(!c.causal);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 13, 25, 37, 49 }, c.tapLayers());
+    try std.testing.expect(c.ringRows() >= c.window + c.block);
 }
