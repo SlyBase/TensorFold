@@ -21,8 +21,10 @@ fn Cases(comptime Case: type) type {
             .{ .name = "TF_MG_ATTN4", .raw = "qkvg", .n = 2 },
             .{ .name = "TF_MG_ATTN4", .raw = "o", .n = 3 },
             .{ .name = "TF_MG_ATTN4", .raw = "qg", .n = 4 },
+            .{ .name = "TF_MG_ATTN4", .raw = "qgo", .n = 5 },
             .{ .name = "TF_MG_CUDA_KV", .raw = "bf16", .n = 0 },
             .{ .name = "TF_MG_CUDA_KV", .raw = "i8_wht", .n = 1 },
+            .{ .name = "TF_MG_CUDA_KV", .raw = "fp8_wht", .n = 2 },
         };
     };
 }

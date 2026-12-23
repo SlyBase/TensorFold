@@ -419,8 +419,8 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             }
         }
 
-        // [q | gate] two-term W4A4 + [k | v] W4A16 when TF_MG_ATTN4=qg, else one [q | gate | k | v] prompt GEMM.
-        const use_qg = k.attn4 == .qg and k.w4a4 != null and l.qg != null and l.kv != null and l.qg.? == .nvfp4 and kern.W4a4.eligible2(l.qg.?.nvfp4);
+        // [q|gate] two-term W4A4 + [k|v] W4A16 when TF_MG_ATTN4 splits (qg/qgo), else one [q|gate|k|v] prompt GEMM.
+        const use_qg = k.attn4.splits() and k.w4a4 != null and l.qg != null and l.kv != null and l.qg.? == .nvfp4 and kern.W4a4.eligible2(l.qg.?.nvfp4);
         const one = if (prompt and !use_qg) l.qkvg else null;
         var ld: [4]usize = .{ qw, kvw, kvw, qw };
         var at: [4]u64 = .{ q_raw, k_raw, v_raw, g_raw };
@@ -493,8 +493,8 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             }
         }
 
-        // Elementwise sigmoid attention gate + o_proj (per-head 128-col two-term W4A4 on layers > 0; L0 stays W4A16)
-        const use_o_head2 = li > 0 and k.attn4 == .qg and k.w4a4 != null and l.o == .nvfp4 and kern.W4a4.eligibleHead2(l.o.nvfp4);
+        // Sigmoid gate + o_proj: per-head two-term W4A4 on layers > 0 (qg all rows, qgo decode); qgo prompt uses Pair2.
+        const use_o_head2 = li > 0 and (k.attn4 == .qg or (!prompt and k.attn4 == .qgo)) and k.w4a4 != null and l.o == .nvfp4 and kern.W4a4.eligibleHead2(l.o.nvfp4);
         if (use_o_head2) {
             const o_in = if (ag == null) x.att else x.y;
             const o_gate: u64 = if (ag == null) at[3] else 0;
@@ -536,7 +536,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
         } else try p.mlpW4a16(l, mg, mu, rows);
         // Post-FFN norm, residual add, and next input (or final) norm; fuse next two-term [q | gate] quant when active.
         const next_norm = if (li + 1 < w.layers.len) w.layers[li + 1].input_norm else w.final_norm_scaled;
-        const next_qg = if (li + 1 < w.layers.len and k.attn4 == .qg and k.w4a4 != null) blk: {
+        const next_qg = if (li + 1 < w.layers.len and k.attn4.splits() and k.w4a4 != null) blk: {
             const nl = w.layers[li + 1];
             break :blk nl.qg != null and nl.kv != null and nl.qg.? == .nvfp4 and kern.W4a4.eligible2(nl.qg.?.nvfp4);
         } else false;

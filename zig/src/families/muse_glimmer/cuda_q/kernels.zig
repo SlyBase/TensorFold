@@ -254,32 +254,33 @@ pub const W4a4 = w4a4_mod.W4a4;
 
 /// TF_MG_MLP4: W4A4 prompt MLPs; W4A4 gate|up on all rows, W4A16 down; W4A16; or two-term prompt gate|up (default).
 pub const Mlp4 = enum(u32) { prompt, gate_up, off, two };
-/// Prompt attention mode: --precision keeps W4A16; otherwise unset TF_MG_ATTN4 follows two-term MLP into `qg`.
+/// Prompt attention mode: --precision keeps W4A16; otherwise unset TF_MG_ATTN4 follows two-term MLP into `qgo`.
 pub fn promptAttn(precision: ?Precision, mlp4: Mlp4, attn4_env: ?u32) Attn4 {
     if (precision != null) return .off;
     if (attn4_env) |v| return @fromBackingInt(v);
-    return if (mlp4 == .two) .qg else .off;
+    return if (mlp4 == .two) .qgo else .off;
 }
 
-test "prompt attention: qg follows two-term MLP, --precision keeps W4A16" {
-    try std.testing.expectEqual(Attn4.qg, promptAttn(null, .two, null));
+test "prompt attention: qgo follows two-term MLP, --precision keeps W4A16" {
+    try std.testing.expectEqual(Attn4.qgo, promptAttn(null, .two, null));
     try std.testing.expectEqual(Attn4.off, promptAttn(null, .prompt, null));
-    try std.testing.expectEqual(Attn4.off, promptAttn(.full, .two, @backingInt(Attn4.qg)));
+    try std.testing.expectEqual(Attn4.off, promptAttn(.full, .two, @backingInt(Attn4.qgo)));
     try std.testing.expectEqual(Attn4.off, promptAttn(.checkpoint, .two, null));
     try std.testing.expectEqual(Attn4.off, promptAttn(null, .two, @backingInt(Attn4.off)));
+    try std.testing.expect(Attn4.qgo.splits() and Attn4.qg.splits() and !Attn4.two.splits());
+    try std.testing.expect(Attn4.qgo.takes(false) and !Attn4.qgo.takes(true));
 }
 
-/// TF_MG_ATTN4: prompt attention on W4A16, both qkvg and o two-term, qkvg only, o only, or q|gate two-term + k|v W4A16.
+/// TF_MG_ATTN4: prompt attention on W4A16, two (qkvg+o), qkvg, o, qg (q|gate W4A4 + k|v W4A16), or qgo (qg + o).
 pub const Attn4 = enum(u32) {
-    off,
-    two,
-    qkvg,
-    o,
-    qg,
+    off, two, qkvg, o, qg, qgo,
+
+    /// Whether the prompt's q|gate projection takes two-term rows and k|v W4A16.
+    pub fn splits(a: Attn4) bool { return a == .qg or a == .qgo; }
 
     /// Whether the qkvg (else the o) projection takes two-term rows.
     pub fn takes(a: Attn4, qkvg_proj: bool) bool {
-        return a == .two or a == (if (qkvg_proj) Attn4.qkvg else Attn4.o);
+        return a == .two or a == (if (qkvg_proj) Attn4.qkvg else Attn4.o) or (a == .qgo and !qkvg_proj);
     }
 };
 
