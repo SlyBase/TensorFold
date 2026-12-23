@@ -119,6 +119,10 @@ pub const Options = struct {
     kv_only_final_layer: bool = false,
     emit_logits: bool = true,
     stream_slot: usize = 0,
+    /// Optional device int32 holding live pos0 for cached HIP graph replay (0: use host pos0).
+    pos0_dev: u64 = 0,
+    /// Optional fixed Split-KV count for full-attention layers during graph capture (0: auto).
+    attn_splits: usize = 0,
 };
 
 /// Run one text-only forward pass for `rows` tokens at positions `[pos0, pos0 + rows)`.
@@ -189,15 +193,16 @@ pub fn forwardOpts(
         const vc = try kv.layerPtrSlot(kv.v, opts.stream_slot, i);
         const lslots = kv.layerSlotCount(i);
         const win = cfg.windowPast(i);
-        const needs_stage = win > 0 and rows > 1 and pos0 + rows > lslots;
+        // Always stage sliding layers with rows > 1 under device pos0 so one cached graph covers pos0 <= 2048 and > 2048.
+        const needs_stage = win > 0 and rows > 1 and (opts.pos0_dev != 0 or pos0 + rows > lslots);
         const k_stage: u64 = if (needs_stage) try o.arena.take(rows * kv_dim * 2) else 0;
         const v_stage: u64 = if (needs_stage) try o.arena.take(rows * kv_dim * 2) else 0;
-        try mgl.qkNormRope(o.l, q.ptr, @backingInt(q.kind), k.ptr, @backingInt(k.kind), v.ptr, @backingInt(v.kind), q_rot, kc, vc, k_stage, v_stage, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, eps, cfg.ropeTheta(i), win, o.stream);
+        try mgl.qkNormRopePos(o.l, q.ptr, @backingInt(q.kind), k.ptr, @backingInt(k.kind), v.ptr, @backingInt(v.kind), q_rot, kc, vc, k_stage, v_stage, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, eps, cfg.ropeTheta(i), win, opts.pos0_dev, o.stream);
 
         // PR #11120: on non-final single-slot prefill chunks, break after layer 51 writes K/V (unless tapped).
         if (opts.kv_only_final_layer and i + 1 == cfg.layers and (opts.taps == null or opts.taps.?.slotOf(i) == null)) {
             if (needs_stage) {
-                try mgl.kvCommit(o.l, k_stage, v_stage, kc, vc, rows, cfg.kv_heads, cfg.head_dim, pos0, lslots, win, o.stream);
+                try mgl.kvCommitPos(o.l, k_stage, v_stage, kc, vc, rows, cfg.kv_heads, cfg.head_dim, pos0, lslots, win, opts.pos0_dev, o.stream);
             }
             break;
         }
@@ -206,13 +211,13 @@ pub fn forwardOpts(
             try mgl.causalAttnWmma12(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, o.stream);
         } else {
             const max_klen = if (win > 0) @min(pos0 + rows, win + 1) else (pos0 + rows);
-            const splits = mgl.attnSplits(rows, cfg.heads, max_klen);
+            const splits = if (win > 0) 1 else if (opts.attn_splits > 0) opts.attn_splits else mgl.attnSplits(rows, cfg.heads, max_klen);
             const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * 2) else 0;
             const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * cfg.head_dim) else 0;
-            try mgl.causalAttn(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, part_ml, part_acc, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, splits, o.stream);
+            try mgl.causalAttnPos(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, part_ml, part_acc, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, splits, opts.pos0_dev, o.stream);
         }
         if (needs_stage) {
-            try mgl.kvCommit(o.l, k_stage, v_stage, kc, vc, rows, cfg.kv_heads, cfg.head_dim, pos0, lslots, win, o.stream);
+            try mgl.kvCommitPos(o.l, k_stage, v_stage, kc, vc, rows, cfg.kv_heads, cfg.head_dim, pos0, lslots, win, opts.pos0_dev, o.stream);
         }
         try mgl.mulSigmoid(o.l, att_f32, g.ptr, @backingInt(g.kind), gate_bf16, rows * q_dim, o.stream);
 
@@ -238,7 +243,8 @@ pub fn forwardOpts(
                 if (opts.tap_skip_rows < rows) {
                     const keep_rows = rows - opts.tap_skip_rows;
                     const res_src = res + opts.tap_skip_rows * h * 4;
-                    try mgl.tapRingRow(o.l, res_src, tap_base, keep_rows, h, tr.n_taps, slot, pos0 + opts.tap_skip_rows, tr.rows, o.stream);
+                    const tap_pos_dev: u64 = if (opts.tap_skip_rows == 0) opts.pos0_dev else 0;
+                    try mgl.tapRingRowPos(o.l, res_src, tap_base, keep_rows, h, tr.n_taps, slot, pos0 + opts.tap_skip_rows, tr.rows, tap_pos_dev, o.stream);
                 }
             }
         }

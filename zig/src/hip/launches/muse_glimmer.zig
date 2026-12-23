@@ -70,6 +70,16 @@ pub fn attnSplits(rows: usize, n_q: usize, max_klen: usize) usize {
     return @max(1, @min(max_attn_splits, target));
 }
 
+/// Coarse Split-KV bucket for cached target HIP graphs (keeps topology stable across positions).
+pub fn graphSplitsBucket(max_klen: usize) usize {
+    if (max_klen <= 2048) return 1;
+    const sp = attnSplits(1, 1, max_klen);
+    if (sp <= 8) return 8;
+    if (sp <= 16) return 16;
+    if (sp <= 24) return 24;
+    return 32;
+}
+
 pub fn argmaxPartCount(vocab: usize) usize {
     if (vocab <= 4096) return 1;
     return @min(@as(usize, 64), cdiv(vocab, 4096));
@@ -141,6 +151,27 @@ pub fn qkNormRope(
     try a.add(@as(c_int, @intCast(d))); try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots)));
     try a.add(eps); try a.add(theta); try a.add(@as(c_int, @intCast(window)));
     try a.add(q_kind); try a.add(k_kind); try a.add(v_kind);
+    try a.add(@as(u64, 0));
+    try l.go(l.muse_glimmer.qk_norm_rope, dim(n_q + n_kv, rows, 1), dim(d, 1, 1), 0, s, &a);
+}
+
+pub fn qkNormRopePos(
+    l: *const Launcher, q_in: u64, q_kind: c_int, k_in: u64, k_kind: c_int, v_in: u64, v_kind: c_int,
+    q_out: u64, k_cache: u64, v_cache: u64, k_stage: u64, v_stage: u64,
+    rows: usize, n_q: usize, n_kv: usize, d: usize, pos0: usize, total_slots: usize,
+    eps: f32, theta: f32, window: usize, pos0_dev: u64, s: S,
+) Error!void {
+    if (rows == 0 or n_q == 0 or n_kv == 0 or d == 0 or d > 256 or (d & 1) != 0) return invalid("mg_qk_norm_rope");
+    if (total_slots == 0 or (pos0_dev == 0 and window == 0 and pos0 + rows > total_slots)) return invalid("mg_qk_norm_rope slots");
+    var a: Args = .{};
+    try a.add(q_in); try a.add(k_in); try a.add(v_in);
+    try a.add(q_out); try a.add(k_cache); try a.add(v_cache);
+    try a.add(k_stage); try a.add(v_stage);
+    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_q))); try a.add(@as(c_int, @intCast(n_kv)));
+    try a.add(@as(c_int, @intCast(d))); try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots)));
+    try a.add(eps); try a.add(theta); try a.add(@as(c_int, @intCast(window)));
+    try a.add(q_kind); try a.add(k_kind); try a.add(v_kind);
+    try a.add(pos0_dev);
     try l.go(l.muse_glimmer.qk_norm_rope, dim(n_q + n_kv, rows, 1), dim(d, 1, 1), 0, s, &a);
 }
 
@@ -163,6 +194,20 @@ pub fn kvCommit(
     try a.add(k_stage); try a.add(v_stage); try a.add(k_cache); try a.add(v_cache);
     try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_kv))); try a.add(@as(c_int, @intCast(d)));
     try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots))); try a.add(@as(c_int, @intCast(window)));
+    try a.add(@as(u64, 0));
+    try l.go(l.muse_glimmer.kv_commit, dim(n_kv, rows, 1), dim(d, 1, 1), 0, s, &a);
+}
+
+pub fn kvCommitPos(
+    l: *const Launcher, k_stage: u64, v_stage: u64, k_cache: u64, v_cache: u64,
+    rows: usize, n_kv: usize, d: usize, pos0: usize, total_slots: usize, window: usize, pos0_dev: u64, s: S,
+) Error!void {
+    if (rows == 0 or n_kv == 0 or d == 0 or d > 256 or total_slots == 0) return invalid("mg_kv_commit");
+    var a: Args = .{};
+    try a.add(k_stage); try a.add(v_stage); try a.add(k_cache); try a.add(v_cache);
+    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_kv))); try a.add(@as(c_int, @intCast(d)));
+    try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots))); try a.add(@as(c_int, @intCast(window)));
+    try a.add(pos0_dev);
     try l.go(l.muse_glimmer.kv_commit, dim(n_kv, rows, 1), dim(d, 1, 1), 0, s, &a);
 }
 
@@ -197,6 +242,34 @@ pub fn causalAttn(
     try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_q))); try a.add(@as(c_int, @intCast(n_kv)));
     try a.add(@as(c_int, @intCast(d))); try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots)));
     try a.add(sm_scale); try a.add(@as(c_int, @intCast(window))); try a.add(@as(c_int, @intCast(splits)));
+    try a.add(@as(u64, 0));
+    const q_blocks = cdiv(n_q, attn_warps);
+    try l.go(l.muse_glimmer.causal_attn, dim(q_blocks, rows, splits), dim(attn_warps * 32, 1, 1), 0, s, &a);
+    if (splits > 1) {
+        var b: Args = .{};
+        try b.add(part_ml); try b.add(part_acc); try b.add(out);
+        try b.add(@as(c_int, @intCast(rows))); try b.add(@as(c_int, @intCast(n_q))); try b.add(@as(c_int, @intCast(d)));
+        try b.add(@as(c_int, @intCast(splits)));
+        try l.go(l.muse_glimmer.causal_attn_reduce, dim(q_blocks, rows, 1), dim(attn_warps * 32, 1, 1), 0, s, &b);
+    }
+}
+
+pub fn causalAttnPos(
+    l: *const Launcher, q_in: u64, k_cache: u64, v_cache: u64, k_stage: u64, v_stage: u64,
+    out: u64, part_ml: u64, part_acc: u64, rows: usize, n_q: usize, n_kv: usize, d: usize,
+    pos0: usize, total_slots: usize, sm_scale: f32, window: usize, splits: usize, pos0_dev: u64, s: S,
+) Error!void {
+    if (rows == 0 or n_q == 0 or n_kv == 0 or n_q % n_kv != 0 or d == 0 or d > 256) return invalid("mg_causal_attn");
+    if (total_slots == 0 or splits == 0 or (pos0_dev == 0 and window == 0 and pos0 + rows > total_slots)) return invalid("mg_causal_attn slots");
+    if (splits > 1 and (part_ml == 0 or part_acc == 0)) return invalid("mg_causal_attn splits");
+    var a: Args = .{};
+    try a.add(q_in); try a.add(k_cache); try a.add(v_cache);
+    try a.add(k_stage); try a.add(v_stage);
+    try a.add(out); try a.add(part_ml); try a.add(part_acc);
+    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_q))); try a.add(@as(c_int, @intCast(n_kv)));
+    try a.add(@as(c_int, @intCast(d))); try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots)));
+    try a.add(sm_scale); try a.add(@as(c_int, @intCast(window))); try a.add(@as(c_int, @intCast(splits)));
+    try a.add(pos0_dev);
     const q_blocks = cdiv(n_q, attn_warps);
     try l.go(l.muse_glimmer.causal_attn, dim(q_blocks, rows, splits), dim(attn_warps * 32, 1, 1), 0, s, &a);
     if (splits > 1) {
@@ -315,5 +388,21 @@ pub fn tapRingRow(
     try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(hidden)));
     try a.add(@as(c_int, @intCast(n_taps))); try a.add(@as(c_int, @intCast(slot)));
     try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(ring_rows)));
+    try a.add(@as(u64, 0));
+    try l.go(l.muse_glimmer.tap_ring_row, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
+pub fn tapRingRowPos(
+    l: *const Launcher, res: u64, ring: u64, rows: usize, hidden: usize,
+    n_taps: usize, slot: usize, pos0: usize, ring_rows: usize, pos0_dev: u64, s: S,
+) Error!void {
+    if (rows == 0) return;
+    if (hidden == 0 or n_taps == 0 or slot >= n_taps or ring_rows == 0) return invalid("mg_tap_ring_row");
+    var a: Args = .{};
+    try a.add(res); try a.add(ring);
+    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(hidden)));
+    try a.add(@as(c_int, @intCast(n_taps))); try a.add(@as(c_int, @intCast(slot)));
+    try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(ring_rows)));
+    try a.add(pos0_dev);
     try l.go(l.muse_glimmer.tap_ring_row, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
 }

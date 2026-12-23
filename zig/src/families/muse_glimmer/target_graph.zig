@@ -3,17 +3,21 @@ const std = @import("std");
 const hip = @import("hip");
 
 pub const Phase = enum { verify, keep, head };
-pub const Key = struct { phase: Phase, rows: usize };
+pub const Key = struct {
+    phase: Phase,
+    rows: usize,
+    slot: u8 = 0,
+    taps: bool = false,
+    last_only: bool = false,
+    splits: u8 = 1,
+};
 const Graphs = hip.graph_cache.CacheOf(Key, u8, hip.graph_split.Split);
 
-pub const row_buckets = [_]usize{ 1, 2, 4, 8, 12, 16 };
+pub const row_buckets = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
 
-/// Whether `rows` hits one of Muse-Glimmer's target HIP graph capture buckets.
+/// Whether `rows` hits one of Muse-Glimmer's cached target HIP graph row counts (exact 1..16).
 pub fn isGraphRowBucket(rows: usize) bool {
-    return switch (rows) {
-        1, 2, 4, 8, 12, 16 => true,
-        else => false,
-    };
+    return rows >= 1 and rows <= 16;
 }
 
 /// Sliding-window KV wrap with rows > 1 triggers dynamic k_stage/v_stage + kvCommit: fall back eager.
@@ -87,12 +91,23 @@ pub const TargetGraph = struct {
         return .{ .gpa = t.graphs.gpa, .pieces = pieces, .comm = null };
     }
 
-    /// Capture, update in place, or re-instantiate on topology change; restore host mark and fall back eager on capture failure.
+    /// Replay cached exec graph directly for void bodies (device pos0 updated via pinned H2D node);
+    /// capture once per Key, restore host mark and fall back eager on capture failure.
     pub fn submit(t: *TargetGraph, comptime Out: type, key: Key, s: hip.Stream, ctx: anytype, comptime body: fn (@TypeOf(ctx)) anyerror!Out) !Out {
         errdefer t.host_done = false;
         if (key.phase != .keep) t.host_done = false;
         const entry = try t.graphs.find(key);
         if (entry.state == .failed) return body(ctx);
+        if (comptime Out == void) {
+            if (entry.exec) |split| {
+                split.launchOn(s) catch |err| {
+                    t.graphs.revoke(entry);
+                    return err;
+                };
+                t.graphs.replayed += 1;
+                return;
+            }
+        }
         hip.graph.beginCapture(s, .thread_local) catch {
             t.graphs.revoke(entry);
             return body(ctx);
@@ -242,9 +257,9 @@ const Mock = struct {
     }
 };
 
-test "TargetGraph admits Muse row buckets 1,2,4,8,12,16 and rejects dynamic sliding stage" {
+test "TargetGraph admits Muse exact rows 1..16 and checks dynamic sliding stage helper" {
     for (row_buckets) |r| try std.testing.expect(isGraphRowBucket(r));
-    for ([_]usize{ 0, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 32 }) |r| try std.testing.expect(!isGraphRowBucket(r));
+    for ([_]usize{ 0, 17, 32 }) |r| try std.testing.expect(!isGraphRowBucket(r));
     try std.testing.expect(!hasDynamicStage(0, 16, 4096, 2048));
     try std.testing.expect(!hasDynamicStage(2047, 1, 4096, 2048));
     try std.testing.expect(!hasDynamicStage(2047, 16, 2032, 2048));
@@ -309,4 +324,45 @@ test "TargetGraph captures, updates, re-instantiates on topology change, and rem
     calls = 0;
     try std.testing.expectError(error.BodyFail, tg.submit(u32, .{ .phase = .verify, .rows = 4 }, s, ctx, Ctx.body));
     try std.testing.expectEqual(@as(usize, 0), calls);
+}
+
+test "TargetGraph replays cached void exec without re-capture or update and separates keys" {
+    Mock.reset();
+    const r = Mock.runtime();
+    const s: hip.Stream = .{ .r = &r, .handle = @ptrFromInt(8) };
+    var tg = try TargetGraph.init(std.testing.allocator, &r);
+    defer tg.deinit();
+    const Ctx = struct {
+        calls: *usize,
+        pub fn save(c: @This()) usize {
+            return c.calls.*;
+        }
+        pub fn restore(c: @This(), m: usize) void {
+            c.calls.* = m;
+        }
+        fn body(c: @This()) anyerror!void {
+            c.calls.* += 1;
+        }
+    };
+    var calls: usize = 0;
+    const ctx: Ctx = .{ .calls = &calls };
+    const k8: Key = .{ .phase = .verify, .rows = 8, .slot = 0, .taps = true, .splits = 1 };
+    try tg.submit(void, k8, s, ctx, Ctx.body);
+    try std.testing.expectEqual(@as(usize, 1), Mock.exec_n);
+    try std.testing.expectEqual(@as(usize, 1), Mock.launches);
+    try std.testing.expectEqual(@as(usize, 0), Mock.updates);
+    try std.testing.expectEqual(@as(usize, 1), calls);
+    // Replays reuse cached exec directly without re-running capture body or exec update.
+    try tg.submit(void, k8, s, ctx, Ctx.body);
+    try tg.submit(void, k8, s, ctx, Ctx.body);
+    try std.testing.expectEqual(@as(usize, 1), Mock.exec_n);
+    try std.testing.expectEqual(@as(usize, 0), Mock.updates);
+    try std.testing.expectEqual(@as(usize, 3), Mock.launches);
+    try std.testing.expectEqual(@as(usize, 2), tg.graphs.replayed);
+    try std.testing.expectEqual(@as(usize, 1), calls);
+    // Different splits bucket or slot captures a separate graph exec.
+    const k8_sp: Key = .{ .phase = .verify, .rows = 8, .slot = 0, .taps = true, .splits = 16 };
+    try tg.submit(void, k8_sp, s, ctx, Ctx.body);
+    try std.testing.expectEqual(@as(usize, 2), Mock.exec_n);
+    try std.testing.expectEqual(@as(usize, 2), calls);
 }

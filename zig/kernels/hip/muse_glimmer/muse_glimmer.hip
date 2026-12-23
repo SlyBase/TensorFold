@@ -286,8 +286,10 @@ extern "C" __global__ void __launch_bounds__(256) mg_qk_norm_rope(
     const void* q_in, const void* k_in, const void* v_in,
     float* q_out, uint16_t* k_cache, uint16_t* v_cache,
     uint16_t* k_stage, uint16_t* v_stage,
-    int rows, int n_q, int n_kv, int d, int pos0, int total_slots,
-    float eps, float theta, int window, int q_kind, int k_kind, int v_kind) {
+    int rows, int n_q, int n_kv, int d, int pos0_arg, int total_slots,
+    float eps, float theta, int window, int q_kind, int k_kind, int v_kind,
+    const int32_t* pos0_ptr) {
+    const int pos0 = pos0_ptr ? *pos0_ptr : pos0_arg;
     const int r = blockIdx.y;
     const int h = blockIdx.x;
     if (r >= rows) return;
@@ -353,7 +355,9 @@ extern "C" __global__ void __launch_bounds__(256) mg_qk_norm_rope(
 extern "C" __global__ void __launch_bounds__(256) mg_kv_commit(
     const uint16_t* k_stage, const uint16_t* v_stage,
     uint16_t* k_cache, uint16_t* v_cache,
-    int rows, int n_kv, int d, int pos0, int total_slots, int window) {
+    int rows, int n_kv, int d, int pos0_arg, int total_slots, int window,
+    const int32_t* pos0_ptr) {
+    const int pos0 = pos0_ptr ? *pos0_ptr : pos0_arg;
     const int kh = blockIdx.x;
     const int r = blockIdx.y;
     const int tid = threadIdx.x;
@@ -369,8 +373,9 @@ extern "C" __global__ void __launch_bounds__(kAttnThreads) mg_causal_attn(
     const float* q_in, const uint16_t* k_cache, const uint16_t* v_cache,
     const uint16_t* k_stage, const uint16_t* v_stage,
     float* out, float* part_ml, float* part_acc,
-    int rows, int n_q, int n_kv, int d, int pos0, int total_slots,
-    float sm_scale, int window, int num_splits) {
+    int rows, int n_q, int n_kv, int d, int pos0_arg, int total_slots,
+    float sm_scale, int window, int num_splits, const int32_t* pos0_ptr) {
+    const int pos0 = pos0_ptr ? *pos0_ptr : pos0_arg;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int h = static_cast<int>(blockIdx.x) * kAttnWarps + warp;
@@ -852,7 +857,9 @@ extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12(
 
 extern "C" __global__ void __launch_bounds__(kBlock) mg_tap_ring_row(
     const float* res, uint16_t* ring,
-    int rows, int hidden, int n_taps, int slot, int pos0, int ring_rows) {
+    int rows, int hidden, int n_taps, int slot, int pos0_arg, int ring_rows,
+    const int32_t* pos0_ptr) {
+    const int pos0 = pos0_ptr ? *pos0_ptr : pos0_arg;
     const int r = blockIdx.x;
     if (r >= rows) return;
     const int ring_row = (pos0 + r) % ring_rows;

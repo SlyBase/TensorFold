@@ -160,6 +160,8 @@ const Engine = struct {
     target_graph: ?target_graph_mod.TargetGraph = null,
     ids_host: ?hip.HostBuffer = null,
     tok_host: ?hip.HostBuffer = null,
+    pos_host: ?hip.HostBuffer = null,
+    pos_buf: ?hip.DeviceBuffer = null,
     draft_active: bool = false,
     logits_owner: ?usize = null,
     slots: StreamSlots = .{},
@@ -176,6 +178,8 @@ const Engine = struct {
         if (e.draft2b) |*sc| sc.deinit();
         if (e.tap_ring) |*tr| tr.deinit();
         e.tokens_by_handle.deinit(e.gpa);
+        if (e.pos_buf) |*db| db.free();
+        if (e.pos_host) |*hb| hb.free();
         if (e.tok_host) |*hb| hb.free();
         if (e.ids_host) |*hb| hb.free();
         e.tok_buf.free();
@@ -229,9 +233,9 @@ const Engine = struct {
     }
 
     fn canCapture(e: *const Engine, rows: usize, pos0: usize) bool {
-        if (e.target_graph == null or e.ids_host == null or e.tok_host == null) return false;
+        _ = pos0;
+        if (e.target_graph == null or e.ids_host == null or e.tok_host == null or e.pos_host == null or e.pos_buf == null) return false;
         if (!target_graph_mod.isGraphRowBucket(rows)) return false;
-        if (target_graph_mod.hasDynamicStage(e.weights.cfg.window, rows, pos0, e.weights.cfg.window + 1)) return false;
         return true;
     }
 
@@ -256,17 +260,22 @@ const Engine = struct {
             try tg.beforeRound(e.stream);
             const ih = e.ids_host.?;
             const th = e.tok_host.?;
+            const ph = e.pos_host.?;
+            const splits = hip.launches.muse_glimmer.graphSplitsBucket(pos0 + ids.len);
             const ids_dst = ih.slice(i32);
             for (ids, 0..) |tok, i| ids_dst[i] = @intCast(tok);
+            ph.slice(i32)[0] = @intCast(pos0);
             const Ctx = struct {
                 eng: *Engine,
                 pos0: usize,
                 rows: usize,
                 head_rows: usize,
                 last_only: bool,
+                splits: usize,
                 opts: fwd.Options,
                 ih_view: hip.HostBuffer,
                 th_view: hip.HostBuffer,
+                ph_view: hip.HostBuffer,
                 pub fn save(c: @This()) usize {
                     return c.eng.arena.used;
                 }
@@ -277,7 +286,11 @@ const Engine = struct {
                     const eng = c.eng;
                     eng.arena.reset();
                     try eng.ids_buf.uploadAsync(0, c.ih_view, eng.stream);
-                    try fwd.forwardOpts(eng.makeOps(false), &eng.weights, &eng.kv, eng.ids_buf.base(), c.pos0, c.rows, eng.logits_buf.base(), c.last_only, c.opts);
+                    try eng.pos_buf.?.uploadAsync(0, c.ph_view, eng.stream);
+                    var opts_g = c.opts;
+                    opts_g.pos0_dev = eng.pos_buf.?.base();
+                    opts_g.attn_splits = c.splits;
+                    try fwd.forwardOpts(eng.makeOps(false), &eng.weights, &eng.kv, eng.ids_buf.base(), c.pos0, c.rows, eng.logits_buf.base(), c.last_only, opts_g);
                     const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
                     const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.head_rows * parts) else 0;
                     const part_i: u64 = if (parts > 1) try eng.arena.of(i32, c.head_rows * parts) else 0;
@@ -285,15 +298,17 @@ const Engine = struct {
                     try eng.tok_buf.downloadAsync(0, c.th_view, eng.stream);
                 }
             };
-            try tg.submit(void, .{ .phase = .head, .rows = ids.len }, e.stream, Ctx{
+            try tg.submit(void, .{ .phase = .head, .rows = ids.len, .slot = @intCast(slot), .taps = fwd_opts.taps != null, .last_only = last_only, .splits = @intCast(splits) }, e.stream, Ctx{
                 .eng = e,
                 .pos0 = pos0,
                 .rows = ids.len,
                 .head_rows = head_rows,
                 .last_only = last_only,
+                .splits = splits,
                 .opts = fwd_opts,
                 .ih_view = ih.view(0, ids.len * 4),
                 .th_view = th.view(0, head_rows * 4),
+                .ph_view = ph.view(0, 4),
             }, Ctx.body);
             try e.stream.synchronizeSpin();
             tg.afterRead();
@@ -383,16 +398,21 @@ const Engine = struct {
             try tg.beforeRound(e.stream);
             const ih = e.ids_host.?;
             const th = e.tok_host.?;
+            const ph = e.pos_host.?;
+            const splits = hip.launches.muse_glimmer.graphSplitsBucket(pos0 + ids.len);
             const ids_dst = ih.slice(i32);
             for (ids, 0..) |tok, i| ids_dst[i] = @intCast(tok);
+            ph.slice(i32)[0] = @intCast(pos0);
             const Ctx = struct {
                 eng: *Engine,
                 slot: usize,
                 pos0: usize,
                 rows: usize,
+                splits: usize,
                 tap_ptr: ?*const taps_mod.TapRing,
                 ih_view: hip.HostBuffer,
                 th_view: hip.HostBuffer,
+                ph_view: hip.HostBuffer,
                 pub fn save(c: @This()) usize {
                     return c.eng.arena.used;
                 }
@@ -403,12 +423,15 @@ const Engine = struct {
                     const eng = c.eng;
                     eng.arena.reset();
                     try eng.ids_buf.uploadAsync(0, c.ih_view, eng.stream);
+                    try eng.pos_buf.?.uploadAsync(0, c.ph_view, eng.stream);
                     try fwd.forwardOpts(eng.makeOps(false), &eng.weights, &eng.kv, eng.ids_buf.base(), c.pos0, c.rows, eng.logits_buf.base(), false, .{
                         .taps = c.tap_ptr,
                         .tap_skip_rows = 0,
                         .kv_only_final_layer = false,
                         .emit_logits = true,
                         .stream_slot = c.slot,
+                        .pos0_dev = eng.pos_buf.?.base(),
+                        .attn_splits = c.splits,
                     });
                     const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
                     const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.rows * parts) else 0;
@@ -417,14 +440,16 @@ const Engine = struct {
                     try eng.tok_buf.downloadAsync(0, c.th_view, eng.stream);
                 }
             };
-            try tg.submit(void, .{ .phase = .verify, .rows = ids.len }, e.stream, Ctx{
+            try tg.submit(void, .{ .phase = .verify, .rows = ids.len, .slot = @intCast(slot), .taps = tap_ptr != null, .last_only = false, .splits = @intCast(splits) }, e.stream, Ctx{
                 .eng = e,
                 .slot = slot,
                 .pos0 = pos0,
                 .rows = ids.len,
+                .splits = splits,
                 .tap_ptr = tap_ptr,
                 .ih_view = ih.view(0, ids.len * 4),
                 .th_view = th.view(0, ids.len * 4),
+                .ph_view = ph.view(0, 4),
             }, Ctx.body);
             e.logits_owner = null;
             if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, pos0, ids.len);
@@ -799,6 +824,10 @@ pub fn open(
     errdefer if (!owned_by_e) if (ids_host) |*hb| hb.free();
     var tok_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, verify_tile_rows * 4) else null;
     errdefer if (!owned_by_e) if (tok_host) |*hb| hb.free();
+    var pos_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, 4) else null;
+    errdefer if (!owned_by_e) if (pos_host) |*hb| hb.free();
+    var pos_buf: ?hip.DeviceBuffer = if (use_graphs) try hip.DeviceBuffer.alloc(&driver, 4) else null;
+    errdefer if (!owned_by_e) if (pos_buf) |*db| db.free();
     var target_graph: ?target_graph_mod.TargetGraph = if (use_graphs) try target_graph_mod.TargetGraph.init(gpa, &driver) else null;
     errdefer if (!owned_by_e) if (target_graph) |*tg| tg.deinit();
 
@@ -817,6 +846,8 @@ pub fn open(
         .target_graph = target_graph,
         .ids_host = ids_host,
         .tok_host = tok_host,
+        .pos_host = pos_host,
+        .pos_buf = pos_buf,
         .logits_rows_cap = logits_rows_cap,
         .context = ctx_len,
         .device_index = dev.index,
