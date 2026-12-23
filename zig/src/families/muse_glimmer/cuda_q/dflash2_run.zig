@@ -250,10 +250,10 @@ fn holdBatch(self: *Drafter, items: []const dr.Hold) !void {
     const vals = self.h_vals;
     const ids = self.h_ids;
     const hid = self.h_hid;
+    try self.d.check(self.d.api.cuMemcpyDtoHAsync_v2(vals[0 .. n1 * 16].ptr, self.vals, n1 * 16 * 4, self.s.handle), "cuMemcpyDtoHAsync");
+    try self.d.check(self.d.api.cuMemcpyDtoHAsync_v2(ids[0 .. n1 * 16].ptr, self.top_ids, n1 * 16 * 4, self.s.handle), "cuMemcpyDtoHAsync");
+    try self.d.check(self.d.api.cuMemcpyDtoHAsync_v2(hid[0 .. n1 * 256].ptr, self.hid, n1 * 256 * 2, self.s.handle), "cuMemcpyDtoHAsync");
     try self.s.synchronize();
-    try self.d.check(self.d.api.cuMemcpyDtoH_v2(vals[0 .. n1 * 16].ptr, self.vals, n1 * 16 * 4), "cuMemcpyDtoH");
-    try self.d.check(self.d.api.cuMemcpyDtoH_v2(ids[0 .. n1 * 16].ptr, self.top_ids, n1 * 16 * 4), "cuMemcpyDtoH");
-    try self.d.check(self.d.api.cuMemcpyDtoH_v2(hid[0 .. n1 * 256].ptr, self.hid, n1 * 256 * 2), "cuMemcpyDtoH");
 
     for (items, ls[0..S], 0..) |it, l, j| {
         const off = j * draft_depth;
@@ -482,13 +482,15 @@ pub fn calibrate(self: *Drafter) !dr.Facts {
     const one = [_]*Lane{l};
     const p = [_]u32{0};
     const a = [_]u64{0};
-    var block_ms: f64 = 0;
-    for (0..3) |run| {
+    var block_ms_samples: [3]f64 = undefined;
+    for (0..4) |run| {
         const t0 = nowNs(self.io);
         try runBlock(self, &one, &p, &a);
         try self.s.synchronize();
-        if (run == 2) block_ms = msSince(self.io, t0);
+        if (run > 0) block_ms_samples[run - 1] = msSince(self.io, t0);
     }
+    std.mem.sort(f64, &block_ms_samples, {}, std.sort.asc(f64));
+    const block_ms = block_ms_samples[1];
     // The block's graph at every stream count, so no round waits for a capture
     const same: [max_batch]*Lane = @splat(l);
     const none: [max_batch]u32 = @splat(0);
@@ -546,8 +548,9 @@ pub fn calibrate(self: *Drafter) !dr.Facts {
         cost.* = .{ .width = w, .ms = ms[1] };
     }
     self.n_shared = dc.shared_widths.len;
-    std.log.info("Muse Glimmer 1.5 DFlash-2 shared verify: 24/32/48/64/96/128/192/256 rows in {d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2} ms", .{
-        self.shared[0].ms, self.shared[1].ms, self.shared[2].ms, self.shared[3].ms, self.shared[4].ms, self.shared[5].ms, self.shared[6].ms, self.shared[7].ms,
+    std.log.info("Muse Glimmer 1.5 DFlash-2 shared verify: 17/24/32/48/64/65/96/128/129/192/193/256 rows in {d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2}/{d:.2} ms", .{
+        self.shared[0].ms, self.shared[1].ms, self.shared[2].ms, self.shared[3].ms, self.shared[4].ms, self.shared[5].ms,
+        self.shared[6].ms, self.shared[7].ms, self.shared[8].ms, self.shared[9].ms, self.shared[10].ms, self.shared[11].ms,
     });
     std.log.info("Muse Glimmer 1.5 DFlash-2 calibrated: verify 1..16 rows in {d:.2}..{d:.2} ms, draft block {d:.2} ms ({d:.3} ms/draft)", .{
         self.costs[0].ms, self.costs[windows - 1].ms, block_ms, self.step_ms,

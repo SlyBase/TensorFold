@@ -32,6 +32,7 @@ pub const Tree = extern struct { first: u32, rows: u32, budget: u32, eos_first: 
 /// tree_round.cu's kernels, resolved from the loaded `tree_round` module (kernels.tree_round).
 pub const Kernels = struct {
     argmax_fn: Function,
+    argmax_softcap_fn: Function,
     match_fn: Function,
     keep_fn: Function,
     gather_fn: Function,
@@ -39,7 +40,7 @@ pub const Kernels = struct {
     ids_fn: Function,
 
     pub fn resolve(mod: Module) !Kernels {
-        return .{ .argmax_fn = try mod.function("tf_round_bf16_argmax"), .match_fn = try mod.function("tf_tree_round_match"), .keep_fn = try mod.function("tf_round_keep_rows"), .gather_fn = try mod.function("tf_round_gather_rows"), .head_fn = try mod.function("tf_round_keep_head"), .ids_fn = try mod.function("tf_round_pick_ids") };
+        return .{ .argmax_fn = try mod.function("tf_round_bf16_argmax"), .argmax_softcap_fn = try mod.function("tf_round_bf16_argmax_softcap"), .match_fn = try mod.function("tf_tree_round_match"), .keep_fn = try mod.function("tf_round_keep_rows"), .gather_fn = try mod.function("tf_round_gather_rows"), .head_fn = try mod.function("tf_round_keep_head"), .ids_fn = try mod.function("tf_round_pick_ids") };
     }
 
     /// ids i32 [rows]: each pick's token, or `fallback` for one with none (its flag stays in the picks).
@@ -64,6 +65,19 @@ pub const Kernels = struct {
         a.add(@as(u32, @intCast(vocab)));
         a.add(@as(u32, @intCast(stride)));
         try launch_.launch(g.argmax_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+    }
+
+    /// Fused softcap + argmax: bit-exact to tf_softcap_rows(cap) followed by argmax(), without writing logits.
+    pub fn argmaxSoftcap(g: *const Kernels, s: Stream, logits: u64, picks: u64, rows: usize, vocab: usize, stride: usize, cap: f32) !void {
+        if (rows == 0) return;
+        if (vocab == 0 or stride < vocab or !(cap > 0)) return error.BadRoundShape;
+        var a: launch_.Args = .{};
+        a.add(logits);
+        a.add(picks);
+        a.add(@as(u32, @intCast(vocab)));
+        a.add(@as(u32, @intCast(stride)));
+        a.add(cap);
+        try launch_.launch(g.argmax_softcap_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
     }
 
     /// results[t] for `count` trees (Tree [count] at `trees`): each tree's verified path and emitted tokens.

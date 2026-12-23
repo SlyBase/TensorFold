@@ -23,8 +23,8 @@ pub const max_batch: usize = 16; // streams drafted in one GPU batch (16 * 16 = 
 pub const absorb_rows: usize = 512;
 pub const max_pieces: usize = 64;
 pub const windows: usize = 16;
-/// Shared verify rows timed at load past the windows (a round of several streams), up to the model's round rows.
-pub const shared_widths = [_]u32{ 24, 32, 48, 64, 96, 128, 192, 256 };
+/// Shared verify rows timed at load past the windows (including GEMM tile steps 17, 65, 129, 193).
+pub const shared_widths = [_]u32{ 17, 24, 32, 48, 64, 65, 96, 128, 129, 192, 193, 256 };
 
 /// DFlash-2 draft config parsed from the assistant checkpoint config.json.
 pub const DConfig = struct {
@@ -280,10 +280,27 @@ pub fn selWalk(
             const b = succ[@as(usize, id) * rank ..][0..rank];
             var pair: f32 = 0;
             var g: usize = 0;
-            while (g < rank) : (g += 32) {
-                var part: f32 = 0;
-                for (ah[g..][0..32], b[g..][0..32]) |x, y| part += x * bfr.value(y);
-                pair += part;
+            if (rank % 32 == 0) {
+                const V8f = @Vector(8, f32);
+                const V8u = @Vector(8, u32);
+                const V8h = @Vector(8, u16);
+                const sh16: @Vector(8, u5) = @splat(16);
+                while (g < rank) : (g += 32) {
+                    var acc: V8f = @splat(0);
+                    inline for (0..4) |k| {
+                        const ax: V8f = ah[g + k * 8 ..][0..8].*;
+                        const bh: V8h = b[g + k * 8 ..][0..8].*;
+                        const by: V8f = @bitCast(@as(V8u, bh) << sh16);
+                        acc = @mulAdd(V8f, ax, by, acc);
+                    }
+                    pair += @reduce(.Add, acc);
+                }
+            } else {
+                while (g < rank) : (g += 32) {
+                    var part: f32 = 0;
+                    for (ah[g..][0..32], b[g..][0..32]) |x, y| part += x * bfr.value(y);
+                    pair += part;
+                }
             }
             const s = values[e * top + cand_i] + pair;
             scores[cand_i] = s;

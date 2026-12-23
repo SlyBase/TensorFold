@@ -42,6 +42,11 @@ pub const W4a4 = struct {
     gemm2_swiglu_d256: Function,
     gemm2_d16: Function,
     gemm2_d64: Function,
+    gemm2_d64w: Function,
+    gate_quant2_head128: Function,
+    gemm2_head128_s3: Function,
+    gemm2_head128_s4: Function,
+    gemm2_head128_n192: Function,
     add_rms_quant2: Function,
     rms_add_rms_quant2: Function,
 
@@ -77,6 +82,9 @@ pub const W4a4 = struct {
     pub const smem2_d256: u32 = shared2BM(256, 4, 1, 2);
     pub const smem2_d16n: u32 = shared2BM(16, 4, 2, 1);
     pub const smem2_d64n: u32 = shared2BM(64, 4, 1, 1);
+    pub const smem2_h64s3: u32 = shared2BM(64, 3, 1, 2);
+    pub const smem2_h64s4: u32 = shared2BM(64, 4, 1, 2);
+    pub const smem2_h128n192: u32 = shared2BM(128, 3, 1, 3);
     /// Decode gate|up: 128-column tiles (64 SwiGLU features), three stages.
     pub const smem_decode: u32 = shared(3, 2);
 
@@ -108,6 +116,11 @@ pub const W4a4 = struct {
             .gemm2_swiglu_d256 = try mod.function("tf_mg4_gemm2_swiglu_d256"),
             .gemm2_d16 = try mod.function("tf_mg4_gemm2_d16"),
             .gemm2_d64 = try mod.function("tf_mg4_gemm2_d64"),
+            .gemm2_d64w = try mod.function("tf_mg4_gemm2_d64w"),
+            .gate_quant2_head128 = try mod.function("tf_mg4_gate_quant2_head128"),
+            .gemm2_head128_s3 = try mod.function("tf_mg4_gemm2_head128_s3"),
+            .gemm2_head128_s4 = try mod.function("tf_mg4_gemm2_head128_s4"),
+            .gemm2_head128_n192 = try mod.function("tf_mg4_gemm2_head128_n192"),
             .add_rms_quant2 = try mod.function("tf_mg4_add_rms_quant2"),
             .rms_add_rms_quant2 = try mod.function("tf_mg4_rms_add_rms_quant2"),
         };
@@ -127,6 +140,10 @@ pub const W4a4 = struct {
         try q.gemm2_swiglu_d256.allowDynamicShared(smem2_d256);
         try q.gemm2_d16.allowDynamicShared(smem2_d16n);
         try q.gemm2_d64.allowDynamicShared(smem2_d64n);
+        try q.gemm2_d64w.allowDynamicShared(smem2_d64);
+        try q.gemm2_head128_s3.allowDynamicShared(smem2_h64s3);
+        try q.gemm2_head128_s4.allowDynamicShared(smem2_h64s4);
+        try q.gemm2_head128_n192.allowDynamicShared(smem2_h128n192);
         return q;
     }
 
@@ -139,6 +156,35 @@ pub const W4a4 = struct {
 
     /// Whether `w` takes two-term rows: NVFP4 qmm.pack, 64-input steps, 64-feature tiles.
     pub fn eligible2(w: cuda.qmmf.Weight) bool { return w.mode == .fp4 and w.k % 64 == 0 and w.n % 64 == 0; }
+
+    /// Whether `w` takes per-head (128-col) two-term rows (o_proj): NVFP4, 128-input heads, 64-feature tiles.
+    pub fn eligibleHead2(w: cuda.qmmf.Weight) bool { return w.mode == .fp4 and w.k % 128 == 0 and w.n % 64 == 0; }
+
+    /// Fused output gate (when gate != 0) + per-head 128-col two-term W4A4 o_proj; bit-exact across row counts.
+    pub fn oHead2(q: *const W4a4, s: Stream, att: u64, gate: u64, gate_ld: usize, w: cuda.qmmf.Weight, codes: u64, sf: u64, inv_head: u64, out: u64, rows: usize) !void {
+        if (rows == 0) return;
+        const pdl = rows <= 256;
+        var qa: Args = .{};
+        qa.add(att);
+        qa.add(gate);
+        qa.add(int(gate_ld));
+        qa.add(int(w.k));
+        for ([_]u64{ codes, sf, inv_head }) |v| qa.add(v);
+        const head_blocks = (w.k / 128 + 7) / 8;
+        try goDep(q.gate_quant2_head128, s, .{ rows, head_blocks, 1 }, 256, 0, &qa, pdl);
+        const use_n192 = rows > 64 and rows <= 128;
+        const bm_t: usize = if (use_n192) 128 else 64;
+        const bn_t: usize = if (use_n192) 192 else 128;
+        const rows_t = (rows + bm_t - 1) / bm_t;
+        var ga: Args = .{};
+        for ([_]u64{ codes, sf, inv_head, w.codes, w.scales }) |v| ga.add(v);
+        ga.add(w.scale);
+        ga.add(out);
+        for ([_]usize{ rows, w.n, w.k, @min(rows_t, band) }) |v| ga.add(int(v));
+        const f = if (rows <= 64) q.gemm2_head128_s3 else if (use_n192) q.gemm2_head128_n192 else q.gemm2_head128_s4;
+        const sm = if (rows <= 64) smem2_h64s3 else if (use_n192) smem2_h128n192 else smem2_h64s4;
+        try goDep(f, s, .{ rows_t * ((w.n + bn_t - 1) / bn_t), 1, 1 }, threads, sm, &ga, pdl);
+    }
 
     /// x [rows, k] bf16 to two-term per-token rows (hi + lo on one g) in gemm2's tiles; codes, sf: rows to 128 x k.
     pub fn quantize2(q: *const W4a4, s: Stream, x: u64, ldx: usize, k: usize, rows: usize, codes: u64, sf: u64, inv: u64) !void {
@@ -164,6 +210,8 @@ pub const W4a4 = struct {
             try productTile(s, q.gemm2_d64, 64, 128, smem2_d64n, 64, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
         } else if (rows <= 128 and w.n <= 16384) {
             try productTile(s, q.gemm2_narrow, bm, threads, smem2_narrow, 192, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
+        } else if (rows <= 192 and w.n <= 16384) {
+            try productTile(s, q.gemm2_d64w, 64, threads, smem2_d64, 128, band, codes, sf, inv, w, alpha, null, 0, out, rows, true);
         } else {
             const b: usize = if (w.k > 8192) 4 else band;
             try productEx(s, q.gemm2, threads2, smem2, 128, b, codes, sf, inv, w, alpha, null, 0, out, rows, rows <= 256);

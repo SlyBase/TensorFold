@@ -1,6 +1,7 @@
 // Muse Glimmer 1.5 prompt MLP as trained: NVFP4 rows x NVFP4 qmm.pack/frag weights (W4A4) on the block-scaled FP4 mma.
 
 #include "muse_glimmer_w4a4_core.cuh"
+#include "muse_glimmer_w4a4_head2.cuh"
 
 // Static scale rows (the serving package\x27s input_scale, g = 1 / input_scale), laid out by put() for the GEMMs.
 extern "C" __global__ void __launch_bounds__(128)
@@ -269,6 +270,100 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Dec2Swi64::THREADS, 2)
 TF_MG4_DEC2(tf_mg4_gemm2_swiglu_d256, Dec2Swi256, SWIGLU)
 TF_MG4_DEC2(tf_mg4_gemm2_d16, Dec2Out16, BF16)
 TF_MG4_DEC2(tf_mg4_gemm2_d64, Dec2Out64, BF16)
+extern "C" __global__ void __launch_bounds__(tf_mg4::Dec2Out64W::THREADS, 2) tf_mg4_gemm2_d64w(TF_MG4_ARGS) {
+    tf_mg4::gemm<tf_mg4::Dec2Out64W, tf_mg4::BF16>(TF_MG4_PASS);
+}
+
+// Fused sigmoid output gate (when gate != null) + per-head (128-col) two-term NVFP4 quant; 1 warp = 1 head.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_mg4_gate_quant2_head128(const __nv_bfloat16* __restrict__ att, const __nv_bfloat16* __restrict__ gate,
+                               int gate_ld, int K, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                               float* __restrict__ inv_head) {
+    tf_common::pdl_wait();
+    tf_common::pdl_launch();
+    const int row = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int head = blockIdx.y * 8 + warp, n_heads = K >> 7;
+    if (head >= n_heads) return;
+    const int col = head * 128 + lane * 4;
+    const uint2 ra = *reinterpret_cast<const uint2*>(att + static_cast<size_t>(row) * K + col);
+    const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ra.x));
+    const float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ra.y));
+    float v[4];
+    if (gate != nullptr) {
+        const uint2 rg = *reinterpret_cast<const uint2*>(gate + static_cast<size_t>(row) * gate_ld + col);
+        const float2 g0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rg.x));
+        const float2 g1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rg.y));
+        v[0] = __bfloat162float(__float2bfloat16_rn(__fmul_rn(a0.x, tf_common::sigmoid_rn(g0.x))));
+        v[1] = __bfloat162float(__float2bfloat16_rn(__fmul_rn(a0.y, tf_common::sigmoid_rn(g0.y))));
+        v[2] = __bfloat162float(__float2bfloat16_rn(__fmul_rn(a1.x, tf_common::sigmoid_rn(g1.x))));
+        v[3] = __bfloat162float(__float2bfloat16_rn(__fmul_rn(a1.y, tf_common::sigmoid_rn(g1.y))));
+    } else {
+        v[0] = a0.x, v[1] = a0.y, v[2] = a1.x, v[3] = a1.y;
+    }
+    float amax = tf_mg4::max_nan(tf_mg4::max_nan(fabsf(v[0]), fabsf(v[1])), tf_mg4::max_nan(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = tf_mg4::max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float g = 2688.0f / fmaxf(amax, 1e-12f);
+    if (lane == 0) inv_head[static_cast<size_t>(row) * n_heads + head] = 1.0f / g;
+
+    float bmax = tf_mg4::max_nan(tf_mg4::max_nan(fabsf(v[0]), fabsf(v[1])), tf_mg4::max_nan(fabsf(v[2]), fabsf(v[3])));
+    bmax = tf_mg4::max_nan(bmax, __shfl_xor_sync(0xffffffffu, bmax, 1));
+    bmax = tf_mg4::max_nan(bmax, __shfl_xor_sync(0xffffffffu, bmax, 2));
+    const nvfp4q::Scale sc_hi = nvfp4q::block_scale(bmax, g);
+    uint32_t hi_16 = tf_mg4::clear_neg_zero(tf_mg4::cvt_e2m1x2(v[0] * sc_hi.mul, v[1] * sc_hi.mul) |
+                                            (tf_mg4::cvt_e2m1x2(v[2] * sc_hi.mul, v[3] * sc_hi.mul) << 8));
+    const uint32_t hi_lo = hi_16 | (__shfl_down_sync(0xffffffffu, hi_16, 1) << 16);
+    const uint32_t hi_hi =
+        __shfl_down_sync(0xffffffffu, hi_16, 2) | (__shfl_down_sync(0xffffffffu, hi_16, 3) << 16);
+
+    const float deq_hi = sc_hi.mul != 0.0f ? __fdiv_rn(1.0f, sc_hi.mul) : 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t q = (hi_16 >> (4 * j)) & 15u;
+        const float dv = nvfp4q::e2m1_mag(q) * deq_hi;
+        v[j] -= (q & 8u) ? -dv : dv;
+    }
+    float rmax = tf_mg4::max_nan(tf_mg4::max_nan(fabsf(v[0]), fabsf(v[1])), tf_mg4::max_nan(fabsf(v[2]), fabsf(v[3])));
+    rmax = tf_mg4::max_nan(rmax, __shfl_xor_sync(0xffffffffu, rmax, 1));
+    rmax = tf_mg4::max_nan(rmax, __shfl_xor_sync(0xffffffffu, rmax, 2));
+    const nvfp4q::Scale sc_lo = nvfp4q::block_scale(rmax, g);
+    uint32_t lo_16 = tf_mg4::clear_neg_zero(tf_mg4::cvt_e2m1x2(v[0] * sc_lo.mul, v[1] * sc_lo.mul) |
+                                            (tf_mg4::cvt_e2m1x2(v[2] * sc_lo.mul, v[3] * sc_lo.mul) << 8));
+    const uint32_t lo_lo = lo_16 | (__shfl_down_sync(0xffffffffu, lo_16, 1) << 16);
+    const uint32_t lo_hi =
+        __shfl_down_sync(0xffffffffu, lo_16, 2) | (__shfl_down_sync(0xffffffffu, lo_16, 3) << 16);
+
+    if ((lane & 3) == 0) {
+        const int blk = head * 8 + (lane >> 2);
+        const int at = (blk >> 2) * 8 + (blk & 3);
+        tf_mg4::put(codes, scales, row, at, 2 * K, make_uint2(hi_lo, hi_hi), sc_hi.sf8);
+        tf_mg4::put(codes, scales, row, at + 4, 2 * K, make_uint2(lo_lo, lo_hi), sc_lo.sf8);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(tf_mg4::Head2_64s3::THREADS, 2)
+    tf_mg4_gemm2_head128_s3(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                            const float* __restrict__ inv_head, const uint32_t* __restrict__ w,
+                            const uint8_t* __restrict__ ws, float alpha, __nv_bfloat16* __restrict__ out, int M, int N,
+                            int K, int group) {
+    tf_mg4::gemm2_head128<tf_mg4::Head2_64s3>(codes, xs, inv_head, w, ws, alpha, out, M, N, K, group);
+}
+
+extern "C" __global__ void __launch_bounds__(tf_mg4::Head2_64s4::THREADS, 2)
+    tf_mg4_gemm2_head128_s4(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                            const float* __restrict__ inv_head, const uint32_t* __restrict__ w,
+                            const uint8_t* __restrict__ ws, float alpha, __nv_bfloat16* __restrict__ out, int M, int N,
+                            int K, int group) {
+    tf_mg4::gemm2_head128<tf_mg4::Head2_64s4>(codes, xs, inv_head, w, ws, alpha, out, M, N, K, group);
+}
+
+extern "C" __global__ void __launch_bounds__(tf_mg4::Head2_128_192::THREADS, 1)
+    tf_mg4_gemm2_head128_n192(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ xs,
+                              const float* __restrict__ inv_head, const uint32_t* __restrict__ w,
+                              const uint8_t* __restrict__ ws, float alpha, __nv_bfloat16* __restrict__ out, int M, int N,
+                              int K, int group) {
+    tf_mg4::gemm2_head128<tf_mg4::Head2_128_192>(codes, xs, inv_head, w, ws, alpha, out, M, N, K, group);
+}
 
 extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2)
     tf_mg4_gemm2_swiglu_amax(TF_MG4_ARGS, uint32_t* __restrict__ row_amax) {

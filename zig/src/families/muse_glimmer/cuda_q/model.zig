@@ -408,6 +408,7 @@ pub fn inverseFrequencies(theta: f64) [c.head_dim / 2]f32 {
 }
 
 pub const forward = @import("forward.zig").forward;
+pub const forwardEx = @import("forward.zig").forwardEx;
 
 test "model sizes: 13 full layers (6.5 MiB bf16 / 3.35 MiB i8_wht page), 39 sliding layers (245.4 MB rings)" {
     try std.testing.expectEqual(@as(usize, 13), full_layers);

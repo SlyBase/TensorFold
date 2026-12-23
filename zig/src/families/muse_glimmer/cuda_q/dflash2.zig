@@ -104,6 +104,9 @@ pub const Drafter = struct {
     csegs: u64 = 0, // PrepSeg [layers * max_pieces]
     part: u64 = 0, // qmmf slice partials
     s_bufs: std.ArrayList(DeviceBuffer) = .empty,
+    h_vals_buf: ?cuda.HostBuffer = null,
+    h_ids_buf: ?cuda.HostBuffer = null,
+    h_hid_buf: ?cuda.HostBuffer = null,
     h_vals: []f32 = &.{},
     h_ids: []u32 = &.{},
     h_hid: []u16 = &.{},
@@ -338,9 +341,12 @@ pub const Drafter = struct {
         self.hid = try self.allocS(max_n1 * cfg.sel_rank * 2);
         self.tap_in = try self.allocS(absorb_rows * num_taps * cfg.hidden * 2);
         self.fcx = try self.allocS(absorb_rows * cfg.hidden * 2);
-        self.h_vals = try gpa.alloc(f32, max_n1 * cfg.sel_top_k);
-        self.h_ids = try gpa.alloc(u32, max_n1 * cfg.sel_top_k);
-        self.h_hid = try gpa.alloc(u16, max_n1 * cfg.sel_rank);
+        self.h_vals_buf = try cuda.HostBuffer.alloc(d, max_n1 * cfg.sel_top_k * @sizeOf(f32));
+        self.h_ids_buf = try cuda.HostBuffer.alloc(d, max_n1 * cfg.sel_top_k * @sizeOf(u32));
+        self.h_hid_buf = try cuda.HostBuffer.alloc(d, max_n1 * cfg.sel_rank * @sizeOf(u16));
+        self.h_vals = self.h_vals_buf.?.slice(f32);
+        self.h_ids = self.h_ids_buf.?.slice(u32);
+        self.h_hid = self.h_hid_buf.?.slice(u16);
         self.hctx = try self.allocS(absorb_rows * cfg.hidden * 2);
         self.k_abs = try self.allocS(absorb_rows * kv_w * 2);
         self.v_abs = try self.allocS(absorb_rows * kv_w * 2);
@@ -396,9 +402,9 @@ pub const Drafter = struct {
         self.w_bufs.deinit(self.gpa);
         if (self.pred_cb.len > 0) self.gpa.free(self.pred_cb);
         if (self.succ_cb.len > 0) self.gpa.free(self.succ_cb);
-        if (self.h_vals.len > 0) self.gpa.free(self.h_vals);
-        if (self.h_ids.len > 0) self.gpa.free(self.h_ids);
-        if (self.h_hid.len > 0) self.gpa.free(self.h_hid);
+        if (self.h_vals_buf) |*b| b.free();
+        if (self.h_ids_buf) |*b| b.free();
+        if (self.h_hid_buf) |*b| b.free();
         self.dk.unload();
         self.gpa.destroy(self);
     }

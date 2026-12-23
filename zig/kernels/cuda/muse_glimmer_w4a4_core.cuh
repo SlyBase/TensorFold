@@ -191,10 +191,11 @@ using Dec2Swi64 = Geo<64, 128, 1, 8, 4, 1, 2>;
 using Dec2Swi256 = Geo<256, 128, 2, 4, 4, 1, 2>;
 using Dec2Out16 = Geo<16, 64, 1, 4, 4, 2, 2>;
 using Dec2Out64 = Geo<64, 64, 2, 2, 4, 1, 2>;
+using Dec2Out64W = Geo<64, 128, 1, 8, 4, 1, 2>;
 static_assert(Wide::SMEM == 82992 && Narrow::SMEM == 92224 && Decode::SMEM == 55344 && Pair1::SMEM == 36928 &&
               Pair1Swi::SMEM == 55344 && Narrow2::SMEM == 80720 && Pair2::SMEM == 41520 && Pair2::THREADS == 288);
 static_assert(Dec2Swi16::SMEM == 46144 && Dec2Swi64::SMEM == 36928 && Dec2Swi256::SMEM == 92224 &&
-              Dec2Out16::SMEM == 27712 && Dec2Out64::SMEM == 27712);
+              Dec2Out16::SMEM == 27712 && Dec2Out64::SMEM == 27712 && Dec2Out64W::SMEM == 36928);
 
 struct Operands {
     const uint8_t* codes;

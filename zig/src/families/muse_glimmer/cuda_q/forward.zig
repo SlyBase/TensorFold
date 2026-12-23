@@ -298,6 +298,10 @@ fn scatterTaps(m: *const Model, s: Stream, ch: Chain) !void {
 
 /// Prompts or decode chains; bf16 logits of rows [head0, head0 + heads), or of each of several prompts' last row.
 pub fn forward(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, prompt: bool, head0: usize, heads: usize) !void {
+    return forwardEx(m, k, s, chains, prompt, head0, heads, false);
+}
+
+pub fn forwardEx(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, prompt: bool, head0: usize, heads: usize, skip_softcap: bool) !void {
     var rows: usize = 0;
     for (chains) |ch| {
         if (ch.tokens.len == 0 or ch.slot >= m.slots or ch.p0 + ch.tokens.len > m.context) return error.BadChain;
@@ -312,17 +316,17 @@ pub fn forward(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Cha
     try uploadMeta(m, s, chains, rows);
 
     // Single-chain decode/verify (rows 1..16): replay slot-independent CUDA graph.
-    const use_graph = !prompt and chains.len == 1 and head0 == 0 and heads == rows and rows <= 16;
+    const use_graph = !prompt and !skip_softcap and chains.len == 1 and head0 == 0 and heads == rows and rows <= 16;
     if (use_graph) {
         const ch = chains[0];
         try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(m.s.cur_pt, m.tableOf(ch.slot), m.perSlot() * 4, s.handle), "cuMemcpyDtoDAsync");
         if (m.graphs[rows] == null or m.graph_taps != m.n_taps) {
             if (m.graph_taps != m.n_taps) m.clearGraphs();
             // Warm up once before capturing
-            try forwardBody(m, k, s, chains, rows, false, 0, rows, true);
+            try forwardBody(m, k, s, chains, rows, false, 0, rows, true, false);
             try s.synchronize();
             try cuda.graph.beginCapture(s, .thread_local);
-            forwardBody(m, k, s, chains, rows, false, 0, rows, true) catch |err| {
+            forwardBody(m, k, s, chains, rows, false, 0, rows, true, false) catch |err| {
                 if (cuda.graph.endCapture(s)) |g| {
                     var gg = g;
                     gg.deinit();
@@ -342,10 +346,10 @@ pub fn forward(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Cha
         return;
     }
 
-    try forwardBody(m, k, s, chains, rows, prompt, head0, heads, false);
+    try forwardBody(m, k, s, chains, rows, prompt, head0, heads, false, skip_softcap);
 }
 
-fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, rows: usize, prompt: bool, head0: usize, heads: usize, graphed: bool) !void {
+fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, rows: usize, prompt: bool, head0: usize, heads: usize, graphed: bool, skip_softcap: bool) !void {
     const p: Pass = .{ .m = m, .k = k, .s = s, .chains = chains, .rows = rows, .prompt = prompt, .graphed = graphed };
     const x = m.s;
     const w = m.w;
@@ -476,9 +480,16 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             }
         }
 
-        // Elementwise sigmoid attention gate (decode only when fused) + o_proj + post-attention RMSNorm
-        if (ag == null) try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
-        try p.attnProject(l.o, false, x.y, x.o, rows);
+        // Elementwise sigmoid attention gate + o_proj (per-head 128-col two-term W4A4 on layers > 0; L0 stays W4A16)
+        const use_o_head2 = li > 0 and k.attn4 == .qg and k.w4a4 != null and l.o == .nvfp4 and kern.W4a4.eligibleHead2(l.o.nvfp4);
+        if (use_o_head2) {
+            const o_in = if (ag == null) x.att else x.y;
+            const o_gate: u64 = if (ag == null) at[3] else 0;
+            try k.w4a4.?.oHead2(s, o_in, o_gate, ld[3], l.o.nvfp4, x.q4_codes, x.q4_scales, x.xs, x.o, rows);
+        } else {
+            if (ag == null) try k.act.outputGate(s, x.att, at[3], ld[3], c.head_dim, x.y, null, rows, w.q_heads, c.head_dim);
+            try p.attnProject(l.o, false, x.y, x.o, rows);
+        }
         // TF_MG_MLP4=two: post-attention norm, add and pre-FFN norm hand gate|up its two-term rows in one launch
         const two = if (k.mlp4 == .two and k.w4a4 != null) gateUpTwo(l) else null;
         if (two != null) {
@@ -546,5 +557,5 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
     } else {
         try k.linear().decode(s, w.head, .{ .x = hx, .part = x.part }, x.logits, heads);
     }
-    try k.act.softcap(s, x.logits, x.logits, heads, c.vocab, cfg.final_logit_softcapping);
+    if (!skip_softcap) try k.act.softcap(s, x.logits, x.logits, heads, c.vocab, cfg.final_logit_softcapping);
 }

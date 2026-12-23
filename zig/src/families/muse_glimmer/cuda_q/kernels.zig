@@ -284,8 +284,8 @@ pub const Attn4 = enum(u32) {
 
 test "W4A4 prompt tile shared bytes match muse_glimmer_w4a4.cu" {
     const W = W4a4;
-    const got = [_]u32{ W.smem, W.smem_narrow, W.smem_p1, W.smem_p1_swi, W.smem2, W.smem2_narrow, W.smem2_d16, W.smem2_d64, W.smem2_d16n, W.smem2_d64n, W.smem2_d256, W.smem_decode };
-    try std.testing.expectEqualSlices(u32, &.{ 82992, 92224, 36928, 55344, 41520, 80720, 46144, 36928, 27712, 27712, 92224, 55344 }, &got);
+    const got = [_]u32{ W.smem, W.smem_narrow, W.smem_p1, W.smem_p1_swi, W.smem2, W.smem2_narrow, W.smem2_d16, W.smem2_d64, W.smem2_d16n, W.smem2_d64n, W.smem2_d256, W.smem2_h64s3, W.smem2_h64s4, W.smem2_h128n192, W.smem_decode };
+    try std.testing.expectEqualSlices(u32, &.{ 82992, 92224, 36928, 55344, 41520, 80720, 46144, 36928, 27712, 27712, 92224, 27696, 36928, 48432, 55344 }, &got);
     try std.testing.expectEqual(@as(usize, 16), c.query_heads / c.kv_heads);
     try std.testing.expectEqual(@as(usize, 304), @sizeOf(AttnSegs));
     try std.testing.expectEqual(@as(u32, 32768), pattn_smem);

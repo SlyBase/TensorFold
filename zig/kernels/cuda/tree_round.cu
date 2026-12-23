@@ -2,6 +2,7 @@
 
 // Deterministic BF16 picks, each tree's verified path and emitted tokens, and the commit steps that read the result.
 
+#include <cuda_bf16.h>
 #include <stdint.h>
 
 #include "round_ids.cuh"
@@ -53,6 +54,81 @@ extern "C" __global__ void __launch_bounds__(256) tf_round_bf16_argmax(const uin
         const float value = __uint_as_float(bits << 16);
         if (!isfinite(value)) mask |= isnan(value) ? 1u : value > 0 ? 2u : 4u;
         else if (id == INVALID || value > best || (value == best && tok < id)) {
+            best = value;
+            id = tok;
+        }
+    };
+    const uint32_t vec_n = ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) ? (vocab & ~7u) : 0u;
+    const uint4* vec_ptr = reinterpret_cast<const uint4*>(row_ptr);
+    for (uint32_t v = lane; v < (vec_n >> 3); v += 256) {
+        const uint4 pack = vec_ptr[v];
+        const uint32_t base = v << 3;
+        const uint32_t ws[4] = {pack.x, pack.y, pack.z, pack.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            update(ws[k] & 0xFFFFu, base + 2 * k);
+            update(ws[k] >> 16, base + 2 * k + 1);
+        }
+    }
+    for (uint32_t token = vec_n + lane; token < vocab; token += 256) {
+        update(static_cast<uint32_t>(row_ptr[token]), token);
+    }
+    values[lane] = best;
+    ids[lane] = id;
+    masks[lane] = mask;
+    __syncthreads();
+    for (uint32_t step = 128; step > 0; step >>= 1) {
+        if (lane < step) {
+            const float other = values[lane + step];
+            const uint32_t other_id = ids[lane + step];
+            if (other > values[lane] || (other == values[lane] && other_id < ids[lane])) {
+                values[lane] = other;
+                ids[lane] = other_id;
+            }
+            masks[lane] |= masks[lane + step];
+        }
+        __syncthreads();
+    }
+    if (lane == 0) picks[row] = {masks[0] != 0 ? INVALID : ids[0], masks[0]};
+}
+
+namespace tf_tree_round {
+__device__ __forceinline__ float bf16_rn(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
+// Bit-exact match to act_round.cuh tf_act_round::softcap(x, cap, SOFTCAP_ALL) rounded to bf16.
+__device__ __forceinline__ float softcap_bf16(float x, float cap) {
+    const float t = bf16_rn(__fdiv_rn(x, cap));
+    return bf16_rn(__fmul_rn(bf16_rn(tanhf(t)), cap));
+}
+// Conservative raw threshold below which softcap_bf16(v, cap) is strictly less than best_sc (finite).
+__device__ __forceinline__ float softcap_raw_thresh(float best_sc, float cap) {
+    const uint16_t b = __bfloat16_as_ushort(__float2bfloat16_rn(best_sc));
+    const uint16_t bp = (b == 0u || b == 0x8000u)
+                            ? 0x8001u
+                            : ((b & 0x8000u) ? static_cast<uint16_t>(b + 1u) : static_cast<uint16_t>(b - 1u));
+    const float lo_sc = __uint_as_float(static_cast<uint32_t>(bp) << 16);
+    const float th_lo = (lo_sc / cap) - 0.02f;
+    if (th_lo <= -0.999f) return -INFINITY;
+    return cap * atanhf(th_lo) - 0.5f;
+}
+}  // namespace tf_tree_round
+
+// Bit-exact fused tf_softcap_rows(logits, cap) + tf_round_bf16_argmax without writing capped logits to DRAM.
+extern "C" __global__ void __launch_bounds__(256) tf_round_bf16_argmax_softcap(const uint16_t* __restrict__ logits,
+                                                                               Pick* __restrict__ picks, uint32_t vocab,
+                                                                               uint32_t stride, float cap) {
+    __shared__ float values[256];
+    __shared__ uint32_t ids[256], masks[256];
+    const uint32_t row = blockIdx.x, lane = threadIdx.x;
+    float best = -INFINITY, raw_thresh = -INFINITY;
+    uint32_t id = INVALID, mask = 0;
+    const uint16_t* row_ptr = logits + static_cast<uint64_t>(row) * stride;
+    auto update = [&](uint32_t bits, uint32_t tok) {
+        const float raw = __uint_as_float(bits << 16);
+        if (isfinite(raw) && raw < raw_thresh) return;
+        const float value = softcap_bf16(raw, cap);
+        if (!isfinite(value)) mask |= isnan(value) ? 1u : value > 0 ? 2u : 4u;
+        else if (id == INVALID || value > best || (value == best && tok < id)) {
+            if (id == INVALID || value > best) raw_thresh = softcap_raw_thresh(value, cap);
             best = value;
             id = tok;
         }
