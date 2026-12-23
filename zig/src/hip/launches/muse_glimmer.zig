@@ -63,8 +63,9 @@ pub fn canUseWmmaPrefillAttn(wmma12: bool, prefill: bool, window_mode: bool, row
 }
 
 pub fn attnSplits(rows: usize, n_q: usize, max_klen: usize) usize {
-    const q_blocks = cdiv(n_q, attn_warps);
-    if (rows * q_blocks >= 64 or max_klen <= 256) return 1;
+    _ = rows;
+    _ = n_q;
+    if (max_klen <= 2048) return 1;
     const target = cdiv(max_klen, 256);
     return @max(1, @min(max_attn_splits, target));
 }

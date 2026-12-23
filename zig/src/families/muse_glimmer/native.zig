@@ -196,6 +196,29 @@ const Engine = struct {
         for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
     }
 
+    fn priceVerifyWindows(e: *Engine, io: std.Io, d: *serve.draft.Draft) !void {
+        var dummy: [256]u32 = undefined;
+        for (&dummy, 0..) |*x, i| x.* = @intCast((i + 10) % e.weights.cfg.vocab);
+        _ = try e.runIdsOpts(&dummy, 0, true, true, .{ .emit_logits = false });
+        var sampled: [verify_tile_rows]u32 = undefined;
+        var ms_all: [verify_tile_rows]f64 = @splat(0);
+        for (1..e.logits_rows_cap + 1) |rows| {
+            try e.runVerifyTile(dummy[0..rows], 256, sampled[0..rows]);
+            var best: f64 = std.math.inf(f64);
+            for (0..3) |_| {
+                const t0 = std.Io.Clock.awake.now(io);
+                try e.runVerifyTile(dummy[0..rows], 256, sampled[0..rows]);
+                const dt = @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6;
+                best = @min(best, dt);
+            }
+            ms_all[rows - 1] = best;
+            d.setCost(@intCast(rows), best);
+        }
+        if (e.tap_ring) |*tr| tr.reset();
+        e.active_pos = 0;
+        std.log.info("muse_glimmer: verify window ms 1:{d:.2} 2:{d:.2} 4:{d:.2} 8:{d:.2} 12:{d:.2} 16:{d:.2}", .{ ms_all[0], ms_all[1], ms_all[3], ms_all[7], ms_all[11], ms_all[15] });
+    }
+
     fn stash(e: *Engine, tok: u32) !u64 {
         const h = e.next_handle;
         e.next_handle += 1;
@@ -204,7 +227,7 @@ const Engine = struct {
     }
 
     fn backend(e: *Engine) Backend {
-        return .{ .ptr = e, .vtable = &vtable };
+        return .{ .ptr = e, .vtable = &vtable, .keep_full_lone = true };
     }
 
     const vtable: Backend.VTable = .{
@@ -309,7 +332,8 @@ const Engine = struct {
             .value => |v| v,
             .handle => |h| e.tokens_by_handle.get(h) orelse return error.InvalidHandle,
         };
-        const p: usize = @intCast(position);
+        if (position == 0) return error.InvalidPosition;
+        const p: usize = @intCast(position - 1);
         const tap_ptr: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
         e.last_tok = try e.runIdsOpts(&.{tok}, p, false, true, .{ .taps = tap_ptr });
         if (e.draft_active) if (e.tap_ring) |*tr| {
@@ -329,9 +353,10 @@ const Engine = struct {
         const e = of(ptr);
         for (windows, 0..) |w, wi| {
             const n = w.rows();
-            if (n == 0 or w.positions.len != n or out[wi].sampled.len < n) return error.BadWindow;
+            if (n == 0 or w.positions.len != n or out[wi].sampled.len < n or out[wi].drafts.len < w.tokens.len) return error.BadWindow;
             if (w.held > 0) return error.HeldDraftsOnTarget;
-            const p0: usize = @intCast(w.positions[0]);
+            if (w.positions[0] == 0) return error.InvalidPosition;
+            const p0: usize = @intCast(w.positions[0] - 1);
             if (e.logits_rows_cap > 1 and positionsContiguous(w.positions)) {
                 var tile_ids: [verify_tile_rows]u32 = undefined;
                 var done: usize = 0;
@@ -344,6 +369,7 @@ const Engine = struct {
                     try e.runVerifyTile(tile_ids[0..take], p0 + done, out[wi].sampled[done .. done + take]);
                     done += take;
                 }
+                if (w.tokens.len > 0) @memcpy(out[wi].drafts[0..w.tokens.len], w.tokens);
                 e.active_pos = p0 + n;
                 continue;
             }
@@ -355,18 +381,30 @@ const Engine = struct {
                 tr.written = cur_p + 1;
             };
             for (w.tokens, 0..) |t, ti| {
-                cur_p = @intCast(w.positions[ti + 1]);
+                if (w.positions[ti + 1] == 0) return error.InvalidPosition;
+                cur_p = @intCast(w.positions[ti + 1] - 1);
                 out[wi].sampled[ti + 1] = try e.runIdsOpts(&.{t}, cur_p, false, true, .{ .taps = tap_ptr });
                 if (e.draft_active) if (e.tap_ring) |*tr| {
                     if (tr.written == 0 or cur_p < tr.from) tr.from = cur_p;
                     tr.written = cur_p + 1;
                 };
             }
+            if (w.tokens.len > 0) @memcpy(out[wi].drafts[0..w.tokens.len], w.tokens);
             e.active_pos = cur_p + 1;
         }
     }
 
-    fn bKeep(_: *anyopaque, _: []const Window, _: []const []const u32) anyerror!void {}
+    fn bKeep(ptr: *anyopaque, windows: []const Window, paths: []const []const u32) anyerror!void {
+        const e = of(ptr);
+        if (windows.len == 0 or paths.len == 0) return;
+        const w = windows[0];
+        const path = paths[0];
+        if (path.len == 0) return;
+        const last_row = path[path.len - 1];
+        if (last_row < w.positions.len) {
+            e.active_pos = @intCast(w.positions[last_row]);
+        }
+    }
     fn bDraft(_: *anyopaque, _: []const DraftRequest) anyerror!void {}
 
     fn bRelease(ptr: *anyopaque, _: *Stream) void {
@@ -498,6 +536,9 @@ pub fn open(
         };
         const d = try serve.draft.Draft.init(gpa, io, target, ddir, 1);
         e.draft = d;
+        e.draft_active = true;
+        try e.priceVerifyWindows(io, d);
+        e.draft_active = false;
         std.log.info("muse_glimmer: DFlash2 holds {d:.2} ms at 1 draft, {d:.2} at {d} (tap ring {d:.1} MiB, draft kv {d:.1} MiB)", .{
             d.hold_ms[0],
             d.hold_ms[1],
