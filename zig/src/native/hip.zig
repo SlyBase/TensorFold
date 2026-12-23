@@ -99,6 +99,22 @@ fn cacheRefused(o: api.Open) ?[]const u8 {
     return if (o.kv8) kv8_refusal else null;
 }
 
+fn readyOptions(o: api.Open, window: usize) serve.Options {
+    return .{
+        .window = @intCast(window),
+        .streams = @max(o.lanes, 1),
+        .fixed = o.lanes_fixed,
+        .rank = o.rank,
+        .world = o.tp,
+        .cache_gib = o.prompt_cache_gib,
+        .cache_over_cap = o.prompt_cache_over_cap,
+        .vision = o.vision,
+        .drafter = hip_drafter.drafterOf(o),
+        .drafter_bits = o.drafter_bits,
+        .fsr_trace = o.fsr_trace,
+    };
+}
+
 /// Resolves the policy on rank 0 (defaults, flags, old variables, TF_POLICY), joins the group, sends it to the others.
 fn ready(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) (Refused || Allocator.Error)!Ready {
     try checkGroup(F, a, o, problem);
@@ -132,18 +148,7 @@ fn ready(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.Open
     std.debug.print("[tensorfold] HIP rank {d} of {d}: policy {s}{s} {s}\n", .{ o.rank, o.tp, policy_line, if (o.rank > 0) " (rank 0's)" else "", notes.text() });
     return .{
         .dev = .{ .index = index, .caps = caps, .policy = policy, .group = group, .fallback_step = fallback_step },
-        .options = .{
-            .window = @intCast(window),
-            .streams = @max(o.lanes, 1),
-            .fixed = o.lanes_fixed,
-            .rank = o.rank,
-            .world = o.tp,
-            .cache_gib = o.prompt_cache_gib,
-            .cache_over_cap = o.prompt_cache_over_cap,
-            .vision = o.vision,
-            .drafter = hip_drafter.drafterOf(o),
-            .fsr_trace = o.fsr_trace,
-        },
+        .options = readyOptions(o, window),
         .policy_line = policy_line,
     };
 }
@@ -437,6 +442,14 @@ test "GLM-OCR native flags: MTP and tensor ranks refuse before readiness; copy d
 
 test "Nemotron Parse declares no reasoning block, so its OCR text stays answer content" {
     try std.testing.expect(!reasoning(parse));
+}
+
+test "readyOptions forwards drafter_bits (0=bf16, 4=q4) into serve.Options" {
+    const q4 = readyOptions(.{ .dir = "m", .model_type = "muse_glimmer", .drafter = "d", .drafter_bits = 4 }, 8192);
+    try std.testing.expectEqual(@as(u8, 4), q4.drafter_bits);
+    const bf16 = readyOptions(.{ .dir = "m", .model_type = "muse_glimmer", .drafter = "d", .drafter_bits = 0 }, 8192);
+    try std.testing.expectEqual(@as(u8, 0), bf16.drafter_bits);
+    try std.testing.expectEqualStrings("d", bf16.drafter.?);
 }
 
 test "Nemotron refuses --slide and --mtp-confidence on HIP before it loads, and keeps a cap" {

@@ -131,6 +131,14 @@ pub fn backendFacts(logits_rows_cap: usize, n_streams: usize) lanes.Model {
     };
 }
 
+pub fn drafterBitsMode(bits: u8) []const u8 {
+    return if (bits == 0) "bf16" else if (bits == 4) "4" else "unknown";
+}
+
+pub fn drafterBitsFromOpen(o: anytype) u8 {
+    return if (@hasField(@TypeOf(o), "drafter_bits")) o.drafter_bits else 4;
+}
+
 fn positionsContiguous(positions: []const u64) bool {
     if (positions.len <= 1) return true;
     const p0 = positions[0];
@@ -778,6 +786,7 @@ pub fn open(
         return refuse(a, problem, "--parallel {d}: Muse-Glimmer supports 1..{d} streams", .{ asked_streams, max_streams });
     const n_streams: usize = @min(asked_streams, max_streams);
     const drafter_dir: ?[]const u8 = if (@hasField(@TypeOf(o), "drafter")) o.drafter else null;
+    const drafter_bits: u8 = drafterBitsFromOpen(o);
 
     var draft_cfg: ?serve.draft_config.Config = null;
     if (drafter_dir) |ddir| {
@@ -903,14 +912,13 @@ pub fn open(
             .prior = &draft_prior,
             .causal = false,
         };
-        const drafter_bits: u8 = if (@hasField(@TypeOf(o), "drafter_bits")) o.drafter_bits else 4;
         const d = try serve.draft.Draft.initWithBits(gpa, io, target, ddir, n_streams, drafter_bits);
         e.draft = d;
         e.draft_active = true;
         try e.priceVerifyWindows(io, d);
         e.draft_active = false;
-        std.log.info("muse_glimmer: DFlash2 bits={d} holds {d:.2} ms at 1 draft, {d:.2} at {d} (streams={d}, tap ring {d:.1} MiB, draft kv {d:.1} MiB)", .{
-            drafter_bits,
+        std.log.info("muse_glimmer: DFlash2 bits={s} holds {d:.2} ms at 1 draft, {d:.2} at {d} (streams={d}, tap ring {d:.1} MiB, draft kv {d:.1} MiB)", .{
+            drafterBitsMode(drafter_bits),
             d.hold_ms[0],
             d.hold_ms[1],
             d.c.block - 1,
@@ -923,7 +931,7 @@ pub fn open(
     const kv_total = fwd.kvBytesFor(cfg, ctx_len, n_streams);
     const taps_total = n_streams * e.tap_rows * default_taps.len * cfg.hidden * 2;
     const startup = if (e.draft) |d|
-        try std.fmt.allocPrint(gpa, "muse_glimmer EXL3+DFlash2 ready: {d}L hidden={d} ctx={d} streams={d} arena={d}MiB kv={d}MiB taps={d}MiB block={d} flags=0x{x}", .{ cfg.layers, cfg.hidden, ctx_len, n_streams, arena_bytes >> 20, kv_total >> 20, taps_total >> 20, d.c.block, e.lib.exl3.flags })
+        try std.fmt.allocPrint(gpa, "muse_glimmer EXL3+DFlash2 ready: {d}L hidden={d} ctx={d} streams={d} drafter={s} arena={d}MiB kv={d}MiB taps={d}MiB block={d} flags=0x{x}", .{ cfg.layers, cfg.hidden, ctx_len, n_streams, drafterBitsMode(drafter_bits), arena_bytes >> 20, kv_total >> 20, taps_total >> 20, d.c.block, e.lib.exl3.flags })
     else
         try std.fmt.allocPrint(gpa, "muse_glimmer EXL3 text-only MVP ready: {d}L hidden={d} ctx={d} streams={d} arena={d}MiB kv={d}MiB flags=0x{x}", .{ cfg.layers, cfg.hidden, ctx_len, n_streams, arena_bytes >> 20, kv_total >> 20, e.lib.exl3.flags });
     e.startup = startup;
@@ -1028,4 +1036,13 @@ test "StreamSlots enforces capacity, isolates per-stream state, and preserves c=
     try std.testing.expectEqual(@as(u32, 4), f4_plain.max_streams);
     try std.testing.expect(f4_plain.hidden_rows and f4_plain.plain_share);
     try std.testing.expectEqual(@as(u32, 4), f4_plain.batch_rows);
+}
+
+test "drafterBitsFromOpen preserves serve.Options.drafter_bits=0 and logs bf16 mode" {
+    const bf16_opts: serve.Options = .{ .window = 8192, .streams = 1, .drafter = "d", .drafter_bits = 0 };
+    const q4_opts: serve.Options = .{ .window = 8192, .streams = 1, .drafter = "d" };
+    try std.testing.expectEqual(@as(u8, 0), drafterBitsFromOpen(bf16_opts));
+    try std.testing.expectEqual(@as(u8, 4), drafterBitsFromOpen(q4_opts));
+    try std.testing.expectEqualStrings("bf16", drafterBitsMode(0));
+    try std.testing.expectEqualStrings("4", drafterBitsMode(4));
 }
