@@ -11,6 +11,7 @@ const load = @import("load.zig");
 const fwd = @import("forward.zig");
 const prefill_plan = @import("prefill_plan.zig");
 const taps_mod = @import("taps.zig");
+const head_screen_mod = @import("head_screen.zig");
 
 const Allocator = std.mem.Allocator;
 const Config = config.Config;
@@ -90,6 +91,7 @@ const Engine = struct {
     device_index: i32 = 0,
     tap_ring: ?taps_mod.TapRing = null,
     tap_rows: usize = 0,
+    draft2b: ?head_screen_mod.Draft2b = null,
     draft: ?*serve.draft.Draft = null,
     draft_active: bool = false,
     active_pos: usize = 0,
@@ -100,6 +102,7 @@ const Engine = struct {
 
     fn deinit(e: *Engine) void {
         if (e.draft) |d| d.deinit();
+        if (e.draft2b) |*sc| sc.deinit();
         if (e.tap_ring) |*tr| tr.deinit();
         e.tokens_by_handle.deinit(e.gpa);
         e.tok_buf.free();
@@ -138,6 +141,18 @@ const Engine = struct {
             .window = false,
             .draft = true,
         };
+    }
+
+    fn screenedHeadForDraft(ctx: *anyopaque, o: hip.ops.Ops, x: hip.ops.Tensor, rows: usize) anyerror!?hip.ops.Tensor {
+        const e = of(ctx);
+        const sc = if (e.draft2b) |*s| s else return null;
+        return sc.screenedDraft(o, e.weights.lm_head, x, rows);
+    }
+
+    fn screenedTopkForDraft(ctx: *anyopaque, o: hip.ops.Ops, x: hip.ops.Tensor, rows: usize, topk: usize, oid: u64, ovl: u64) anyerror!bool {
+        const e = of(ctx);
+        const sc = if (e.draft2b) |*s| s else return false;
+        return sc.screenedDraftTopk(o, e.weights.lm_head, x, rows, topk, oid, ovl);
     }
 
     fn runIdsOpts(
@@ -510,6 +525,16 @@ pub fn open(
     errdefer e.deinit();
 
     if (drafter_dir) |ddir| {
+        if (dev.policy.choices().head_screen == .on) {
+            e.draft2b = try head_screen_mod.Draft2b.attach(gpa, &e.driver, &e.lib, e.stream, e.weights.lm_head, cfg.vocab);
+            if (e.draft2b) |sc| {
+                std.log.info("muse_glimmer: draft2b head screen attached ({d:.1} MiB, stride={d}, active_vocab={d})", .{
+                    @as(f64, @floatFromInt(sc.bytes())) / (1 << 20),
+                    sc.n,
+                    sc.active_vocab,
+                });
+            }
+        }
         const embed_proj: hip.ops.Projection = .{
             .n = @intCast(cfg.vocab),
             .k = @intCast(cfg.hidden),
@@ -522,8 +547,8 @@ pub fn open(
             .stream = e.stream,
             .embed = embed_proj,
             .head = e.weights.lm_head,
-            .screened_head = null,
-            .screened_topk = null,
+            .screened_head = if (e.draft2b != null) Engine.screenedHeadForDraft else null,
+            .screened_topk = if (e.draft2b != null) Engine.screenedTopkForDraft else null,
             .act = .bf16,
             .shape = .{ .hidden = cfg.hidden, .layers = cfg.layers, .vocab = cfg.vocab },
             .taps = &default_taps,

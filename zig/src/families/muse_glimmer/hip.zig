@@ -5,6 +5,7 @@ pub const load = @import("load.zig");
 pub const forward = @import("forward.zig");
 pub const prefill_plan = @import("prefill_plan.zig");
 pub const taps = @import("taps.zig");
+pub const head_screen = @import("head_screen.zig");
 pub const native = @import("native.zig");
 
 test {
@@ -13,6 +14,7 @@ test {
     _ = forward;
     _ = prefill_plan;
     _ = taps;
+    _ = head_screen;
     _ = native;
     _ = @import("config_test.zig");
 }

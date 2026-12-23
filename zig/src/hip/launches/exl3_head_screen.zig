@@ -14,7 +14,7 @@ const dim = util.dim;
 const invalid = util.invalid;
 
 /// Widest K, most rows a screen launch takes, most blocks a row's pick holds, and most blocks a pick ranks.
-pub const most_k: usize = 4096;
+pub const most_k: usize = 6656;
 pub const most_rows: usize = 64;
 /// Most rows the drafter's 2-bit screen and its pick take in one launch (gfx12 WMMA past 4 rows).
 pub const most_rows_2b: usize = 32;
@@ -441,18 +441,20 @@ test "exl3 head screen: argument structs match the kernel layouts and Qwen4's he
     try std.testing.expectEqual(@as(usize, 5 * 8 + 4 * 4), @sizeOf(Screen2bArgs));
     try std.testing.expect(fits(2048, 248320) and takes(8, 2048, 248320) and !takes(8, 1152, 1024) and takes(4, 1152, 1024));
     try std.testing.expect(takes2b(32, 2048, 248320) and !takes2b(33, 2048, 248320) and takes2b(8, 1152, 1024));
+    try std.testing.expect(fits(6656, 202112) and takes2b(16, 6656, 202112) and !fits(6656 + 128, 1024));
     try std.testing.expect(!fits(2048, 248320 + 64) and !fits(8192, 1024) and !fits(2048, 128 * 2049));
     try std.testing.expectEqual(@as(usize, 2048 / 32 * 248320 * 16), code4Bytes(2048, 248320));
     try std.testing.expectEqual(@as(usize, 2048 / 64 * 248320 * 16), code2Bytes(2048, 248320));
 }
 
 /// Fast 1-launch top-k over the `hot` exact-rescored BF16 blocks from `list` (rows <= 32, hot <= 32, topk <= 32).
-pub fn draftTopk(l: *const Launcher, y: u64, list: u64, rows: usize, vocab: usize, hot: usize, topk: usize, out_ids: u64, out_vals: u64, s: S) Error!void {
-    if (!l.dense.wmma12 or rows == 0 or hot == 0 or hot > 32 or topk == 0 or topk > 32) return invalid("exl3 draft_topk");
+pub fn draftTopk(l: *const Launcher, y: u64, list: u64, rows: usize, stride: usize, active_vocab: usize, hot: usize, topk: usize, out_ids: u64, out_vals: u64, s: S) Error!void {
+    if (!l.dense.wmma12 or rows == 0 or hot == 0 or hot > 32 or topk == 0 or topk > 32 or stride == 0 or active_vocab == 0 or active_vocab > stride) return invalid("exl3 draft_topk");
     var args: Args = .{};
     try args.add(y);
     try args.add(list);
-    try args.add(@as(c_int, @intCast(vocab)));
+    try args.add(@as(c_int, @intCast(stride)));
+    try args.add(@as(c_int, @intCast(active_vocab)));
     try args.add(@as(c_int, @intCast(hot)));
     try args.add(@as(c_int, @intCast(topk)));
     try args.add(out_ids);

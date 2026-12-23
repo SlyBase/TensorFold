@@ -10,7 +10,7 @@
 namespace tf_exl3 {
 
 // Widest K the screen stages and the most rows a screen launch takes.
-constexpr int kScreenMaxK = 4096;
+constexpr int kScreenMaxK = 6656;  // refine_m64 LDS is ~53.7 / 64 KiB at 6656; do not raise to 8192
 constexpr int kScreenMaxRows = 64;
 // Blocks a row a pick may hold, and the most column blocks it ranks.
 constexpr int kScreenMaxHot = 64;

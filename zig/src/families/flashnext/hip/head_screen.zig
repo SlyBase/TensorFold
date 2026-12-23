@@ -370,6 +370,6 @@ pub fn screenedDraftTopk(o: Ops, m: *const model.Model, mixed: Tensor, rows: usi
         const one: exl3.mm16.Member = .{ .suh = h.suh, .t = storedHead(h, k, n), .svh = h.svh, .y = y_ptr + r0 * n * 2, .n = n };
         try sl.projectEx(o.l, xh + r0 * k * 2, one, 2, part, k, d2.list + r0 * draft_hot * 4, part * draft_hot, h.mul24, o.stream);
     }
-    try sl.draftTopk(o.l, y_ptr, d2.list, rows, n, draft_hot, topk, out_ids, out_vals, o.stream);
+    try sl.draftTopk(o.l, y_ptr, d2.list, rows, n, n, draft_hot, topk, out_ids, out_vals, o.stream);
     return true;
 }
