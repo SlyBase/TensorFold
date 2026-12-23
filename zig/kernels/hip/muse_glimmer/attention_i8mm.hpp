@@ -103,13 +103,19 @@ struct StageI8 {
     }
 };
 
+// Local-memory workgroup barrier for LDS page staging (avoids the global_inv of __syncthreads).
+__device__ __forceinline__ void lds_sync() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
 // One 64-key tile at k0 for a row at P seeing [lo, P]; P's scale comes from the row's visible keys alone, so a row's
 // bits never depend on its block.
 template <bool PART, class F, class KF, class VF>
 __device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (&ql)[8], f32x8 (&o)[8], float& l,
-                                             int k0, int lo, int P, float sl, LdsScale sf, KF kf, VF vf) {
+                                             int k0, int lo, int P, float sl, float sl_hi, LdsScale sf, KF kf, VF vf) {
     const int hi = (threadIdx.x & 31) >> 4;
-    const f32x2 sl2 = pair_of(sl);
     const auto seen = [&](int b, int i) {
         const int key = k0 + 16 * b + 8 * hi + i;
         return key >= lo && key <= P;
@@ -119,14 +125,14 @@ __device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (
     const auto weigh = [&](bool low) __attribute__((always_inline)) {
         i32x8 si[4];
 #pragma unroll
-        for (int b = 0; b < 4; ++b) si[b] = i32x8{};
+        for (int b = 0; b < 4; ++b) si[b] = (!low) ? i32x8(kRoundBits) : i32x8{};
 #pragma unroll
         for (int st = 0; st < 8; ++st)
 #pragma unroll
             for (int b = 0; b < 4; ++b) si[b] = mmai<true>(kf(b, st), qf[st], si[b]);
-#pragma unroll
-        for (int b = 0; b < 4; ++b) si[b] <<= F::high_unscaled && !low ? 0 : 8;
         if (low) {
+#pragma unroll
+            for (int b = 0; b < 4; ++b) si[b] <<= 8;
 #pragma unroll
             for (int st = 0; st < 8; ++st)
 #pragma unroll
@@ -138,24 +144,38 @@ __device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (
             __builtin_amdgcn_sched_group_barrier(kDs, 4, 0);
             __builtin_amdgcn_sched_group_barrier(0x008, 4, 0);
         }
-        ls = pm = 0.f;
+        __builtin_amdgcn_sched_barrier(0);
+        const f32x2 sl2 = pair_of((!low) ? sl_hi : sl);
+        pm = 0.f;
+        if (!low) {
 #pragma unroll
-        for (int b = 0; b < 4; ++b) s[b] = __builtin_convertvector(si[b], f32x8) * sf.k(b);
+            for (int b = 0; b < 4; ++b) s[b] = (__builtin_bit_cast(f32x8, si[b]) - kRound) * sf.k(b);
+        } else {
+#pragma unroll
+            for (int b = 0; b < 4; ++b) s[b] = __builtin_convertvector(si[b], f32x8) * sf.k(b);
+        }
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s[b][i] = s[b][i] * sl2[i & 1];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s[b][i] = !PART || seen(b, i) ? __builtin_amdgcn_exp2f(s[b][i]) : 0.f;
+        }
+        float ls0 = 0.f, ls1 = 0.f;
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
             const f32x8 vs = sf.v(b);
-            f32x8 p;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) p[i] = s[b][i] * sl2[i & 1];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) p[i] = !PART || seen(b, i) ? __builtin_amdgcn_exp2f(p[i]) : 0.f;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) ls += p[i];
+            for (int i = 0; i < 8; i += 2) {
+                ls0 += s[b][i];
+                ls1 += s[b][i + 1];
+            }
 #pragma unroll  // an unwritten key's scale may be NaN
-            for (int i = 0; i < 8; ++i) s[b][i] = !PART || seen(b, i) || F::keep_masked_p ? p[i] * vs[i] : 0.f;
+            for (int i = 0; i < 8; ++i) s[b][i] = !PART || seen(b, i) || F::keep_masked_p ? s[b][i] * vs[i] : 0.f;
 #pragma unroll
             for (int i = 0; i < 8; ++i) pm = __builtin_elementwise_maximum(pm, s[b][i]);
         }
+        ls = ls0 + ls1;
     };
     weigh(false);
     const float now = ls + swap16(ls), before = l + swap16(l);
@@ -165,10 +185,7 @@ __device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (
     }
     pm = __builtin_elementwise_maximum(pm, swap16(pm));
     l += ls;
-    uint2 vc[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) vc[j] = vf(0, j);
-    const float pinv = pm > 0.f ? 255.f / pm : 0.f, ps = pm * (1.f / 255.f);
+    const float pinv = pm > 0.f ? 255.f * __builtin_amdgcn_rcpf(pm) : 0.f, ps = pm * (1.f / 255.f);
     const f32x2 pinv2 = pair_of(pinv), ps2 = pair_of(ps);
     uint2 pf[4];
 #pragma unroll
@@ -181,21 +198,17 @@ __device__ __forceinline__ void tile_i8_step(const uint2 (&qf)[8], const uint2 (
     i32x8 oi[8];  // |sum| < 2^22, so from kRound's bits it reads as the float kRound + sum
 #pragma unroll
     for (int j = 0; j < 8; ++j) oi[j] = i32x8(kRoundBits);
+    __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+    for (int b = 0; b < 4; ++b)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) oi[j] = mmai<F::signed_p>(vf(b, j), pf[b], oi[j]);
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
-        uint2 vn[8];
-        if (b < 3) {
-#pragma unroll
-            for (int j = 0; j < 8; ++j) vn[j] = vf(b + 1, j);
-        }
-        __builtin_amdgcn_sched_barrier(0);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) oi[j] = mmai<F::signed_p>(vc[j], pf[b], oi[j]);
-        if (b < 3) {
-#pragma unroll
-            for (int j = 0; j < 8; ++j) vc[j] = vn[j];
-        }
+        __builtin_amdgcn_sched_group_barrier(kDs, 8, 0);
+        __builtin_amdgcn_sched_group_barrier(0x008, 8, 0);
     }
+    __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const f32x8 x = __builtin_bit_cast(f32x8, oi[j]) - kRound;
@@ -222,6 +235,7 @@ __device__ __forceinline__ void prefill_i8mm(const PrefillArgs& a) {
     const int t0 = row_lo(a.p0 + r0, a.window) >> 6, t1 = (a.p0 + last) >> 6;
     uint2 qf[8], ql[8];
     const float sl = a.scale_log2 * load_q16(a.q, a.q_ld, rr, kvh, qf, ql);
+    const float sl_hi = F::high_unscaled ? sl : sl * 256.f;
     f32x8 o[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) o[j] = f32x8{};
@@ -230,7 +244,7 @@ __device__ __forceinline__ void prefill_i8mm(const PrefillArgs& a) {
     long long base = page_base(page_of(a.table, a.wrap, t0 * 64), a.count, kvh);
     st.fetch(a, base);
     st.stash(sK[0], sV[0], sS[0]);
-    __syncthreads();
+    lds_sync();
     int buf = 0;
     for (int t = t0; t <= t1; ++t) {
         const bool has_next = t < t1;
@@ -245,12 +259,12 @@ __device__ __forceinline__ void prefill_i8mm(const PrefillArgs& a) {
             const LdsScale sf{reinterpret_cast<const float*>(sS[buf])};
             const auto kf = [&](int b, int s) { return k2[(8 * b + s) * 32 + lane]; };
             const auto vf = [&](int b, int j) { return v2[(4 * j + b) * 32 + lane]; };
-            if (k0 >= lo && k0 + 63 <= P) tile_i8_step<false, F>(qf, ql, o, l, k0, lo, P, sl, sf, kf, vf);
-            else tile_i8_step<true, F>(qf, ql, o, l, k0, lo, P, sl, sf, kf, vf);
+            if (k0 >= lo && k0 + 63 <= P) tile_i8_step<false, F>(qf, ql, o, l, k0, lo, P, sl, sl_hi, sf, kf, vf);
+            else tile_i8_step<true, F>(qf, ql, o, l, k0, lo, P, sl, sl_hi, sf, kf, vf);
         }
         if (has_next) {
             st.stash(sK[buf ^ 1], sV[buf ^ 1], sS[buf ^ 1]);
-            __syncthreads();
+            lds_sync();
         }
         buf ^= 1;
     }
