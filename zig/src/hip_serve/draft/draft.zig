@@ -9,6 +9,7 @@ pub const context = @import("context.zig");
 pub const select = @import("select.zig");
 pub const frame = @import("frame.zig");
 pub const shortlist = @import("shortlist.zig");
+pub const absorbs = @import("absorb.zig");
 
 const dr = lanes.drafter;
 const Stream = lanes.Stream;
@@ -67,8 +68,6 @@ pub const Target = struct {
     }
 };
 
-/// Rows an absorb runs a launch chunk: the most a gather takes by value.
-pub const absorb_rows = hip.draft_ops.most_rows;
 /// Streams one frame runs at most.
 pub const max_streams = 16;
 
@@ -222,7 +221,7 @@ pub const Draft = struct {
         return prev;
     }
 
-    fn net(d: *const Draft) frame.Net {
+    pub fn net(d: *const Draft) frame.Net {
         return .{ .c = d.c, .w = &d.w, .m = .{ .embed = d.t.embed, .head = d.t.head }, .act = d.t.act };
     }
 
@@ -232,7 +231,7 @@ pub const Draft = struct {
         var o = d.t.ops(&arena);
         o.stream = hip.counting;
         const fake = arena.base;
-        try frame.absorb(o, d.net(), .{ .taps = fake, .tap_rows = 1, .start = 0, .rows = null, .n = absorb_rows, .put = 0, .pos = fake, .ring = fake });
+        try frame.absorb(o, d.net(), &.{.{ .taps = fake, .tap_rows = 1, .start = 0, .rows = null, .n = absorbs.most_rows, .put = 0, .ring = fake }}, fake);
         const most = arena.peak;
         arena.reset();
         _ = try frame.forward(o, d.net(), d.layout, fake, d.frame_streams, d.c.block, false);
@@ -269,7 +268,7 @@ pub const Draft = struct {
     /// An absorb of the blank row at position 0 and a hold of `depth` drafts after it.
     fn warm(d: *Draft, ctx: *Ctx, depth: usize) !void {
         ctx.clear();
-        try d.absorbRows(ctx, d.blank.base(), 1, 0, 1, null);
+        try absorbs.run(d, &.{d.blankRow(ctx)});
         const item: dr.Hold = .{ .stream = undefined, .pending = 0, .position = 2, .depth = @intCast(depth) };
         try d.frameOf(&.{item}, &.{ctx});
     }
@@ -290,7 +289,7 @@ pub const Draft = struct {
             for (items[0..n], contexts[0..n], d.pool.items[0..n]) |*it, *ctx, o| {
                 ctx.* = &o.ctx;
                 o.ctx.clear();
-                try d.absorbRows(&o.ctx, d.blank.base(), 1, 0, 1, null);
+                try absorbs.run(d, &.{d.blankRow(&o.ctx)});
                 it.* = .{ .stream = undefined, .pending = 0, .position = 2, .depth = @intCast(d.c.block - 1) };
             }
             var quickest = std.math.inf(f64);
@@ -320,37 +319,9 @@ pub const Draft = struct {
         }
     }
 
-    /// Target rows from position `start` of a tap ring of `tap_rows` rows into the context (`rows`: start + rows[i]).
-    pub fn absorbRows(d: *Draft, ctx: *Ctx, taps: u64, tap_rows: usize, start: u64, n: usize, rows: ?[]const u32) !void {
-        if (rows) |rs| if (rs.len != n or n > d.c.window) return error.BadDraftRows;
-        if (n == 0) return;
-        const span = context.open(ctx, start, n, d.c.window);
-        const skip: usize = @intCast(span.start - start);
-        const l = d.layout;
-        // an earlier absorb's positions may still be going up from the pinned buffer
-        if (d.queued) try d.t.stream.synchronize();
-        const pos = std.mem.bytesAsSlice(i32, d.scalars.bytes[l.absorb..][0 .. 4 * span.n]);
-        try context.absorbPositions(span.start, @alignCast(pos));
-        try hip.raw.upload(d.scalars_dev, l.absorb, d.scalars.bytes[l.absorb..][0 .. 4 * span.n], d.t.stream.handle);
-        d.queued = true;
-        var done: usize = 0;
-        while (done < span.n) {
-            const k = @min(span.n - done, absorb_rows);
-            d.arena.reset();
-            const chunk: frame.Chunk = .{
-                .taps = taps,
-                .tap_rows = tap_rows,
-                .start = if (rows != null) start else span.start + done,
-                .rows = if (rows) |rs| rs[skip + done ..][0..k] else null,
-                .n = k,
-                .put = span.start + done,
-                .pos = d.scalars_dev.base() + l.absorb + 4 * done,
-                .ring = ctx.ring,
-            };
-            try frame.absorb(d.t.ops(&d.arena), d.net(), chunk);
-            done += k;
-        }
-        context.close(ctx, span, d.c.window);
+    /// The warmups' absorb: the blank row at position 0.
+    fn blankRow(d: *const Draft, ctx: *Ctx) absorbs.Item {
+        return .{ .ctx = ctx, .taps = d.blank.base(), .tap_rows = 1, .start = 0, .n = 1 };
     }
 
     /// Frames of the holds, `frame_streams` at a time; each context then holds its chain.
@@ -498,6 +469,8 @@ pub const Draft = struct {
         const t0 = std.Io.Clock.awake.now(d.io);
         defer d.timed(&d.times.absorbs, &d.times.absorb_ns, t0);
         const dtype: lanes.backend.Features.Dtype = if (d.t.act == .bf16) .bf16 else .f16;
+        var rows: [64]absorbs.Item = undefined;
+        var n: usize = 0;
         for (items) |it| {
             const o = d.streams.get(it.stream) orelse return error.UnknownStream;
             if (it.offered > 0 and o.ctx.grown > 0) {
@@ -508,12 +481,17 @@ pub const Draft = struct {
             }
             o.ctx.grown = 0;
             const start = try absorbStart(it, d.c.n_taps * d.c.hidden * 2, dtype);
-            const n = if (it.rows) |rs| rs.len else it.features.rows;
-            try d.absorbRows(&o.ctx, it.features.buffer, d.t.taps.rows, start, n, it.rows);
+            if (n == rows.len) {
+                try absorbs.run(d, rows[0..n]);
+                n = 0;
+            }
+            rows[n] = .{ .ctx = &o.ctx, .taps = it.features.buffer, .tap_rows = d.t.taps.rows, .start = start, .n = if (it.rows) |rs| rs.len else it.features.rows, .rows = it.rows };
+            n += 1;
             const was_widened = o.ctx.widen.widened;
             o.ctx.widen.observeSlice(it.follow);
             if (!was_widened and o.ctx.widen.widened) d.times.widened_streams += 1;
         }
+        try absorbs.run(d, rows[0..n]);
     }
 
     fn holdFn(p: *anyopaque, items: []const dr.Hold) anyerror!void {
@@ -582,6 +560,7 @@ pub const fixedStepMs = util.fixedStepMs;
 pub const widen = util.widen;
 
 test {
+    _ = absorbs;
     _ = select;
     _ = context;
     _ = frame;

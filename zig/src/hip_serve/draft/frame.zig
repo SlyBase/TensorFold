@@ -75,42 +75,58 @@ pub fn rings(c: config.Config, ring: u64, layer: usize) [2]u64 {
     return .{ k, k + half };
 }
 
-/// What an absorb chunk reads: the target's tap ring, its rows, the chunk's first position and its rows' positions.
-pub const Chunk = struct {
+/// One stream's rows of an absorb: the target's tap ring, its rows, the first position and the ring they land in.
+pub const Part = struct {
     taps: u64,
     tap_rows: usize,
     start: u64, // the gather's first ring row (rows index from it)
     rows: ?[]const u32, // a kept path's ring rows (start + rows[i]); null: start + i
     n: usize,
     put: u64, // the first absorbed position (ring slot and rope)
-    pos: u64, // device i32 positions put + i
     ring: u64, // the context's ring
 };
 
-/// An absorb chunk: the taps through fc and the hidden norm, then every layer's keys (normed, rotated) and values.
-pub fn absorb(o: Ops, net: Net, k: Chunk) !void {
+pub fn partRows(parts: []const Part) usize {
+    var n: usize = 0;
+    for (parts) |p| n += p.n;
+    return n;
+}
+
+/// The parts' taps through fc and the hidden norm, then every layer's keys (normed, rotated at `pos`) and values.
+pub fn absorb(o: Ops, net: Net, parts: []const Part, pos: u64) !void {
     const c = net.c;
+    const n = partRows(parts);
     const width = c.n_taps * c.hidden;
-    const taps = try take(o, net.act, k.n * width);
-    if (k.rows) |rs| {
-        try dops.gatherRows(o, k.taps, k.tap_rows, k.start, rs, width, taps.ptr);
-    } else try dops.gatherTaps(o, k.taps, k.tap_rows, k.start, k.n, width, taps.ptr);
-    const th = try o.project(taps, net.w.fc, k.n, false);
-    const thn = try take(o, net.act, k.n * c.hidden);
-    try o.rms(th, net.w.hidden_norm, thn, k.n, c.hidden, c.eps);
+    const taps = try take(o, net.act, n * width);
+    var at: usize = 0;
+    for (parts) |p| {
+        const out = taps.ptr + at * width * net.act.size();
+        if (p.rows) |rs| {
+            try dops.gatherRows(o, p.taps, p.tap_rows, p.start, rs, width, out);
+        } else try dops.gatherTaps(o, p.taps, p.tap_rows, p.start, p.n, width, out);
+        at += p.n;
+    }
+    const th = try o.project(taps, net.w.fc, n, false);
+    const thn = try take(o, net.act, n * c.hidden);
+    try o.rms(th, net.w.hidden_norm, thn, n, c.hidden, c.eps);
     const kvw = c.kvWidth();
     for (net.w.layers, 0..) |l, i| {
         const mark = o.arena.mark();
         defer o.arena.release(mark);
         var outs: [4]Tensor = undefined;
-        const keys, const values = if (try o.projectGroup(thn, &.{ l.k, l.v }, k.n, &outs))
+        const keys, const values = if (try o.projectGroup(thn, &.{ l.k, l.v }, n, &outs))
             .{ outs[0], outs[1] }
         else
-            .{ try o.project(thn, l.k, k.n, false), try o.project(thn, l.v, k.n, false) };
-        const k32 = try o.arena.of(f32, k.n * kvw);
-        try o.qkRope(keys, kvw, head, l.k_norm, c.eps, k.n, c.kv_heads, head, head, c.theta, k.pos, k32, null, 0);
-        const r = rings(c, k.ring, i);
-        try dops.ringPut(o, k32, values, r[0], r[1], k.n, kvw, k.put, c.ringRows());
+            .{ try o.project(thn, l.k, n, false), try o.project(thn, l.v, n, false) };
+        const k32 = try o.arena.of(f32, n * kvw);
+        try o.qkRope(keys, kvw, head, l.k_norm, c.eps, n, c.kv_heads, head, head, c.theta, pos, k32, null, 0);
+        at = 0;
+        for (parts) |p| {
+            const r = rings(c, p.ring, i);
+            const v: Tensor = .{ .ptr = values.ptr + at * kvw * values.kind.size(), .kind = values.kind };
+            try dops.ringPut(o, k32 + at * kvw * 4, v, r[0], r[1], p.n, kvw, p.put, c.ringRows());
+            at += p.n;
+        }
     }
 }
 
