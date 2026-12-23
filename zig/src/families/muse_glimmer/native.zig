@@ -1,4 +1,4 @@
-//! Muse-Glimmer-1.5-30B EXL3 text-only engine for the native HIP server (single rank, single stream, DFlash2 ready).
+//! Muse-Glimmer-1.5-30B EXL3 text-only engine for the native HIP server (single rank, 1..4 streams, DFlash2 ready).
 
 const std = @import("std");
 const hip = @import("hip");
@@ -31,6 +31,7 @@ pub const default_context: i64 = 16384;
 pub const prefill_step: u32 = 0;
 pub const takes_drafter = true;
 pub const mtp_max_drafts: u32 = 15;
+pub const max_streams: usize = fwd.max_streams;
 pub const slide_refusal = "--slide: Muse-Glimmer does not learn on HIP";
 pub const confidence_refusal = "--mtp-confidence: Muse-Glimmer has no draft head";
 pub const tp_refusal = "--tp: Muse-Glimmer text-only MVP runs on one HIP GPU; serve with --tp 1";
@@ -68,6 +69,68 @@ fn readText(a: Allocator, io: std.Io, dir: []const u8, name: []const u8, limit: 
     return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(limit));
 }
 
+const SlotState = struct {
+    stream: ?*Stream = null,
+    active_pos: usize = 0,
+    last_tok: u32 = 0,
+};
+
+pub const StreamSlots = struct {
+    cap: usize = 1,
+    items: [max_streams]SlotState = @splat(.{}),
+
+    pub fn init(cap: usize) !StreamSlots {
+        try taps_mod.checkSlot(cap, 0);
+        return .{ .cap = cap };
+    }
+
+    pub fn acquire(st: *StreamSlots, s: *Stream) !usize {
+        for (st.items[0..st.cap], 0..) |entry, i| {
+            if (entry.stream == s) return i;
+        }
+        for (st.items[0..st.cap], 0..) |*entry, i| {
+            if (entry.stream == null) {
+                entry.* = .{ .stream = s };
+                return i;
+            }
+        }
+        return error.TooManyStreams;
+    }
+
+    pub fn find(st: *const StreamSlots, s: *Stream) ?usize {
+        for (st.items[0..st.cap], 0..) |entry, i| {
+            if (entry.stream == s) return i;
+        }
+        return null;
+    }
+
+    pub fn release(st: *StreamSlots, s: *Stream) ?usize {
+        const idx = st.find(s) orelse return null;
+        st.items[idx] = .{};
+        return idx;
+    }
+
+    pub fn activeCount(st: *const StreamSlots) usize {
+        var n: usize = 0;
+        for (st.items[0..st.cap]) |entry| if (entry.stream != null) {
+            n += 1;
+        };
+        return n;
+    }
+};
+
+pub fn backendFacts(logits_rows_cap: usize, n_streams: usize) lanes.Model {
+    return .{
+        .exact_width = @intCast(logits_rows_cap),
+        .drafts = 0,
+        .max_streams = @intCast(n_streams),
+        .hidden_rows = n_streams > 1,
+        .plain_share = n_streams > 1 and logits_rows_cap == 1,
+        .batch_rows = if (n_streams > 1) @intCast(n_streams * logits_rows_cap) else 0,
+        .streams_exact = true,
+    };
+}
+
 fn positionsContiguous(positions: []const u64) bool {
     if (positions.len <= 1) return true;
     const p0 = positions[0];
@@ -98,8 +161,8 @@ const Engine = struct {
     ids_host: ?hip.HostBuffer = null,
     tok_host: ?hip.HostBuffer = null,
     draft_active: bool = false,
-    active_pos: usize = 0,
-    last_tok: u32 = 0,
+    logits_owner: ?usize = null,
+    slots: StreamSlots = .{},
     next_handle: u64 = 1,
     tokens_by_handle: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     startup: []u8,
@@ -174,17 +237,21 @@ const Engine = struct {
 
     fn runIdsOpts(
         e: *Engine,
+        slot: usize,
         ids: []const u32,
         pos0: usize,
         prefill_mode: bool,
         last_only: bool,
         opts: fwd.Options,
     ) !u32 {
+        try taps_mod.checkSlot(e.slots.cap, slot);
         if (ids.len == 0 or pos0 + ids.len > e.context) return error.ContextOverflow;
         if (ids.len > max_chunk) return error.ChunkTooWide;
         const head_rows: usize = if (last_only) 1 else ids.len;
         if (opts.emit_logits and head_rows > e.logits_rows_cap) return error.LogitsOverflow;
-        if (!prefill_mode and opts.emit_logits and opts.tap_skip_rows == 0 and !opts.kv_only_final_layer and e.canCapture(ids.len, pos0)) {
+        var fwd_opts = opts;
+        fwd_opts.stream_slot = slot;
+        if (!prefill_mode and fwd_opts.emit_logits and fwd_opts.tap_skip_rows == 0 and !fwd_opts.kv_only_final_layer and e.canCapture(ids.len, pos0)) {
             const tg = &e.target_graph.?;
             try tg.beforeRound(e.stream);
             const ih = e.ids_host.?;
@@ -224,12 +291,13 @@ const Engine = struct {
                 .rows = ids.len,
                 .head_rows = head_rows,
                 .last_only = last_only,
-                .opts = opts,
+                .opts = fwd_opts,
                 .ih_view = ih.view(0, ids.len * 4),
                 .th_view = th.view(0, head_rows * 4),
             }, Ctx.body);
             try e.stream.synchronize();
             tg.afterRead();
+            e.logits_owner = slot;
             return @intCast(th.slice(i32)[head_rows - 1]);
         }
         if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
@@ -237,8 +305,9 @@ const Engine = struct {
         for (ids, 0..) |tok, i| i32_buf[i] = @intCast(tok);
         try e.ids_buf.upload(0, std.mem.sliceAsBytes(i32_buf[0..ids.len]));
         e.arena.reset();
-        try fwd.forwardOpts(e.makeOps(prefill_mode), &e.weights, &e.kv, e.ids_buf.base(), pos0, ids.len, e.logits_buf.base(), last_only, opts);
-        if (!opts.emit_logits) return 0;
+        try fwd.forwardOpts(e.makeOps(prefill_mode), &e.weights, &e.kv, e.ids_buf.base(), pos0, ids.len, e.logits_buf.base(), last_only, fwd_opts);
+        if (!fwd_opts.emit_logits) return 0;
+        e.logits_owner = slot;
         const parts = hip.launches.muse_glimmer.argmaxPartCount(e.weights.cfg.vocab);
         const part_v: u64 = if (parts > 1) try e.arena.of(f32, head_rows * parts) else 0;
         const part_i: u64 = if (parts > 1) try e.arena.of(i32, head_rows * parts) else 0;
@@ -250,7 +319,8 @@ const Engine = struct {
         return @intCast(out_id[0]);
     }
 
-    fn runVerifyTileMasked(e: *Engine, ids: []const u32, pos0: usize, masks: []const u32, sampled: []u32) !void {
+    fn runVerifyTileMasked(e: *Engine, slot: usize, ids: []const u32, pos0: usize, masks: []const u32, sampled: []u32) !void {
+        try taps_mod.checkSlot(e.slots.cap, slot);
         if (ids.len == 0 or pos0 + ids.len > e.context) return error.ContextOverflow;
         if (ids.len > e.logits_rows_cap or ids.len > max_chunk) return error.ChunkTooWide;
         const vocab = e.weights.cfg.vocab;
@@ -267,11 +337,10 @@ const Engine = struct {
             .tap_skip_rows = 0,
             .kv_only_final_layer = false,
             .emit_logits = true,
+            .stream_slot = slot,
         });
-        if (e.draft_active) if (e.tap_ring) |*tr| {
-            if (tr.written == 0 or pos0 < tr.from) tr.from = pos0;
-            tr.written = pos0 + ids.len;
-        };
+        e.logits_owner = null;
+        if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, pos0, ids.len);
         try e.stream.synchronize();
         const rows_buf = try e.gpa.alloc(f32, ids.len * vocab);
         defer e.gpa.free(rows_buf);
@@ -284,7 +353,8 @@ const Engine = struct {
         }
     }
 
-    fn runVerifyRowMasked(e: *Engine, tok: u32, pos: usize, mask: []const u32, tap_ptr: ?*const taps_mod.TapRing) !u32 {
+    fn runVerifyRowMasked(e: *Engine, slot: usize, tok: u32, pos: usize, mask: []const u32, tap_ptr: ?*const taps_mod.TapRing) !u32 {
+        try taps_mod.checkSlot(e.slots.cap, slot);
         const vocab = e.weights.cfg.vocab;
         const words = (vocab + 31) / 32;
         if (mask.len != words) return error.InvalidGrammarMasks;
@@ -293,7 +363,8 @@ const Engine = struct {
         var i32_buf: [1]i32 = .{@intCast(tok)};
         try e.ids_buf.upload(0, std.mem.sliceAsBytes(&i32_buf));
         e.arena.reset();
-        try fwd.forwardOpts(e.makeOps(false), &e.weights, &e.kv, e.ids_buf.base(), pos, 1, e.logits_buf.base(), true, .{ .taps = tap_ptr });
+        try fwd.forwardOpts(e.makeOps(false), &e.weights, &e.kv, e.ids_buf.base(), pos, 1, e.logits_buf.base(), true, .{ .taps = tap_ptr, .stream_slot = slot });
+        e.logits_owner = slot;
         try e.stream.synchronize();
         const row = try e.gpa.alloc(f32, vocab);
         defer e.gpa.free(row);
@@ -302,7 +373,8 @@ const Engine = struct {
         return pickAllowedF32(row, mask);
     }
 
-    fn runVerifyTile(e: *Engine, ids: []const u32, pos0: usize, sampled: []u32) !void {
+    fn runVerifyTile(e: *Engine, slot: usize, ids: []const u32, pos0: usize, sampled: []u32) !void {
+        try taps_mod.checkSlot(e.slots.cap, slot);
         if (ids.len == 0 or pos0 + ids.len > e.context) return error.ContextOverflow;
         if (ids.len > e.logits_rows_cap or ids.len > max_chunk) return error.ChunkTooWide;
         const tap_ptr: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
@@ -315,6 +387,7 @@ const Engine = struct {
             for (ids, 0..) |tok, i| ids_dst[i] = @intCast(tok);
             const Ctx = struct {
                 eng: *Engine,
+                slot: usize,
                 pos0: usize,
                 rows: usize,
                 tap_ptr: ?*const taps_mod.TapRing,
@@ -335,6 +408,7 @@ const Engine = struct {
                         .tap_skip_rows = 0,
                         .kv_only_final_layer = false,
                         .emit_logits = true,
+                        .stream_slot = c.slot,
                     });
                     const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
                     const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.rows * parts) else 0;
@@ -345,16 +419,15 @@ const Engine = struct {
             };
             try tg.submit(void, .{ .phase = .verify, .rows = ids.len }, e.stream, Ctx{
                 .eng = e,
+                .slot = slot,
                 .pos0 = pos0,
                 .rows = ids.len,
                 .tap_ptr = tap_ptr,
                 .ih_view = ih.view(0, ids.len * 4),
                 .th_view = th.view(0, ids.len * 4),
             }, Ctx.body);
-            if (e.draft_active) if (e.tap_ring) |*tr| {
-                if (tr.written == 0 or pos0 < tr.from) tr.from = pos0;
-                tr.written = pos0 + ids.len;
-            };
+            e.logits_owner = null;
+            if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, pos0, ids.len);
             try e.stream.synchronize();
             tg.afterRead();
             const out_ids = th.slice(i32);
@@ -371,11 +444,10 @@ const Engine = struct {
             .tap_skip_rows = 0,
             .kv_only_final_layer = false,
             .emit_logits = true,
+            .stream_slot = slot,
         });
-        if (e.draft_active) if (e.tap_ring) |*tr| {
-            if (tr.written == 0 or pos0 < tr.from) tr.from = pos0;
-            tr.written = pos0 + ids.len;
-        };
+        e.logits_owner = null;
+        if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, pos0, ids.len);
         const parts = hip.launches.muse_glimmer.argmaxPartCount(e.weights.cfg.vocab);
         const part_v: u64 = if (parts > 1) try e.arena.of(f32, ids.len * parts) else 0;
         const part_i: u64 = if (parts > 1) try e.arena.of(i32, ids.len * parts) else 0;
@@ -390,15 +462,15 @@ const Engine = struct {
     fn priceVerifyWindows(e: *Engine, io: std.Io, d: *serve.draft.Draft) !void {
         var dummy: [256]u32 = undefined;
         for (&dummy, 0..) |*x, i| x.* = @intCast((i + 10) % e.weights.cfg.vocab);
-        _ = try e.runIdsOpts(&dummy, 0, true, true, .{ .emit_logits = false });
+        _ = try e.runIdsOpts(0, &dummy, 0, true, true, .{ .emit_logits = false });
         var sampled: [verify_tile_rows]u32 = undefined;
         var ms_all: [verify_tile_rows]f64 = @splat(0);
         for (1..e.logits_rows_cap + 1) |rows| {
-            try e.runVerifyTile(dummy[0..rows], 256, sampled[0..rows]);
+            try e.runVerifyTile(0, dummy[0..rows], 256, sampled[0..rows]);
             var best: f64 = std.math.inf(f64);
             for (0..3) |_| {
                 const t0 = std.Io.Clock.awake.now(io);
-                try e.runVerifyTile(dummy[0..rows], 256, sampled[0..rows]);
+                try e.runVerifyTile(0, dummy[0..rows], 256, sampled[0..rows]);
                 const dt = @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6;
                 best = @min(best, dt);
             }
@@ -406,7 +478,8 @@ const Engine = struct {
             d.setCost(@intCast(rows), best);
         }
         if (e.tap_ring) |*tr| tr.reset();
-        e.active_pos = 0;
+        e.slots.items[0].active_pos = 0;
+        e.logits_owner = null;
         std.log.info("muse_glimmer: verify window ms 1:{d:.2} 2:{d:.2} 4:{d:.2} 8:{d:.2} 12:{d:.2} 16:{d:.2}", .{ ms_all[0], ms_all[1], ms_all[3], ms_all[7], ms_all[11], ms_all[15] });
     }
 
@@ -445,32 +518,36 @@ const Engine = struct {
         const tr = if (e.tap_ring) |*t| t else return error.NoTaps;
         if (!std.mem.eql(u32, taps, tr.list())) return error.TapsMismatch;
         e.draft_active = true;
+        tr.reset();
     }
 
-    fn bFeatures(ptr: *anyopaque, _: *Stream, taps: []const u32, start: u64, count: u32) anyerror!Features {
+    fn bFeatures(ptr: *anyopaque, s: *Stream, taps: []const u32, start: u64, count: u32) anyerror!Features {
         const e = of(ptr);
         const tr = if (e.tap_ring) |*t| t else return error.NoTaps;
-        return tr.features(taps, start, count, e.device_index);
+        const slot = e.slots.find(s) orelse return error.UnknownStream;
+        return tr.featuresFor(slot, taps, start, count, e.device_index);
     }
 
     fn bPrefill(ptr: *anyopaque, s: *Stream) anyerror!void {
         const e = of(ptr);
         const prompt = s.prompt();
         if (prompt.len == 0 or prompt.len >= e.context) return error.ContextOverflow;
-        e.active_pos = 0;
+        const slot = try e.slots.acquire(s);
+        e.slots.items[slot].active_pos = 0;
+        if (e.tap_ring) |*tr| try tr.resetSlot(slot);
         var i: usize = 0;
         while (i < prompt.len) {
             const end = @min(i + max_chunk, prompt.len);
             const done = end == prompt.len;
             const skip_l51 = prefill_plan.shouldSkipFinalLayerPostKv(done, if (done) 1 else 0, true, e.weights.cfg.layers, false, &.{}, false);
-            const tok = try e.runIdsOpts(prompt[i..end], i, true, true, .{
+            const tok = try e.runIdsOpts(slot, prompt[i..end], i, true, true, .{
                 .kv_only_final_layer = skip_l51,
                 .emit_logits = done,
             });
-            if (done) e.last_tok = tok;
+            if (done) e.slots.items[slot].last_tok = tok;
             i = end;
         }
-        e.active_pos = prompt.len;
+        e.slots.items[slot].active_pos = prompt.len;
     }
 
     fn bPrefillFeatures(ptr: *anyopaque, s: *Stream, taps: []const u32, sink: FeatureSink) anyerror!void {
@@ -479,26 +556,26 @@ const Engine = struct {
         if (!std.mem.eql(u32, taps, tr.list())) return error.TapsMismatch;
         const prompt = s.prompt();
         if (prompt.len == 0 or prompt.len >= e.context) return error.ContextOverflow;
-        e.active_pos = 0;
-        tr.reset();
+        const slot = try e.slots.acquire(s);
+        e.slots.items[slot].active_pos = 0;
+        try tr.resetSlot(slot);
         var i: usize = 0;
         while (i < prompt.len) {
             const end = @min(i + max_chunk, prompt.len);
             const done = end == prompt.len;
             const tw = prefill_plan.dflash2PrefillTapWindow(i, end - i, prompt.len, tr.rows);
             const skip_l51 = prefill_plan.shouldSkipFinalLayerPostKv(done, if (done) 1 else 0, true, e.weights.cfg.layers, tw != null, tr.list(), false);
-            const tok = try e.runIdsOpts(prompt[i..end], i, true, true, .{
+            const tok = try e.runIdsOpts(slot, prompt[i..end], i, true, true, .{
                 .taps = if (tw != null) tr else null,
                 .tap_skip_rows = if (tw) |w| w.skip_rows else 0,
                 .kv_only_final_layer = skip_l51,
                 .emit_logits = done,
             });
-            if (done) e.last_tok = tok;
+            if (done) e.slots.items[slot].last_tok = tok;
             if (tw) |w| {
-                if (tr.written == 0) tr.from = w.start_pos;
-                tr.written = end;
+                try tr.noteWrite(slot, w.start_pos, w.tail_rows);
                 const f: Features = .{
-                    .buffer = tr.base(),
+                    .buffer = try tr.slotBase(slot),
                     .offset = w.start_pos,
                     .rows = @intCast(w.tail_rows),
                     .row_bytes = @intCast(tr.rowBytes()),
@@ -510,17 +587,20 @@ const Engine = struct {
             }
             i = end;
         }
-        e.active_pos = prompt.len;
+        e.slots.items[slot].active_pos = prompt.len;
     }
 
-    fn bFirst(ptr: *anyopaque, _: *Stream, _: u64) anyerror!u64 {
+    fn bFirst(ptr: *anyopaque, s: *Stream, _: u64) anyerror!u64 {
         const e = of(ptr);
-        return e.stash(e.last_tok);
+        const slot = e.slots.find(s) orelse return error.UnknownStream;
+        return e.stash(e.slots.items[slot].last_tok);
     }
 
     fn bFirstMasked(ptr: *anyopaque, s: *Stream, position: u64, mask: []const u32) anyerror!u64 {
         const e = of(ptr);
+        const slot = e.slots.find(s) orelse return error.UnknownStream;
         if (position != s.prompt_len) return error.PositionMismatch;
+        if (e.logits_owner != slot) return error.StaleLogits;
         const vocab = e.weights.cfg.vocab;
         const words = (vocab + 31) / 32;
         if (mask.len != words) return error.InvalidGrammarMasks;
@@ -530,12 +610,13 @@ const Engine = struct {
         defer e.gpa.free(row);
         try e.logits_buf.download(0, std.mem.sliceAsBytes(row));
         const tok = try pickAllowedF32(row, mask);
-        e.last_tok = tok;
+        e.slots.items[slot].last_tok = tok;
         return e.stash(tok);
     }
 
-    fn bQueue(ptr: *anyopaque, _: *Stream, feed: Feed, position: u64) anyerror!u64 {
+    fn bQueue(ptr: *anyopaque, s: *Stream, feed: Feed, position: u64) anyerror!u64 {
         const e = of(ptr);
+        const slot = e.slots.find(s) orelse return error.UnknownStream;
         const tok: u32 = switch (feed) {
             .value => |v| v,
             .handle => |h| e.tokens_by_handle.get(h) orelse return error.InvalidHandle,
@@ -543,13 +624,11 @@ const Engine = struct {
         if (position == 0) return error.InvalidPosition;
         const p: usize = @intCast(position - 1);
         const tap_ptr: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
-        e.last_tok = try e.runIdsOpts(&.{tok}, p, false, true, .{ .taps = tap_ptr });
-        if (e.draft_active) if (e.tap_ring) |*tr| {
-            if (tr.written == 0 or p < tr.from) tr.from = p;
-            tr.written = p + 1;
-        };
-        e.active_pos = p + 1;
-        return e.stash(e.last_tok);
+        const next_tok = try e.runIdsOpts(slot, &.{tok}, p, false, true, .{ .taps = tap_ptr, .stream_slot = slot });
+        e.slots.items[slot].last_tok = next_tok;
+        if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, p, 1);
+        e.slots.items[slot].active_pos = p + 1;
+        return e.stash(next_tok);
     }
 
     fn bRead(ptr: *anyopaque, handle: u64) anyerror!u32 {
@@ -559,7 +638,10 @@ const Engine = struct {
 
     fn bVerify(ptr: *anyopaque, windows: []const Window, out: []Verified) anyerror!void {
         const e = of(ptr);
+        if (windows.len > e.slots.cap or out.len < windows.len) return error.BadWindow;
+        // ponytail: sequential per-stream attention/verify across c<=4 slots; add batched multi-stream forward if c=4 verify latency becomes the bottleneck.
         for (windows, 0..) |w, wi| {
+            const slot = e.slots.find(w.stream) orelse return error.UnknownStream;
             const n = w.rows();
             if (n == 0 or w.positions.len != n or out[wi].sampled.len < n or out[wi].drafts.len < w.tokens.len) return error.BadWindow;
             if (w.held > 0) return error.HeldDraftsOnTarget;
@@ -578,66 +660,62 @@ const Engine = struct {
                         tile_ids[r] = if (idx == 0) w.pending else w.tokens[idx - 1];
                     }
                     if (masked) {
-                        try e.runVerifyTileMasked(tile_ids[0..take], p0 + done, w.masks[done * words .. (done + take) * words], out[wi].sampled[done .. done + take]);
+                        try e.runVerifyTileMasked(slot, tile_ids[0..take], p0 + done, w.masks[done * words .. (done + take) * words], out[wi].sampled[done .. done + take]);
                     } else {
-                        try e.runVerifyTile(tile_ids[0..take], p0 + done, out[wi].sampled[done .. done + take]);
+                        try e.runVerifyTile(slot, tile_ids[0..take], p0 + done, out[wi].sampled[done .. done + take]);
                     }
                     done += take;
                 }
                 if (w.tokens.len > 0) @memcpy(out[wi].drafts[0..w.tokens.len], w.tokens);
-                e.active_pos = p0 + n;
+                e.slots.items[slot].active_pos = p0 + n;
                 continue;
             }
             const tap_ptr: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
             var cur_p: usize = p0;
             out[wi].sampled[0] = if (masked)
-                try e.runVerifyRowMasked(w.pending, cur_p, w.masks[0..words], tap_ptr)
+                try e.runVerifyRowMasked(slot, w.pending, cur_p, w.masks[0..words], tap_ptr)
             else
-                try e.runIdsOpts(&.{w.pending}, cur_p, false, true, .{ .taps = tap_ptr });
-            if (e.draft_active) if (e.tap_ring) |*tr| {
-                if (tr.written == 0 or cur_p < tr.from) tr.from = cur_p;
-                tr.written = cur_p + 1;
-            };
+                try e.runIdsOpts(slot, &.{w.pending}, cur_p, false, true, .{ .taps = tap_ptr, .stream_slot = slot });
+            if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, cur_p, 1);
             for (w.tokens, 0..) |t, ti| {
                 if (w.positions[ti + 1] == 0) return error.InvalidPosition;
                 cur_p = @intCast(w.positions[ti + 1] - 1);
                 out[wi].sampled[ti + 1] = if (masked)
-                    try e.runVerifyRowMasked(t, cur_p, w.masks[(ti + 1) * words .. (ti + 2) * words], tap_ptr)
+                    try e.runVerifyRowMasked(slot, t, cur_p, w.masks[(ti + 1) * words .. (ti + 2) * words], tap_ptr)
                 else
-                    try e.runIdsOpts(&.{t}, cur_p, false, true, .{ .taps = tap_ptr });
-                if (e.draft_active) if (e.tap_ring) |*tr| {
-                    if (tr.written == 0 or cur_p < tr.from) tr.from = cur_p;
-                    tr.written = cur_p + 1;
-                };
+                    try e.runIdsOpts(slot, &.{t}, cur_p, false, true, .{ .taps = tap_ptr, .stream_slot = slot });
+                if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, cur_p, 1);
             }
             if (w.tokens.len > 0) @memcpy(out[wi].drafts[0..w.tokens.len], w.tokens);
-            e.active_pos = cur_p + 1;
+            e.slots.items[slot].active_pos = cur_p + 1;
         }
     }
 
     fn bKeep(ptr: *anyopaque, windows: []const Window, paths: []const []const u32) anyerror!void {
         const e = of(ptr);
-        if (windows.len == 0 or paths.len == 0) return;
-        const w = windows[0];
-        const path = paths[0];
-        if (path.len == 0) return;
-        const last_row = path[path.len - 1];
-        if (last_row < w.positions.len) {
-            e.active_pos = @intCast(w.positions[last_row]);
+        if (windows.len != paths.len) return error.BadWindow;
+        for (windows, paths) |w, path| {
+            if (path.len == 0) continue;
+            const slot = e.slots.find(w.stream) orelse return error.UnknownStream;
+            const last_row = path[path.len - 1];
+            if (last_row < w.positions.len) {
+                e.slots.items[slot].active_pos = @intCast(w.positions[last_row]);
+            }
         }
         if (e.target_graph) |*tg| try tg.kept(e.stream);
     }
     fn bDraft(_: *anyopaque, _: []const DraftRequest) anyerror!void {}
 
-    fn bRelease(ptr: *anyopaque, _: *Stream) void {
+    fn bRelease(ptr: *anyopaque, s: *Stream) void {
         const e = of(ptr);
+        const slot = e.slots.release(s) orelse return;
+        if (e.logits_owner == slot) e.logits_owner = null;
         if (e.target_graph) |*tg| {
             e.stream.synchronize() catch {};
             tg.clear();
         }
-        e.tokens_by_handle.clearRetainingCapacity();
-        if (e.tap_ring) |*tr| tr.reset();
-        e.active_pos = 0;
+        if (e.slots.activeCount() == 0) e.tokens_by_handle.clearRetainingCapacity();
+        if (e.tap_ring) |*tr| tr.resetSlot(slot) catch {};
     }
 };
 
@@ -661,6 +739,10 @@ pub fn open(
     const cfg = Config.parse(a, cfg_text, gen_text) catch |err|
         return refuse(a, problem, "invalid muse_glimmer config.json ({t})", .{err});
     const ctx_len: usize = if (o.window > 0) o.window else @intCast(default_context);
+    const asked_streams: usize = @max(if (@hasField(@TypeOf(o), "streams")) @as(usize, o.streams) else 1, 1);
+    if (asked_streams > max_streams and @hasField(@TypeOf(o), "fixed") and o.fixed)
+        return refuse(a, problem, "--parallel {d}: Muse-Glimmer supports 1..{d} streams", .{ asked_streams, max_streams });
+    const n_streams: usize = @min(asked_streams, max_streams);
     const drafter_dir: ?[]const u8 = if (@hasField(@TypeOf(o), "drafter")) o.drafter else null;
 
     var draft_cfg: ?serve.draft_config.Config = null;
@@ -690,13 +772,13 @@ pub fn open(
     defer ck.close();
     var weights = try load.loadWeights(a, gpa, &driver, &ck, cfg);
     errdefer if (!owned_by_e) weights.deinit();
-    var kv = try fwd.KvCache.init(&driver, cfg, ctx_len);
+    var kv = try fwd.KvCache.init(&driver, cfg, ctx_len, n_streams);
     errdefer if (!owned_by_e) kv.deinit();
 
     var tap_ring: ?taps_mod.TapRing = null;
     errdefer if (!owned_by_e) if (tap_ring) |*tr| tr.deinit();
     if (draft_cfg != null) {
-        tap_ring = try taps_mod.TapRing.init(&driver, &default_taps, cfg.layers, cfg.hidden, taps_mod.default_ring_rows);
+        tap_ring = try taps_mod.TapRing.init(&driver, &default_taps, cfg.layers, cfg.hidden, taps_mod.default_ring_rows, n_streams);
     }
 
     const logits_rows_cap: usize = if (draft_cfg != null) verify_tile_rows else 1;
@@ -712,7 +794,7 @@ pub fn open(
     errdefer if (!owned_by_e) logits_buf.free();
     var tok_buf = try hip.DeviceBuffer.alloc(&driver, logits_rows_cap * 4);
     errdefer if (!owned_by_e) tok_buf.free();
-    const use_graphs = target_graph_mod.TargetGraph.enabled(dev.policy.graphsOn(), o.world, 1, false);
+    const use_graphs = target_graph_mod.TargetGraph.enabled(dev.policy.graphsOn(), o.world, n_streams, false);
     var ids_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, verify_tile_rows * 4) else null;
     errdefer if (!owned_by_e) if (ids_host) |*hb| hb.free();
     var tok_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, verify_tile_rows * 4) else null;
@@ -740,6 +822,7 @@ pub fn open(
         .device_index = dev.index,
         .tap_ring = tap_ring,
         .tap_rows = if (tap_ring) |tr| tr.rows else 0,
+        .slots = try StreamSlots.init(n_streams),
         .startup = &.{},
     };
     owned_by_e = true;
@@ -780,33 +863,36 @@ pub fn open(
             .prior = &draft_prior,
             .causal = false,
         };
-        const d = try serve.draft.Draft.init(gpa, io, target, ddir, 1);
+        const d = try serve.draft.Draft.init(gpa, io, target, ddir, n_streams);
         e.draft = d;
         e.draft_active = true;
         try e.priceVerifyWindows(io, d);
         e.draft_active = false;
-        std.log.info("muse_glimmer: DFlash2 holds {d:.2} ms at 1 draft, {d:.2} at {d} (tap ring {d:.1} MiB, draft kv {d:.1} MiB)", .{
+        std.log.info("muse_glimmer: DFlash2 holds {d:.2} ms at 1 draft, {d:.2} at {d} (streams={d}, tap ring {d:.1} MiB, draft kv {d:.1} MiB)", .{
             d.hold_ms[0],
             d.hold_ms[1],
             d.c.block - 1,
-            @as(f64, @floatFromInt(e.tap_rows * default_taps.len * cfg.hidden * 2)) / (1 << 20),
-            @as(f64, @floatFromInt(d.c.ringBytes())) / (1 << 20),
+            n_streams,
+            @as(f64, @floatFromInt(n_streams * e.tap_rows * default_taps.len * cfg.hidden * 2)) / (1 << 20),
+            @as(f64, @floatFromInt(n_streams * d.c.ringBytes())) / (1 << 20),
         });
     }
 
+    const kv_total = fwd.kvBytesFor(cfg, ctx_len, n_streams);
+    const taps_total = n_streams * e.tap_rows * default_taps.len * cfg.hidden * 2;
     const startup = if (e.draft) |d|
-        try std.fmt.allocPrint(gpa, "muse_glimmer EXL3+DFlash2 ready: {d}L hidden={d} ctx={d} arena={d}MiB kv={d}MiB taps={d}MiB block={d} flags=0x{x}", .{ cfg.layers, cfg.hidden, ctx_len, arena_bytes >> 20, fwd.kvBytes(cfg, ctx_len) >> 20, (e.tap_rows * default_taps.len * cfg.hidden * 2) >> 20, d.c.block, e.lib.exl3.flags })
+        try std.fmt.allocPrint(gpa, "muse_glimmer EXL3+DFlash2 ready: {d}L hidden={d} ctx={d} streams={d} arena={d}MiB kv={d}MiB taps={d}MiB block={d} flags=0x{x}", .{ cfg.layers, cfg.hidden, ctx_len, n_streams, arena_bytes >> 20, kv_total >> 20, taps_total >> 20, d.c.block, e.lib.exl3.flags })
     else
-        try std.fmt.allocPrint(gpa, "muse_glimmer EXL3 text-only MVP ready: {d}L hidden={d} ctx={d} arena={d}MiB kv={d}MiB flags=0x{x}", .{ cfg.layers, cfg.hidden, ctx_len, arena_bytes >> 20, fwd.kvBytes(cfg, ctx_len) >> 20, e.lib.exl3.flags });
+        try std.fmt.allocPrint(gpa, "muse_glimmer EXL3 text-only MVP ready: {d}L hidden={d} ctx={d} streams={d} arena={d}MiB kv={d}MiB flags=0x{x}", .{ cfg.layers, cfg.hidden, ctx_len, n_streams, arena_bytes >> 20, kv_total >> 20, e.lib.exl3.flags });
     e.startup = startup;
     return .{
         .backend = e.backend(),
-        .facts = .{ .exact_width = @intCast(logits_rows_cap), .drafts = 0, .max_streams = 1 },
+        .facts = backendFacts(logits_rows_cap, n_streams),
         .rows = @intCast(logits_rows_cap),
         .drafter = if (e.draft) |d| d.drafter() else null,
         .ctx = e,
         .deinit = releaseLoaded,
-        .streams = 1,
+        .streams = n_streams,
         .startup = startup,
         .offer = .{ .window = ctx_len },
     };
@@ -849,4 +935,55 @@ test "positionsContiguous detects contiguous and gapped verify positions" {
     try std.testing.expect(positionsContiguous(&.{}));
     try std.testing.expect(!positionsContiguous(&.{ 10, 11, 13 }));
     try std.testing.expect(!positionsContiguous(&.{ 10, 9 }));
+}
+
+test "StreamSlots enforces capacity, isolates per-stream state, and preserves c=1 backendFacts" {
+    const step: usize = @max(@alignOf(Stream), 64);
+    const s0: *Stream = @ptrFromInt(0x10000 + step * 0);
+    const s1: *Stream = @ptrFromInt(0x10000 + step * 1);
+    const s2: *Stream = @ptrFromInt(0x10000 + step * 2);
+    const s3: *Stream = @ptrFromInt(0x10000 + step * 3);
+    const s4: *Stream = @ptrFromInt(0x10000 + step * 4);
+
+    try std.testing.expectError(error.InvalidStreamCount, StreamSlots.init(0));
+    try std.testing.expectError(error.InvalidStreamCount, StreamSlots.init(max_streams + 1));
+
+    var one = try StreamSlots.init(1);
+    try std.testing.expectEqual(@as(usize, 0), try one.acquire(s0));
+    try std.testing.expectEqual(@as(usize, 0), try one.acquire(s0));
+    try std.testing.expectError(error.TooManyStreams, one.acquire(s1));
+    try std.testing.expectEqual(@as(?usize, 0), one.find(s0));
+    try std.testing.expectEqual(@as(?usize, null), one.find(s1));
+    try std.testing.expectEqual(@as(?usize, 0), one.release(s0));
+    try std.testing.expectEqual(@as(usize, 0), one.activeCount());
+
+    var four = try StreamSlots.init(4);
+    try std.testing.expectEqual(@as(usize, 0), try four.acquire(s0));
+    try std.testing.expectEqual(@as(usize, 1), try four.acquire(s1));
+    try std.testing.expectEqual(@as(usize, 2), try four.acquire(s2));
+    try std.testing.expectEqual(@as(usize, 3), try four.acquire(s3));
+    try std.testing.expectError(error.TooManyStreams, four.acquire(s4));
+    four.items[1].active_pos = 123;
+    four.items[1].last_tok = 999;
+    try std.testing.expectEqual(@as(?usize, 1), four.release(s1));
+    try std.testing.expectEqual(@as(usize, 0), four.items[1].active_pos);
+    try std.testing.expectEqual(@as(usize, 3), four.activeCount());
+    try std.testing.expectEqual(@as(usize, 1), try four.acquire(s4));
+    try std.testing.expectEqual(@as(?usize, 1), four.find(s4));
+    try std.testing.expectEqual(@as(?usize, null), four.find(s1));
+
+    const f1 = backendFacts(16, 1);
+    try std.testing.expectEqual(@as(u32, 1), f1.max_streams);
+    try std.testing.expect(!f1.hidden_rows and !f1.plain_share);
+    try std.testing.expectEqual(@as(u32, 0), f1.batch_rows);
+
+    const f4_df = backendFacts(16, 4);
+    try std.testing.expectEqual(@as(u32, 4), f4_df.max_streams);
+    try std.testing.expect(f4_df.hidden_rows and !f4_df.plain_share);
+    try std.testing.expectEqual(@as(u32, 64), f4_df.batch_rows);
+
+    const f4_plain = backendFacts(1, 4);
+    try std.testing.expectEqual(@as(u32, 4), f4_plain.max_streams);
+    try std.testing.expect(f4_plain.hidden_rows and f4_plain.plain_share);
+    try std.testing.expectEqual(@as(u32, 4), f4_plain.batch_rows);
 }

@@ -5,9 +5,30 @@ const lanes = @import("lanes");
 const serve = @import("hip_serve");
 
 pub const max_taps = serve.draft_config.max_layers;
+pub const max_streams: usize = 4;
 pub const tap_window = serve.draft_config.tap_window;
-/// Ring rows >= tap_window + max block (2048 + 16 = 2064); 2304 -> 153.3 MiB for 5*6656*2 B/row.
+/// Ring rows >= tap_window + max block (2048 + 16 = 2064); 2304 -> 153.3 MiB/stream for 5*6656*2 B/row.
 pub const default_ring_rows: usize = tap_window + 256;
+
+/// Validate active stream slot against allocated stream count (1..max_streams).
+pub fn checkSlot(streams: usize, slot: usize) !void {
+    if (streams == 0 or streams > max_streams) return error.InvalidStreamCount;
+    if (slot >= streams) return error.InvalidStreamSlot;
+}
+
+/// Byte offset of `slot` inside a multi-stream tap ring buffer.
+pub fn slotByteOffset(
+    streams: usize,
+    slot: usize,
+    ring_rows: usize,
+    n_taps: usize,
+    hidden: usize,
+) !usize {
+    try checkSlot(streams, slot);
+    const row_bytes = try std.math.mul(usize, try std.math.mul(usize, n_taps, hidden), 2);
+    const per_slot = try std.math.mul(usize, ring_rows, row_bytes);
+    return std.math.mul(usize, slot, per_slot);
+}
 
 /// Pure bounds check for `features()`, shared with host unit tests.
 pub fn checkFeatures(
@@ -31,9 +52,10 @@ pub const TapRing = struct {
     rows: usize,
     n_taps: usize,
     hidden: usize,
+    streams: usize = 1,
     layers: [max_taps]u32 = @splat(0),
-    written: usize = 0,
-    from: usize = 0,
+    written: [max_streams]usize = @splat(0),
+    from: [max_streams]usize = @splat(0),
 
     pub fn init(
         r: *const hip.Runtime,
@@ -41,7 +63,9 @@ pub const TapRing = struct {
         model_layers: usize,
         hidden: usize,
         ring_rows: usize,
+        streams: usize,
     ) !TapRing {
+        try checkSlot(streams, 0);
         if (taps.len == 0 or taps.len > max_taps or hidden == 0 or ring_rows < tap_window + 16)
             return error.UnsupportedTaps;
         var list_buf: [max_taps]u32 = @splat(0);
@@ -50,7 +74,9 @@ pub const TapRing = struct {
             if (std.mem.indexOfScalar(u32, list_buf[0..i], l) != null) return error.UnsupportedTaps;
             list_buf[i] = l;
         }
-        const bytes = ring_rows * taps.len * hidden * 2;
+        const row_bytes = try std.math.mul(usize, try std.math.mul(usize, taps.len, hidden), 2);
+        const per_slot = try std.math.mul(usize, ring_rows, row_bytes);
+        const bytes = try std.math.mul(usize, per_slot, streams);
         var buf = try hip.DeviceBuffer.alloc(r, bytes);
         errdefer buf.free();
         try buf.fill8(0);
@@ -59,6 +85,7 @@ pub const TapRing = struct {
             .rows = ring_rows,
             .n_taps = taps.len,
             .hidden = hidden,
+            .streams = streams,
             .layers = list_buf,
         };
     }
@@ -85,15 +112,41 @@ pub const TapRing = struct {
         return null;
     }
 
-    pub fn reset(t: *TapRing) void {
-        t.written = 0;
-        t.from = 0;
+    pub fn slotBytes(t: *const TapRing) usize {
+        return t.rows * t.rowBytes();
     }
 
-    pub fn features(t: *const TapRing, req_taps: []const u32, start: u64, count: u32, device: i32) !lanes.backend.Features {
-        try checkFeatures(t.list(), req_taps, t.from, t.written, t.rows, start, count);
+    pub fn slotOffset(t: *const TapRing, slot: usize) !usize {
+        return slotByteOffset(t.streams, slot, t.rows, t.n_taps, t.hidden);
+    }
+
+    pub fn slotBase(t: *const TapRing, slot: usize) !u64 {
+        return t.buf.base() + try t.slotOffset(slot);
+    }
+
+    pub fn resetSlot(t: *TapRing, slot: usize) !void {
+        try checkSlot(t.streams, slot);
+        t.written[slot] = 0;
+        t.from[slot] = 0;
+    }
+
+    pub fn reset(t: *TapRing) void {
+        @memset(&t.written, 0);
+        @memset(&t.from, 0);
+    }
+
+    pub fn noteWrite(t: *TapRing, slot: usize, pos0: usize, count: usize) !void {
+        try checkSlot(t.streams, slot);
+        if (count == 0) return;
+        if (t.written[slot] == 0 or pos0 < t.from[slot]) t.from[slot] = pos0;
+        t.written[slot] = pos0 + count;
+    }
+
+    pub fn featuresFor(t: *const TapRing, slot: usize, req_taps: []const u32, start: u64, count: u32, device: i32) !lanes.backend.Features {
+        const off = try t.slotOffset(slot);
+        try checkFeatures(t.list(), req_taps, t.from[slot], t.written[slot], t.rows, start, count);
         return .{
-            .buffer = t.base(),
+            .buffer = t.buf.base() + off,
             .offset = start,
             .rows = count,
             .row_bytes = @intCast(t.rowBytes()),
@@ -101,6 +154,10 @@ pub const TapRing = struct {
             .device = device,
             .dtype = .bf16,
         };
+    }
+
+    pub fn features(t: *const TapRing, req_taps: []const u32, start: u64, count: u32, device: i32) !lanes.backend.Features {
+        return t.featuresFor(0, req_taps, start, count, device);
     }
 };
 
@@ -116,4 +173,43 @@ test "TapRing bounds match Muse 5x6656 bf16 geometry and reject overwritten or m
     try std.testing.expectError(error.RowsNotHeld, checkFeatures(&muse_taps, &muse_taps, 0, 100, default_ring_rows, 90, 11));
     try std.testing.expectError(error.RowsNotHeld, checkFeatures(&muse_taps, &muse_taps, 0, 5000, default_ring_rows, 2000, 10));
     try checkFeatures(&muse_taps, &muse_taps, 0, 5000, default_ring_rows, 5000 - default_ring_rows, 16);
+}
+
+test "TapRing per-stream slot bounds, offsets, and isolated state for c=1..4" {
+    const per_slot = default_ring_rows * 5 * 6656 * 2;
+    try std.testing.expectEqual(@as(usize, 4), max_streams);
+    try std.testing.expectError(error.InvalidStreamCount, checkSlot(0, 0));
+    try std.testing.expectError(error.InvalidStreamCount, checkSlot(max_streams + 1, 0));
+    try std.testing.expectError(error.InvalidStreamSlot, checkSlot(1, 1));
+    try std.testing.expectError(error.InvalidStreamSlot, checkSlot(4, 4));
+    for (0..4) |s| {
+        const off = try slotByteOffset(4, s, default_ring_rows, 5, 6656);
+        try std.testing.expectEqual(s * per_slot, off);
+    }
+    try std.testing.expectEqual(@as(usize, 613416960), 4 * per_slot);
+    try std.testing.expectError(error.InvalidStreamSlot, slotByteOffset(4, 4, default_ring_rows, 5, 6656));
+
+    var tr: TapRing = .{
+        .buf = undefined,
+        .rows = default_ring_rows,
+        .n_taps = 5,
+        .hidden = 6656,
+        .streams = 4,
+        .layers = .{ 1, 13, 25, 37, 49, 0, 0, 0 },
+    };
+    try tr.noteWrite(0, 100, 8);
+    try tr.noteWrite(3, 500, 16);
+    try std.testing.expectEqual(@as(usize, 100), tr.from[0]);
+    try std.testing.expectEqual(@as(usize, 108), tr.written[0]);
+    try std.testing.expectEqual(@as(usize, 0), tr.from[1]);
+    try std.testing.expectEqual(@as(usize, 0), tr.written[1]);
+    try std.testing.expectEqual(@as(usize, 500), tr.from[3]);
+    try std.testing.expectEqual(@as(usize, 516), tr.written[3]);
+    try tr.resetSlot(0);
+    try std.testing.expectEqual(@as(usize, 0), tr.written[0]);
+    try std.testing.expectEqual(@as(usize, 516), tr.written[3]);
+    try std.testing.expectError(error.InvalidStreamSlot, tr.noteWrite(4, 0, 1));
+    try std.testing.expectError(error.InvalidStreamSlot, tr.resetSlot(4));
+    tr.reset();
+    try std.testing.expectEqual(@as(usize, 0), tr.written[3]);
 }

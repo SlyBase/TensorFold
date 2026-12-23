@@ -13,12 +13,14 @@ const Ops = hip.ops.Ops;
 const Tensor = hip.ops.Tensor;
 const Runtime = hip.Runtime;
 
+pub const max_streams: usize = taps_mod.max_streams;
+
 /// KV slots allocated for a layer: full_attention gets `slots`, sliding_attention gets a `window + 1` ring buffer.
 pub fn layerSlots(cfg: Config, layer: usize, slots: usize) usize {
     return if (cfg.full[layer]) slots else @min(slots, cfg.window + 1);
 }
 
-const KvLayout = struct {
+pub const KvLayout = struct {
     layer_offsets: [config.max_layers]usize,
     layer_slots: [config.max_layers]usize,
     total_bytes_one: usize,
@@ -41,10 +43,18 @@ fn computeKvLayout(cfg: Config, slots: usize) KvLayout {
     return lay;
 }
 
+pub fn kvStreamLayerOffset(lay: KvLayout, streams: usize, layers: usize, slot: usize, layer: usize) !usize {
+    try taps_mod.checkSlot(streams, slot);
+    if (layer >= layers) return error.InvalidLayer;
+    const stream_off = try std.math.mul(usize, slot, lay.total_bytes_one);
+    return std.math.add(usize, stream_off, lay.layer_offsets[layer]);
+}
+
 pub const KvCache = struct {
     k: hip.DeviceBuffer,
     v: hip.DeviceBuffer,
     slots: usize,
+    streams: usize = 1,
     layers: usize,
     kv_heads: usize,
     head_dim: usize,
@@ -52,15 +62,18 @@ pub const KvCache = struct {
     layer_slots: [config.max_layers]usize,
     total_bytes_one: usize,
 
-    pub fn init(r: *const Runtime, cfg: Config, slots: usize) !KvCache {
+    pub fn init(r: *const Runtime, cfg: Config, slots: usize, streams: usize) !KvCache {
+        try taps_mod.checkSlot(streams, 0);
         const lay = computeKvLayout(cfg, slots);
-        var k = try hip.DeviceBuffer.alloc(r, lay.total_bytes_one);
+        const total = try std.math.mul(usize, lay.total_bytes_one, streams);
+        var k = try hip.DeviceBuffer.alloc(r, total);
         errdefer k.free();
-        const v = try hip.DeviceBuffer.alloc(r, lay.total_bytes_one);
+        const v = try hip.DeviceBuffer.alloc(r, total);
         return .{
             .k = k,
             .v = v,
             .slots = slots,
+            .streams = streams,
             .layers = cfg.layers,
             .kv_heads = cfg.kv_heads,
             .head_dim = cfg.head_dim,
@@ -76,6 +89,12 @@ pub const KvCache = struct {
         c.* = undefined;
     }
 
+    pub fn layerPtrSlot(c: *const KvCache, base: hip.DeviceBuffer, slot: usize, layer: usize) !u64 {
+        try taps_mod.checkSlot(c.streams, slot);
+        if (layer >= c.layers) return error.InvalidLayer;
+        return base.base() + slot * c.total_bytes_one + c.layer_offsets[layer];
+    }
+
     pub fn layerPtr(c: *const KvCache, base: hip.DeviceBuffer, layer: usize) u64 {
         return base.base() + c.layer_offsets[layer];
     }
@@ -85,8 +104,12 @@ pub const KvCache = struct {
     }
 };
 
+pub fn kvBytesFor(cfg: Config, slots: usize, streams: usize) usize {
+    return computeKvLayout(cfg, slots).total_bytes_one * 2 * streams;
+}
+
 pub fn kvBytes(cfg: Config, slots: usize) usize {
-    return computeKvLayout(cfg, slots).total_bytes_one * 2;
+    return kvBytesFor(cfg, slots, 1);
 }
 
 /// Optional hooks for DFlash2 tap capture and non-final prefill chunk skips.
@@ -95,6 +118,7 @@ pub const Options = struct {
     tap_skip_rows: usize = 0,
     kv_only_final_layer: bool = false,
     emit_logits: bool = true,
+    stream_slot: usize = 0,
 };
 
 /// Run one text-only forward pass for `rows` tokens at positions `[pos0, pos0 + rows)`.
@@ -130,6 +154,8 @@ pub fn forwardOpts(
     const eps: f32 = @floatCast(cfg.eps);
     const post_eps: f32 = @floatCast(cfg.post_eps);
     const sm_scale = cfg.smScale();
+    try taps_mod.checkSlot(kv.streams, opts.stream_slot);
+    const tap_base: u64 = if (opts.taps) |tr| try tr.slotBase(opts.stream_slot) else 0;
 
     const res = try o.arena.of(f32, rows * h);
     const norm_bf16 = try o.arena.take(rows * h * 2);
@@ -159,8 +185,8 @@ pub fn forwardOpts(
         const v = qkvg[2];
         const g = qkvg[3];
 
-        const kc = kv.layerPtr(kv.k, i);
-        const vc = kv.layerPtr(kv.v, i);
+        const kc = try kv.layerPtrSlot(kv.k, opts.stream_slot, i);
+        const vc = try kv.layerPtrSlot(kv.v, opts.stream_slot, i);
         const lslots = kv.layerSlotCount(i);
         const win = cfg.windowPast(i);
         const needs_stage = win > 0 and rows > 1 and pos0 + rows > lslots;
@@ -212,7 +238,7 @@ pub fn forwardOpts(
                 if (opts.tap_skip_rows < rows) {
                     const keep_rows = rows - opts.tap_skip_rows;
                     const res_src = res + opts.tap_skip_rows * h * 4;
-                    try mgl.tapRingRow(o.l, res_src, tr.base(), keep_rows, h, tr.n_taps, slot, pos0 + opts.tap_skip_rows, tr.rows, o.stream);
+                    try mgl.tapRingRow(o.l, res_src, tap_base, keep_rows, h, tr.n_taps, slot, pos0 + opts.tap_skip_rows, tr.rows, o.stream);
                 }
             }
         }
@@ -257,6 +283,23 @@ test "kvBytes matches Muse-Glimmer-1.5-30B 39xsliding(2048)+13xfull math" {
     try std.testing.expectEqual(@as(usize, 1826619392 / 2), lay.total_bytes_one);
     try std.testing.expectEqual(@as(usize, 3 * 2048 * 512), lay.layer_offsets[3]);
     try std.testing.expectEqual(@as(usize, 3 * 2048 * 512 + 131072 * 512), lay.layer_offsets[4]);
+    // Multi-stream VRAM: c=4 @ 128K BF16 = 6.81 GiB, @ 200K BF16 = 10.46 GiB.
+    try std.testing.expectEqual(@as(usize, 4 * 1826619392), kvBytesFor(c, 131072, 4));
+    try std.testing.expectEqual(@as(usize, 4 * 2808086528), kvBytesFor(c, 204800, 4));
+    // Every (stream, layer) byte range is disjoint and stays inside total_bytes_one * 4.
+    var prev_end: usize = 0;
+    for (0..4) |s| {
+        for (0..c.layers) |l| {
+            const off = try kvStreamLayerOffset(lay, 4, c.layers, s, l);
+            const bytes = c.kv_heads * lay.layer_slots[l] * c.head_dim * 2;
+            try std.testing.expectEqual(prev_end, off);
+            prev_end = off + bytes;
+        }
+    }
+    try std.testing.expectEqual(lay.total_bytes_one * 4, prev_end);
+    try std.testing.expectError(error.InvalidStreamSlot, kvStreamLayerOffset(lay, 4, c.layers, 4, 0));
+    try std.testing.expectError(error.InvalidStreamCount, kvStreamLayerOffset(lay, 5, c.layers, 0, 0));
+    try std.testing.expectError(error.InvalidLayer, kvStreamLayerOffset(lay, 4, c.layers, 0, 52));
 }
 
 test "canUseWmmaPrefillAttn selects WMMA12 only for Muse prefill geometry" {
