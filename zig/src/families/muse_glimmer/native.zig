@@ -28,6 +28,7 @@ pub const formats: []const []const u8 = &.{"exl3"};
 pub const default_context: i64 = 16384;
 pub const prefill_step: u32 = 0;
 pub const takes_drafter = true;
+pub const mtp_max_drafts: u32 = 15;
 pub const slide_refusal = "--slide: Muse-Glimmer does not learn on HIP";
 pub const confidence_refusal = "--mtp-confidence: Muse-Glimmer has no draft head";
 pub const tp_refusal = "--tp: Muse-Glimmer text-only MVP runs on one HIP GPU; serve with --tp 1";
@@ -134,7 +135,7 @@ const Engine = struct {
             .stream = e.stream.handle,
             .arena = arena,
             .prefill = false,
-            .window = true,
+            .window = false,
             .draft = true,
         };
     }

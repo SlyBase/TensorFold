@@ -4,6 +4,7 @@ const api = @import("engine_api");
 const qwen35 = @import("qwen3_5");
 const flashnext = @import("flashnext");
 const nemotron = @import("nemotron");
+const muse_glimmer = @import("muse_glimmer");
 const hip = @import("hip.zig");
 
 test "--mtp-drafts: Flash Next takes seven and Nemotron fifteen at --tp 1, three above it, others three; past that refused by name" {
@@ -14,9 +15,11 @@ test "--mtp-drafts: Flash Next takes seven and Nemotron fifteen at --tp 1, three
     inline for (.{
         .{ flashnext.native, "qwen4_exp", 7, 1, "" },
         .{ nemotron.native, "nemotron_h", 15, 1, "" },
+        .{ muse_glimmer.native, "muse_glimmer", 15, 1, "" },
         .{ qwen35.native, "qwen3_5", 3, 1, "" },
         .{ flashnext.native, "qwen4_exp", 3, 2, " with --tp above 1" },
         .{ nemotron.native, "nemotron_h", 3, 2, " with --tp above 1" },
+        .{ muse_glimmer.native, "muse_glimmer", 3, 2, " with --tp above 1" },
         .{ qwen35.native, "qwen3_5", 3, 2, "" },
     }) |c| {
         var o: api.Open = .{ .dir = "d", .model_type = c[1], .mtp_drafts = c[2], .tp = c[3], .master = if (c[3] > 1) "node0" else "" };
