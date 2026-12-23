@@ -8,6 +8,7 @@ const kern = @import("kernels.zig");
 const mdl = @import("model.zig");
 const snap = @import("snap.zig");
 const vision = @import("muse_glimmer_vision");
+const prompts = @import("prompts.zig");
 const pickAllowed = @import("grammar.zig").pickAllowed;
 
 const be = lanes.backend;
@@ -140,6 +141,9 @@ pub const Backend = struct {
     const vtable: be.Backend.VTable = .{
         .prefill = prefill,
         .prefill_step = prefillStep,
+        .prefill_many = prompts.prefillMany,
+        .many_rows = prompts.many_rows,
+        .many_streams = prompts.many_streams,
         .first = first,
         .first_masked = firstMasked,
         .queue = queue,
@@ -165,7 +169,7 @@ pub const Backend = struct {
         };
     }
 
-    fn self(ptr: *anyopaque) *Backend {
+    pub fn self(ptr: *anyopaque) *Backend {
         return @ptrCast(@alignCast(ptr));
     }
 
@@ -283,7 +287,7 @@ pub const Backend = struct {
         return slot;
     }
 
-    fn dropLane(x: *Backend, s: *const Stream) void {
+    pub fn dropLane(x: *Backend, s: *const Stream) void {
         if (x.lanes.fetchRemove(s)) |kv_entry| {
             var l = kv_entry.value;
             if (x.pool) |*p| {
@@ -296,7 +300,7 @@ pub const Backend = struct {
         }
     }
 
-    fn opening(x: *Backend, s: *Stream) !*Lane {
+    pub fn opening(x: *Backend, s: *Stream) !*Lane {
         const p = s.prompt();
         if (p.len == 0) return error.EmptyPrompt;
         if (s.images.len > 0 and x.tower == null) return error.MuseGlimmerTextOnly;

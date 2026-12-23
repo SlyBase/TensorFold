@@ -92,9 +92,19 @@ const Pass = struct {
             .gqa = true, // prompt rows on tf_wattn_gqa_128(_gate)
         };
         if (p.prompt) {
-            const off = p.chains[0].slot * ring * m.w.kv_width * 2;
-            if (gate) |g| return p.k.win.promptGqaGate(p.s, x.q, m.ringOf(idx, false) + off, m.ringOf(idx, true) + off, g, gate_ld, x.y, p.chains[0].p0, p.rows, w);
-            return p.k.win.prompt(p.s, x.q, m.ringOf(idx, false) + off, m.ringOf(idx, true) + off, x.att, p.chains[0].p0, p.rows, w);
+            const qb = m.w.q_width * 2;
+            var row: usize = 0;
+            for (p.chains) |ch| {
+                const off = ch.slot * ring * m.w.kv_width * 2;
+                const kc = m.ringOf(idx, false) + off;
+                const vc = m.ringOf(idx, true) + off;
+                const n = ch.tokens.len;
+                if (gate) |g| {
+                    try p.k.win.promptGqaGate(p.s, x.q + row * qb, kc, vc, g + row * gate_ld * 2, gate_ld, x.y + row * qb, ch.p0, n, w);
+                } else try p.k.win.prompt(p.s, x.q + row * qb, kc, vc, x.att + row * qb, ch.p0, n, w);
+                row += n;
+            }
+            return;
         }
         try p.k.win.decode(p.s, x.q, m.ringOf(idx, false), m.ringOf(idx, true), x.att, x.pos, x.slot, w, 0, p.rows);
     }
@@ -127,9 +137,13 @@ const Pass = struct {
             const qa = x.q + row0 * qw * 2;
             const ya = (if (gate != null) x.y else x.att) + row0 * qw * 2;
             if (p.prompt) {
-                if (gate) |g| {
-                    try p.k.promptGate(p.s, qa, kc, vc, g + row0 * gate_ld * 2, gate_ld, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pe);
-                } else try p.k.prompt(p.s, qa, kc, vc, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pe);
+                for (group, sg.row0[0..group.len]) |ch, first| {
+                    const r: usize = @intCast(first);
+                    const n = ch.tokens.len;
+                    if (gate) |g| {
+                        try p.k.promptGate(p.s, qa + r * qw * 2, kc, vc, g + (row0 + r) * gate_ld * 2, gate_ld, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pe);
+                    } else try p.k.prompt(p.s, qa + r * qw * 2, kc, vc, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pe);
+                }
             } else {
                 if (rows > mdl.attn_po_rows) return error.BadWindow;
                 const xa = x.xs + row0 * (qw / 64) * 4;
@@ -178,9 +192,13 @@ const Pass = struct {
             try p.k.kv8.qkKv(p.s, s_grp, m.w.qk_norms, sg, qa, rows, m.w.q_heads, m.w.kv_heads, m.w.config.rms_norm_eps, !p.prompt);
             const ya = (if (gate != null) x.y else x.att) + row0 * qw * 2;
             if (p.prompt) {
-                if (gate) |g| {
-                    try p.k.kv8.promptGate(p.s, qa, pl.kc, pl.vc, pl.ks, pl.vs, g + row0 * gate_ld * 2, gate_ld, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pb);
-                } else try p.k.kv8.prompt(p.s, qa, pl.kc, pl.vc, pl.ks, pl.vs, ya, group[0].p0, rows, m.w.q_heads, m.w.kv_heads, m.tableOf(group[0].slot), pb);
+                for (group, sg.row0[0..group.len]) |ch, first| {
+                    const r: usize = @intCast(first);
+                    const n = ch.tokens.len;
+                    if (gate) |g| {
+                        try p.k.kv8.promptGate(p.s, qa + r * qw * 2, pl.kc, pl.vc, pl.ks, pl.vs, g + (row0 + r) * gate_ld * 2, gate_ld, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
+                    } else try p.k.kv8.prompt(p.s, qa + r * qw * 2, pl.kc, pl.vc, pl.ks, pl.vs, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
+                }
             } else {
                 if (rows > mdl.attn_po_rows) return error.BadWindow;
                 try p.k.kv8.attend(p.s, sg, qa, x.po, x.pm, x.pl, ya, rows, m.w.q_heads, m.w.kv_heads, m.chunks(), m.chunkBlocks());
@@ -273,7 +291,7 @@ fn scatterTaps(m: *const Model, s: Stream, ch: Chain) !void {
     }
 }
 
-/// Forward prompt chunk or decode window chains; writes bf16 logits for rows [head0, head0 + heads) into m.s.logits.
+/// Prompts or decode chains; bf16 logits of rows [head0, head0 + heads), or of each of several prompts' last row.
 pub fn forward(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Chain, prompt: bool, head0: usize, heads: usize) !void {
     var rows: usize = 0;
     for (chains) |ch| {
@@ -283,7 +301,7 @@ pub fn forward(m: *Model, k: *const kern.Kernels, s: Stream, chains: []const Cha
         for (ch.tokens) |t| if (t >= c.vocab) return error.InvalidMuseGlimmerToken;
         rows += ch.tokens.len;
     }
-    if (rows > @as(usize, if (prompt) prompt_rows else round_rows) or (prompt and chains.len != 1)) return error.BadWindow;
+    if (rows > @as(usize, if (prompt) prompt_rows else round_rows) or (prompt and chains.len != 1 and (head0 != 0 or heads != chains.len))) return error.BadWindow;
     if (chains.len > round_rows or heads > round_rows or head0 + heads > rows) return error.BadWindow;
 
     try uploadMeta(m, s, chains, rows);
@@ -336,7 +354,7 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
     }
     try k.norms.rms(s, x.r, .bf16, null, x.h, .bf16, rows, c.hidden, cfg.rms_norm_eps);
     // 1b. A prompt chunk's image rows replace their placeholders' embeddings (the tower ends in the same norm)
-    if (prompt) if (chains[0].images) |im| try vision.spliceRows(m.d, s, im.rows, x.h, c.hidden, im.copies);
+    if (prompt and chains.len == 1) if (chains[0].images) |im| try vision.spliceRows(m.d, s, im.rows, x.h, c.hidden, im.copies);
 
     const qw = w.q_width;
     const kvw = w.kv_width;
@@ -500,7 +518,16 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
     }
 
     if (heads == 0) return;
-    const hx = x.x + head0 * c.hidden * 2;
+    var hx = x.x + head0 * c.hidden * 2;
+    if (prompt and chains.len > 1) {
+        const row_b: usize = c.hidden * 2;
+        var end: usize = 0;
+        for (chains, 0..) |ch, j| {
+            end += ch.tokens.len;
+            try m.d.check(m.d.api.cuMemcpyDtoDAsync_v2(x.r + j * row_b, x.x + (end - 1) * row_b, row_b, s.handle), "cuMemcpyDtoDAsync");
+        }
+        hx = x.r;
+    }
     try k.linear().decode(s, w.head, .{ .x = hx, .part = x.part }, x.logits, heads);
     try k.act.softcap(s, x.logits, x.logits, heads, c.vocab, cfg.final_logit_softcapping);
 }

@@ -435,6 +435,12 @@ pub fn calibrate(self: *Drafter) !dr.Facts {
         try self.s.synchronize();
         if (run == 2) block_ms = msSince(self.io, t0);
     }
+    // The block's graph at every stream count, so no round waits for a capture
+    const same: [max_batch]*Lane = @splat(l);
+    const none: [max_batch]u32 = @splat(0);
+    const at0: [max_batch]u64 = @splat(0);
+    for (2..@min(max_batch, self.m.slots) + 1) |n| try runBlock(self, same[0..n], none[0..n], at0[0..n]);
+    try self.s.synchronize();
     try l.ring.fill8(0, self.s.handle);
     self.step_ms = block_ms / @as(f64, @floatFromInt(draft_depth));
 
