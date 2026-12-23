@@ -14,6 +14,8 @@ const invalid = util.invalid;
 
 pub const attn_warps: usize = 4;
 pub const max_attn_splits: usize = 32;
+pub const prefill_wmma_rows_per_block: usize = 8;
+pub const prefill_wmma_min_rows: usize = 16;
 
 pub const Fns = struct {
     embed_norm: Function,
@@ -24,6 +26,7 @@ pub const Fns = struct {
     kv_commit: Function,
     causal_attn: Function,
     causal_attn_reduce: Function,
+    causal_attn_wmma12: Function,
     mul_sigmoid: Function,
     swiglu: Function,
     softcap_slice: Function,
@@ -42,6 +45,7 @@ pub const Fns = struct {
             .kv_commit = try m.function("mg_kv_commit"),
             .causal_attn = try m.function("mg_causal_attn"),
             .causal_attn_reduce = try m.function("mg_causal_attn_reduce"),
+            .causal_attn_wmma12 = try m.function("mg_causal_attn_wmma12"),
             .mul_sigmoid = try m.function("mg_mul_sigmoid"),
             .swiglu = try m.function("mg_swiglu"),
             .softcap_slice = try m.function("mg_softcap_slice"),
@@ -52,6 +56,11 @@ pub const Fns = struct {
         };
     }
 };
+
+pub fn canUseWmmaPrefillAttn(wmma12: bool, prefill: bool, window_mode: bool, rows: usize, n_q: usize, n_kv: usize, d: usize) bool {
+    if (!wmma12 or !prefill or window_mode or rows < prefill_wmma_min_rows) return false;
+    return d == 128 and n_kv > 0 and n_q == n_kv * 16;
+}
 
 pub fn attnSplits(rows: usize, n_q: usize, max_klen: usize) usize {
     const q_blocks = cdiv(n_q, attn_warps);
@@ -196,6 +205,37 @@ pub fn causalAttn(
         try b.add(@as(c_int, @intCast(splits)));
         try l.go(l.muse_glimmer.causal_attn_reduce, dim(q_blocks, rows, 1), dim(attn_warps * 32, 1, 1), 0, s, &b);
     }
+}
+
+pub fn causalAttnWmma12(
+    l: *const Launcher,
+    q_in: u64,
+    k_cache: u64,
+    v_cache: u64,
+    k_stage: u64,
+    v_stage: u64,
+    out: u64,
+    rows: usize,
+    n_q: usize,
+    n_kv: usize,
+    d: usize,
+    pos0: usize,
+    total_slots: usize,
+    sm_scale: f32,
+    window: usize,
+    s: S,
+) Error!void {
+    if (!l.dense.wmma12) return invalid("mg_causal_attn_wmma12 arch");
+    if (rows == 0 or n_kv == 0 or n_q != n_kv * 16 or d != 128) return invalid("mg_causal_attn_wmma12 shape");
+    if (total_slots == 0 or (window == 0 and pos0 + rows > total_slots)) return invalid("mg_causal_attn_wmma12 slots");
+    var a: Args = .{};
+    try a.add(q_in); try a.add(k_cache); try a.add(v_cache);
+    try a.add(k_stage); try a.add(v_stage); try a.add(out);
+    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_q))); try a.add(@as(c_int, @intCast(n_kv)));
+    try a.add(@as(c_int, @intCast(d))); try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots)));
+    try a.add(sm_scale); try a.add(@as(c_int, @intCast(window)));
+    const q_blks = cdiv(rows, prefill_wmma_rows_per_block);
+    try l.go(l.muse_glimmer.causal_attn_wmma12, dim(n_kv, q_blks, 1), dim(256, 1, 1), 0, s, &a);
 }
 
 pub fn mulSigmoid(l: *const Launcher, att: u64, gate: u64, gate_kind: c_int, out: u64, count: usize, s: S) Error!void {

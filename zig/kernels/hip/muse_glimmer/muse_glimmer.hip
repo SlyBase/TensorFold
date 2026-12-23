@@ -661,6 +661,195 @@ extern "C" __global__ void __launch_bounds__(kBlock) mg_argmax_join(
     if (threadIdx.x == 0) out[r] = out_i;
 }
 
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12_generic__)
+namespace {
+typedef short mg_bf16x8 __attribute__((ext_vector_type(8)));
+typedef float mg_f32x8 __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ uint32_t mg_pk_bf16(float x, float y) {
+    return static_cast<uint32_t>(float_to_bf16(x)) | (static_cast<uint32_t>(float_to_bf16(y)) << 16);
+}
+
+__device__ __forceinline__ float mg_swap16(float x) {
+    return __uint_as_float(static_cast<uint32_t>(__builtin_amdgcn_permlanex16(
+        static_cast<int>(__float_as_uint(x)), static_cast<int>(__float_as_uint(x)),
+        0x76543210u, 0xFEDCBA98u, false, false)));
+}
+}  // namespace
+#endif
+
+// gfx12 BF16 WMMA FlashAttention prefill for Muse-Glimmer (d=128, gqa=16, 8 rows/block = 1 row x 16 heads/wave).
+// Grid: (n_kv, cdiv(rows, 8), 1), Block: (256, 1, 1). Supports full + sliding ring KV + staging buffer.
+extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12(
+    const float* __restrict__ q_in,
+    const uint16_t* __restrict__ k_cache, const uint16_t* __restrict__ v_cache,
+    const uint16_t* __restrict__ k_stage, const uint16_t* __restrict__ v_stage,
+    float* __restrict__ out,
+    int rows, int n_q, int n_kv, int d, int pos0, int total_slots,
+    float sm_scale, int window) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12_generic__)
+    (void)d;
+    constexpr int kDim = 128, kGqa = 16, kNks = 8, kBR = 8, kBK = 16;
+    constexpr float kGrow = 14.0f;
+    constexpr float kLog2e = 1.44269504089f;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int c = lane & 15;
+    const int h = lane >> 4;
+    const int kh = static_cast<int>(blockIdx.x);
+    // Launch longest causal query blocks first to minimize wave tail imbalance.
+    const int q_blk = static_cast<int>(gridDim.y - 1 - blockIdx.y);
+    const int r_base = q_blk * kBR;
+    const int r = r_base + wave;
+    const bool live = (r < rows);
+    const int q_pos = pos0 + r;
+    const int q_k_start = (window > 0 && q_pos > window) ? (q_pos - window) : 0;
+    const int q_k_end = q_pos + 1;
+
+    const int r_last = (r_base + kBR - 1 < rows) ? (r_base + kBR - 1) : (rows - 1);
+    const int blk_k_start = (window > 0 && (pos0 + r_base) > window) ? (pos0 + r_base - window) : 0;
+    const int blk_k_end = pos0 + r_last + 1;
+
+    const uint16_t* k_base = k_cache + static_cast<long long>(kh) * total_slots * kDim;
+    const uint16_t* v_base = v_cache + static_cast<long long>(kh) * total_slots * kDim;
+    const uint16_t* ks_base = k_stage ? (k_stage + static_cast<long long>(kh) * rows * kDim) : nullptr;
+    const uint16_t* vs_base = v_stage ? (v_stage + static_cast<long long>(kh) * rows * kDim) : nullptr;
+    const bool pow2 = (total_slots & (total_slots - 1)) == 0;
+    const int slot_mask = total_slots - 1;
+
+    // 4 KiB K + 6 KiB transposed V (stride 24 keeps 16B alignment for ds_load_b128).
+    __shared__ uint16_t k_smem[kBK][kDim];
+    __shared__ uint16_t vt_smem[kDim][24];
+
+    mg_bf16x8 qv[kNks];
+    if (live) {
+        const float mul = sm_scale * kLog2e;
+        const float* q_row = q_in + (static_cast<long long>(r) * n_q + kh * kGqa + c) * kDim;
+#pragma unroll
+        for (int kt = 0; kt < kNks; ++kt) {
+            const float4 a4 = *reinterpret_cast<const float4*>(q_row + 16 * kt + 8 * h);
+            const float4 b4 = *reinterpret_cast<const float4*>(q_row + 16 * kt + 8 * h + 4);
+            const uint4 qw = make_uint4(
+                mg_pk_bf16(a4.x * mul, a4.y * mul),
+                mg_pk_bf16(a4.z * mul, a4.w * mul),
+                mg_pk_bf16(b4.x * mul, b4.y * mul),
+                mg_pk_bf16(b4.z * mul, b4.w * mul));
+            qv[kt] = __builtin_bit_cast(mg_bf16x8, qw);
+        }
+    }
+
+    mg_f32x8 acc[kNks];
+#pragma unroll
+    for (int t = 0; t < kNks; ++t) acc[t] = mg_f32x8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float m_ref = -3.0e38f;
+    float off = 3.0e38f;
+    float l_i = 0.f;
+
+    const int row_t = tid >> 4;
+    const int col_t = (tid & 15) * 8;
+
+    for (int t0 = blk_k_start; t0 < blk_k_end; t0 += kBK) {
+        const int kp = t0 + row_t;
+        if (kp < blk_k_end) {
+            const bool in_stage = (ks_base != nullptr && kp >= pos0);
+            const long long off_kv = in_stage
+                ? (static_cast<long long>(kp - pos0) * kDim + col_t)
+                : (static_cast<long long>(ring_slot(kp, total_slots, window, pow2, slot_mask)) * kDim + col_t);
+            const uint4 kv = *reinterpret_cast<const uint4*>((in_stage ? ks_base : k_base) + off_kv);
+            *reinterpret_cast<uint4*>(&k_smem[row_t][col_t]) = kv;
+            const uint4 vv = *reinterpret_cast<const uint4*>((in_stage ? vs_base : v_base) + off_kv);
+            vt_smem[col_t + 0][row_t] = static_cast<uint16_t>(vv.x & 0xffffu);
+            vt_smem[col_t + 1][row_t] = static_cast<uint16_t>(vv.x >> 16);
+            vt_smem[col_t + 2][row_t] = static_cast<uint16_t>(vv.y & 0xffffu);
+            vt_smem[col_t + 3][row_t] = static_cast<uint16_t>(vv.y >> 16);
+            vt_smem[col_t + 4][row_t] = static_cast<uint16_t>(vv.z & 0xffffu);
+            vt_smem[col_t + 5][row_t] = static_cast<uint16_t>(vv.z >> 16);
+            vt_smem[col_t + 6][row_t] = static_cast<uint16_t>(vv.w & 0xffffu);
+            vt_smem[col_t + 7][row_t] = static_cast<uint16_t>(vv.w >> 16);
+        } else {
+            *reinterpret_cast<uint4*>(&k_smem[row_t][col_t]) = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) vt_smem[col_t + j][row_t] = 0u;
+        }
+        __syncthreads();
+
+        if (live && t0 < q_k_end && t0 + kBK > q_k_start) {
+            mg_f32x8 s = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int kt = 0; kt < kNks; ++kt) {
+                const mg_bf16x8 kb = *reinterpret_cast<const mg_bf16x8*>(&k_smem[c][16 * kt + 8 * h]);
+                s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(kb, qv[kt], s);
+            }
+            const bool full_tile = (t0 >= q_k_start && t0 + kBK <= q_k_end);
+            float sc[8];
+            if (full_tile) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) sc[e] = s[e];
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int ke = t0 + 8 * h + e;
+                    sc[e] = (ke >= q_k_start && ke < q_k_end) ? s[e] : -INFINITY;
+                }
+            }
+            float smax = sc[0];
+#pragma unroll
+            for (int e = 1; e < 8; ++e) smax = fmaxf(smax, sc[e]);
+
+            if (__builtin_amdgcn_ballot_w32(smax > m_ref + kGrow)) {
+                const float rmax = fmaxf(smax, mg_swap16(smax));
+                const float mnew = fmaxf(fmaxf(m_ref, rmax), -3.0e38f);
+                const float alpha = exp2f(m_ref - mnew);
+#pragma unroll
+                for (int dt = 0; dt < kNks; ++dt)
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) acc[dt][e] *= alpha;
+                l_i *= alpha;
+                m_ref = mnew;
+                off = -mnew;
+            }
+
+            uint32_t pw[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float p0 = (sc[2 * e] > -3.0e38f) ? exp2f(sc[2 * e] + off) : 0.f;
+                const float p1 = (sc[2 * e + 1] > -3.0e38f) ? exp2f(sc[2 * e + 1] + off) : 0.f;
+                l_i += (p0 + p1);
+                pw[e] = mg_pk_bf16(p0, p1);
+            }
+            const mg_bf16x8 p16 = __builtin_bit_cast(mg_bf16x8, make_uint4(pw[0], pw[1], pw[2], pw[3]));
+
+#pragma unroll
+            for (int dt = 0; dt < kNks; ++dt) {
+                const mg_bf16x8 vb = *reinterpret_cast<const mg_bf16x8*>(&vt_smem[dt * 16 + c][8 * h]);
+                acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vb, p16, acc[dt]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (live) {
+        const float lrow = l_i + mg_swap16(l_i);
+        const float inv_l = (lrow > 0.f) ? (1.f / lrow) : 0.f;
+        float* o_row = out + (static_cast<long long>(r) * n_q + kh * kGqa + c) * kDim;
+#pragma unroll
+        for (int dt = 0; dt < kNks; ++dt) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                o_row[dt * 16 + 8 * h + e] = acc[dt][e] * inv_l;
+            }
+        }
+    }
+#else
+    (void)q_in; (void)k_cache; (void)v_cache; (void)k_stage; (void)v_stage; (void)out;
+    (void)rows; (void)n_q; (void)n_kv; (void)d; (void)pos0; (void)total_slots;
+    (void)sm_scale; (void)window;
+    __builtin_trap();
+#endif
+}
+
 extern "C" __global__ void __launch_bounds__(kBlock) mg_tap_ring_row(
     const float* res, uint16_t* ring,
     int rows, int hidden, int n_taps, int slot, int pos0, int ring_rows) {

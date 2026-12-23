@@ -176,11 +176,15 @@ pub fn forwardOpts(
             break;
         }
 
-        const max_klen = if (win > 0) @min(pos0 + rows, win + 1) else (pos0 + rows);
-        const splits = mgl.attnSplits(rows, cfg.heads, max_klen);
-        const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * 2) else 0;
-        const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * cfg.head_dim) else 0;
-        try mgl.causalAttn(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, part_ml, part_acc, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, splits, o.stream);
+        if (mgl.canUseWmmaPrefillAttn(o.l.dense.wmma12, o.prefill, o.window, rows, cfg.heads, cfg.kv_heads, cfg.head_dim)) {
+            try mgl.causalAttnWmma12(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, o.stream);
+        } else {
+            const max_klen = if (win > 0) @min(pos0 + rows, win + 1) else (pos0 + rows);
+            const splits = mgl.attnSplits(rows, cfg.heads, max_klen);
+            const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * 2) else 0;
+            const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * cfg.head_dim) else 0;
+            try mgl.causalAttn(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, part_ml, part_acc, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, splits, o.stream);
+        }
         if (needs_stage) {
             try mgl.kvCommit(o.l, k_stage, v_stage, kc, vc, rows, cfg.kv_heads, cfg.head_dim, pos0, lslots, win, o.stream);
         }
@@ -253,4 +257,15 @@ test "kvBytes matches Muse-Glimmer-1.5-30B 39xsliding(2048)+13xfull math" {
     try std.testing.expectEqual(@as(usize, 1826619392 / 2), lay.total_bytes_one);
     try std.testing.expectEqual(@as(usize, 3 * 2048 * 512), lay.layer_offsets[3]);
     try std.testing.expectEqual(@as(usize, 3 * 2048 * 512 + 131072 * 512), lay.layer_offsets[4]);
+}
+
+test "canUseWmmaPrefillAttn selects WMMA12 only for Muse prefill geometry" {
+    try std.testing.expect(mgl.canUseWmmaPrefillAttn(true, true, false, 2048, 32, 2, 128));
+    try std.testing.expect(mgl.canUseWmmaPrefillAttn(true, true, false, 16, 32, 2, 128));
+    try std.testing.expect(!mgl.canUseWmmaPrefillAttn(true, true, false, 15, 32, 2, 128));
+    try std.testing.expect(!mgl.canUseWmmaPrefillAttn(true, false, false, 2048, 32, 2, 128));
+    try std.testing.expect(!mgl.canUseWmmaPrefillAttn(true, true, true, 2048, 32, 2, 128));
+    try std.testing.expect(!mgl.canUseWmmaPrefillAttn(false, true, false, 2048, 32, 2, 128));
+    try std.testing.expect(!mgl.canUseWmmaPrefillAttn(true, true, false, 2048, 32, 4, 128));
+    try std.testing.expect(!mgl.canUseWmmaPrefillAttn(true, true, false, 2048, 32, 2, 64));
 }

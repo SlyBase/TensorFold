@@ -31,7 +31,8 @@ pub const takes_drafter = true;
 pub const slide_refusal = "--slide: Muse-Glimmer does not learn on HIP";
 pub const confidence_refusal = "--mtp-confidence: Muse-Glimmer has no draft head";
 pub const tp_refusal = "--tp: Muse-Glimmer text-only MVP runs on one HIP GPU; serve with --tp 1";
-const max_chunk: usize = 256;
+// >= 512 unlocks EXL3 mul24 prepacked wide prefill GEMMs (prepack_min_rows=512).
+const max_chunk: usize = 2048;
 const verify_tile_rows: usize = 16;
 const default_taps = [_]u32{ 1, 13, 25, 37, 49 };
 const draft_prior = [_]f64{ 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55 };
