@@ -395,6 +395,12 @@ extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4
 extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r32_pair(tf::rocm::Nv4Wmma a) {
     tf::rocm::nv4_wmma_lds<2, 2>(a);
 }
+extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r48(tf::rocm::Nv4Wmma a) {
+    tf::rocm::nv4_wmma_lds<3, 1>(a);
+}
+extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4LdsWaves * 32) tf_nv4_r64(tf::rocm::Nv4Wmma a) {
+    tf::rocm::nv4_wmma_lds<4, 1, 1, tf::rocm::kNv4LdsWaves, tf::rocm::Nv4Exact, 1>(a);
+}
 
 extern "C" __global__ void __launch_bounds__(tf::rocm::kNv4DtvbWaves * 32, 2) tf_nv4_d64(tf::rocm::Nv4Wmma a) {
     tf::rocm::nv4_wmma_dtvb<1, false>(a);

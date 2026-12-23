@@ -136,6 +136,8 @@ pub const Matrix = struct {
     experts: u32 = 0,
     /// The same bytes repacked as HIP gfx12 WMMA records (hip.nvfp4_wmma); when set, codes and scale are unused.
     records: u64 = 0,
+    /// Optional per-column power-of-two scale folds (`n` f32s) enabling W4A8 FP8 WMMA past 32 rows (hip.nvfp4_fp8).
+    col_fold: u64 = 0,
 };
 
 pub const View = struct { n: u32, k: u32, matrix: Matrix };

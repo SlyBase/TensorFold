@@ -32,6 +32,7 @@ pub const Group = enum {
     inkling2_norms,
     dsv41_route,
     affine_pair,
+    nvfp4_fp8,
     muse_glimmer,
     muse_glimmer_vision,
     mg_attention,

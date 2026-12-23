@@ -12,6 +12,7 @@ const affine = @import("launches/affine.zig");
 const tuning = @import("tuning/tuning.zig");
 const nvfp4 = @import("launches/nvfp4.zig");
 const nvfp4_wmma = @import("launches/nvfp4_wmma.zig");
+const nvfp4_fp8 = @import("launches/nvfp4_fp8.zig");
 const fp8 = @import("launches/fp8.zig");
 pub const dense = @import("launches/dense.zig");
 pub const item = @import("launches/matrix_item.zig");
@@ -127,6 +128,8 @@ pub const Launcher = struct {
     nvfp4: nvfp4.Kernels,
     /// ModelOpt NVFP4 W4A16 decode and verify rows on gfx12 WMMA, over load-time records.
     nvfp4_wmma: nvfp4_wmma.Kernels,
+    /// ModelOpt NVFP4 W4A8 FP8 WMMA over load-time records and per-column scale folds (gfx12).
+    nvfp4_fp8: nvfp4_fp8.Kernels,
     /// ModelOpt FP8: the same product, E4M3 codes decoded in flight and one scale a projection.
     fp8: fp8.Kernels,
     /// Flash Next's kernels: its residual streams, n-gram rows, indexer and sparse attention.
@@ -421,6 +424,7 @@ pub const Launcher = struct {
         l.dense.dot2_shapes = tuning.denseDot2Shapes(kernels.arch);
         l.nvfp4 = try nvfp4.Kernels.load(tiles);
         l.nvfp4_wmma = try nvfp4_wmma.Kernels.load(tiles, chip.matrix == .wmma12);
+        l.nvfp4_fp8 = try nvfp4_fp8.Kernels.load(l.mods[@backingInt(kernels.Group.nvfp4_fp8)], chip.matrix == .wmma12);
         l.fp8 = try fp8.Kernels.load(tiles);
         try l.affine.fillByteLut(r, dot2);
         const fnx_mod = l.mods[@backingInt(kernels.Group.flashnext)];

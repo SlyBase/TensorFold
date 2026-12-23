@@ -173,18 +173,21 @@ pub fn stored(ck: *const core.Checkpoint) Stored {
     return if (ck.has("fc.weight_scale")) .modelopt else .bf16;
 }
 
-/// The load-time repack of NVFP4 projections into gfx12 WMMA records (hip.nvfp4_wmma), one copy on the device.
+/// The load-time repack of NVFP4 projections into gfx12 WMMA records (hip.nvfp4_wmma) and FP8 column folds.
 pub const Packer = struct {
     kernels: *const hip.nvfp4_wmma.Kernels,
+    fp8: *const hip.nvfp4_fp8.Kernels,
     stream: hip.Stream,
+
+    pub const Packed = struct { records: u64, col_fold: u64 };
 
     /// A packer when `lib` carries the WMMA bodies (gfx12), else null.
     pub fn of(lib: *const hip.Launcher, stream: hip.Stream) ?Packer {
-        return if (lib.nvfp4_wmma.wmma12) .{ .kernels = &lib.nvfp4_wmma, .stream = stream } else null;
+        return if (lib.nvfp4_wmma.wmma12) .{ .kernels = &lib.nvfp4_wmma, .fp8 = &lib.nvfp4_fp8, .stream = stream } else null;
     }
 
-    /// Codes (n, k / 2) and E4M3 scales (n, k / 16) on the host into a records buffer appended to `up`'s.
-    pub fn records(p: Packer, up: *const hip.Upload, codes: []const u8, scales: []const u8, n: usize, k: usize) !u64 {
+    /// Codes (n, k / 2) and E4M3 scales (n, k / 16) on the host into records + FP8 column folds appended to `up`'s.
+    pub fn records(p: Packer, up: *const hip.Upload, codes: []const u8, scales: []const u8, n: usize, k: usize) !Packed {
         var cb = try hip.DeviceBuffer.fromHost(up.r, codes);
         defer cb.free();
         var sb = try hip.DeviceBuffer.fromHost(up.r, scales);
@@ -192,9 +195,19 @@ pub const Packer = struct {
         var rb = try hip.DeviceBuffer.alloc(up.r, hip.nvfp4_wmma.packBytes(n, k));
         errdefer rb.free();
         try p.kernels.pack(up.r, cb.base(), sb.base(), rb.base(), n, k, p.stream.handle);
-        try p.stream.synchronize();
+        var col_fold: u64 = 0;
+        if (p.fp8.wmma12) {
+            var cf = try hip.DeviceBuffer.alloc(up.r, n * @sizeOf(f32));
+            errdefer cf.free();
+            try p.fp8.colFold(up.r, rb.base(), n, k, cf.base(), p.stream.handle);
+            try p.stream.synchronize();
+            try up.buffers.append(up.gpa, cf);
+            col_fold = cf.base();
+        } else {
+            try p.stream.synchronize();
+        }
         try up.buffers.append(up.gpa, rb);
-        return rb.base();
+        return .{ .records = rb.base(), .col_fold = col_fold };
     }
 };
 
@@ -233,8 +246,8 @@ const Loader = struct {
             const g = try l.ck.get(try std.fmt.bufPrint(&buf, "{s}.weight_scale_2", .{key}));
             if (g.dtype != .f32 or g.bytes.len != 4) return error.UnexpectedTensor;
             const global: f32 = @bitCast(std.mem.readInt(u32, g.bytes[0..4], .little));
-            const at = try p.records(&l.up, codes.bytes, scales.bytes, n, k);
-            return .{ .n = @intCast(n), .k = @intCast(k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = global, .records = at } };
+            const packed_w = try p.records(&l.up, codes.bytes, scales.bytes, n, k);
+            return .{ .n = @intCast(n), .k = @intCast(k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = global, .records = packed_w.records, .col_fold = packed_w.col_fold } };
         };
         var arena: std.heap.ArenaAllocator = .init(l.gpa);
         defer arena.deinit();

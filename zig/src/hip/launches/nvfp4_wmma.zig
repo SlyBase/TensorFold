@@ -56,13 +56,14 @@ pub fn fits(n: usize, k: usize) bool {
     return n > 0 and k > 0 and n % 32 == 0 and k % block == 0 and k <= std.math.maxInt(c_int);
 }
 
-/// The kernel a launch takes: r16/r32 to 32 rows (SwiGLU pairs at 17-32), then DTVB1 64/128-row slices past 32.
-pub const Kind = enum { r16, r32, r32_pair, d64, d64_pair, d128, d128_pair };
+/// The kernel a launch takes: r16/r32/r48/r64 LDS A-in-LDS to 64 rows, then DTVB1 128-row slices past 64.
+pub const Kind = enum { r16, r32, r32_pair, r48, r64, d64, d64_pair, d128, d128_pair };
 
 pub fn choose(m: usize, epi: Epi, _: usize) Kind {
     if (m <= 16) return .r16;
     if (m <= 32) return if (epi == .swiglu) .r32_pair else .r32;
-    if (m <= 64) return if (epi == .swiglu) .d64_pair else .d64;
+    if (m <= 48) return .r48;
+    if (m <= 64) return .r64;
     return if (epi == .swiglu) .d128_pair else .d128;
 }
 
@@ -79,6 +80,8 @@ pub const Kernels = struct {
                 .r16 = try tiles.function("tf_nv4_r16"),
                 .r32 = try tiles.function("tf_nv4_r32"),
                 .r32_pair = try tiles.function("tf_nv4_r32_pair"),
+                .r48 = try tiles.function("tf_nv4_r48"),
+                .r64 = try tiles.function("tf_nv4_r64"),
                 .d64 = try tiles.function("tf_nv4_d64"),
                 .d64_pair = try tiles.function("tf_nv4_d64_pair"),
                 .d128 = try tiles.function("tf_nv4_d128"),
@@ -115,7 +118,7 @@ pub const Kernels = struct {
         // r16 runs 4 waves (128 threads); r32, r32_pair and DTVB1 wide kernels run 8 waves (256 threads)
         const w: u32 = if (kind == .r16) r16_waves else waves;
         const grid: u32 = switch (kind) {
-            .r16, .r32 => ceilDiv(tiles, if (epi == .swiglu) w / 2 else w),
+            .r16, .r32, .r48, .r64 => ceilDiv(tiles, if (epi == .swiglu) w / 2 else w),
             .r32_pair => ceilDiv(tiles, waves),
             .d64 => ceilDiv(tiles, waves) * ceilDiv(@intCast(m), 64),
             .d64_pair => ceilDiv(tiles, r16_waves) * ceilDiv(@intCast(m), 64),
@@ -180,8 +183,10 @@ test "records keep the checkpoint's byte count" {
 test "the pick follows the measured table" {
     try std.testing.expectEqual(Kind.r16, choose(16, .swiglu, 1248));
     try std.testing.expectEqual(Kind.r32_pair, choose(17, .swiglu, 1248));
-    try std.testing.expectEqual(Kind.d64, choose(64, .f32, 416));
-    try std.testing.expectEqual(Kind.d64_pair, choose(64, .swiglu, 1248));
+    try std.testing.expectEqual(Kind.r48, choose(48, .f32, 416));
+    try std.testing.expectEqual(Kind.r48, choose(48, .swiglu, 1248));
+    try std.testing.expectEqual(Kind.r64, choose(64, .f32, 416));
+    try std.testing.expectEqual(Kind.r64, choose(64, .swiglu, 1248));
     try std.testing.expectEqual(Kind.d128_pair, choose(65, .swiglu, 1248));
     try std.testing.expectEqual(Kind.d128, choose(128, .bf16, 544));
     try std.testing.expectEqual(Kind.d128, choose(129, .f32, 416));

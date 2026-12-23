@@ -72,9 +72,18 @@ pub const Taps = struct {
         var ck = try core.Checkpoint.openModelPrefixes(gpa, io, dir, &.{embed_key});
         defer ck.close();
         t.embed = try widened(&up, &ck, embed_key, e.w.embed.codes);
-        // the head is the engine's own WMMA records, read in place
+        // the head is the engine's own WMMA records, read in place (with FP8 column folds for drafter-only W4A8)
         const h = e.w.head;
-        t.head = .{ .n = @intCast(h.n), .k = @intCast(h.k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = h.global, .records = h.pack } };
+        var head_fold: u64 = 0;
+        if (e.launcher.nvfp4_fp8.wmma12 and hip.nvfp4_fp8.fits(h.n, h.k)) {
+            var cf = try hip.DeviceBuffer.alloc(&e.driver, h.n * @sizeOf(f32));
+            errdefer cf.free();
+            try e.launcher.nvfp4_fp8.colFold(&e.driver, h.pack, h.n, h.k, cf.base(), e.stream.handle);
+            try e.stream.synchronize();
+            try t.buffers.append(gpa, cf);
+            head_fold = cf.base();
+        }
+        t.head = .{ .n = @intCast(h.n), .k = @intCast(h.k), .nvfp4 = .{ .codes = 0, .scale = 0, .tables = .bf16, .global = h.global, .records = h.pack, .col_fold = head_fold } };
         t.rings = try gpa.alloc(hip.DeviceBuffer, e.streams());
         var made: usize = 0;
         errdefer {

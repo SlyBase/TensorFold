@@ -37,10 +37,28 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out
     return narrow;
 }
 
-/// A records projection through hip.nvfp4_wmma: x (m, k) BF16 rows, out f32 or BF16 straight from the epilogue.
+/// Row threshold above which W4A8 FP8 WMMA beats exact BF16 r16/r32 (M <= 32 is already ~95% DRAM roof in BF16).
+const fp8_min_m: usize = 33;
+
+/// A records projection through hip.nvfp4_wmma (or hip.nvfp4_fp8 past 32 rows when col_fold is present).
 fn records(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out: bool) Error!Tensor {
     const kind: t.Kind = if (f32_out) .f32 else .bf16;
     const out: Tensor = .{ .ptr = try o.arena.take(m * proj.n * kind.size()), .kind = kind };
+    if (m >= fp8_min_m and h.col_fold != 0 and o.l.nvfp4_fp8.wmma12) {
+        const f8 = @import("../launches/nvfp4_fp8.zig");
+        if (f8.fits(proj.n, proj.k)) {
+            const mark = o.arena.mark();
+            defer o.arena.release(mark);
+            const xq = try o.arena.take(m * proj.k);
+            const xsc = try o.arena.of(f32, m);
+            o.l.nvfp4_fp8.quantX(o.l.r, x.ptr, proj.k, m, proj.k, xq, xsc, o.stream) catch |err|
+                return if (err == error.Invalid) error.BadShape else error.HipFailed;
+            const part: f8.Part = .{ .pack = h.records, .cfold = h.col_fold, .out = out.ptr, .global = h.global, .n = proj.n, .ldo = proj.n };
+            o.l.nvfp4_fp8.go(o.l.r, xq, xsc, m, proj.k, &.{part}, if (f32_out) .f32 else .bf16, o.stream) catch |err|
+                return if (err == error.Invalid) error.BadShape else error.HipFailed;
+            return out;
+        }
+    }
     const wm = @import("../launches/nvfp4_wmma.zig");
     const part: wm.Part = .{ .pack = h.records, .out = out.ptr, .global = h.global, .n = proj.n, .ldo = proj.n };
     o.l.nvfp4_wmma.go(o.l.r, x.ptr, proj.k, m, proj.k, &.{part}, if (f32_out) .f32 else .bf16, o.stream) catch |err|
@@ -53,11 +71,31 @@ pub fn group(o: Ops, x: Tensor, ps: []const Projection, m: usize, outs: []Tensor
     const wm = @import("../launches/nvfp4_wmma.zig");
     if (ps.len < 2 or ps.len > wm.most_parts or outs.len < ps.len or m == 0 or x.kind != .bf16 or !o.bf16 or o.prefill) return false;
     const k = ps[0].k;
+    var all_folded = m >= fp8_min_m;
     for (ps) |pr| {
         const h = pr.nvfp4 orelse return false;
         if (h.records == 0 or h.globals != 0 or pr.k != k or !wm.fits(pr.n, k)) return false;
+        if (h.col_fold == 0) all_folded = false;
     }
     if (!o.fused() or !o.l.nvfp4_wmma.wmma12) return false;
+    if (all_folded and o.l.nvfp4_fp8.wmma12) {
+        const f8 = @import("../launches/nvfp4_fp8.zig");
+        var parts: [f8.most_parts]f8.Part = undefined;
+        for (ps, outs[0..ps.len], parts[0..ps.len]) |pr, *out, *part| {
+            const h = pr.nvfp4.?;
+            out.* = .{ .ptr = try o.arena.take(m * pr.n * 2), .kind = .bf16 };
+            part.* = .{ .pack = h.records, .cfold = h.col_fold, .out = out.ptr, .global = h.global, .n = pr.n, .ldo = pr.n };
+        }
+        const mark = o.arena.mark();
+        defer o.arena.release(mark);
+        const xq = try o.arena.take(m * k);
+        const xsc = try o.arena.of(f32, m);
+        o.l.nvfp4_fp8.quantX(o.l.r, x.ptr, k, m, k, xq, xsc, o.stream) catch |err|
+            return if (err == error.Invalid) error.BadShape else error.HipFailed;
+        o.l.nvfp4_fp8.go(o.l.r, xq, xsc, m, k, parts[0..ps.len], .bf16, o.stream) catch |err|
+            return if (err == error.Invalid) error.BadShape else error.HipFailed;
+        return true;
+    }
     var parts: [wm.most_parts]wm.Part = undefined;
     for (ps, outs[0..ps.len], parts[0..ps.len]) |pr, *out, *part| {
         const h = pr.nvfp4.?;
@@ -79,6 +117,22 @@ pub fn swiglu(o: Ops, x: Tensor, gate: Projection, up: Projection, m: usize) Err
     if (gate.n != up.n or gate.k != up.k or !wm.fits(gate.n, gate.k)) return null;
     if (!o.fused() or !o.l.nvfp4_wmma.wmma12) return null;
     const out: Tensor = .{ .ptr = try o.arena.take(m * gate.n * 2), .kind = .bf16 };
+    if (m >= fp8_min_m and hg.col_fold != 0 and hu.col_fold != 0 and o.l.nvfp4_fp8.wmma12) {
+        const f8 = @import("../launches/nvfp4_fp8.zig");
+        const mark = o.arena.mark();
+        defer o.arena.release(mark);
+        const xq = try o.arena.take(m * gate.k);
+        const xsc = try o.arena.of(f32, m);
+        o.l.nvfp4_fp8.quantX(o.l.r, x.ptr, gate.k, m, gate.k, xq, xsc, o.stream) catch |err|
+            return if (err == error.Invalid) error.BadShape else error.HipFailed;
+        const parts = [_]f8.Part{
+            .{ .pack = hg.records, .cfold = hg.col_fold, .out = out.ptr, .global = hg.global, .n = gate.n, .ldo = gate.n },
+            .{ .pack = hu.records, .cfold = hu.col_fold, .out = out.ptr, .global = hu.global, .n = up.n, .ldo = up.n },
+        };
+        o.l.nvfp4_fp8.go(o.l.r, xq, xsc, m, gate.k, &parts, .swiglu, o.stream) catch |err|
+            return if (err == error.Invalid) error.BadShape else error.HipFailed;
+        return out;
+    }
     const parts = [_]wm.Part{
         .{ .pack = hg.records, .out = out.ptr, .global = hg.global, .n = gate.n, .ldo = gate.n },
         .{ .pack = hu.records, .out = out.ptr, .global = hu.global, .n = up.n, .ldo = up.n },
