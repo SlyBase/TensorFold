@@ -345,7 +345,7 @@ pub const Draft = struct {
         const skip: usize = @intCast(span.start - start);
         const l = d.layout;
         // an earlier absorb's positions may still be going up from the pinned buffer
-        if (d.queued) try d.e.stream.synchronize();
+        if (d.queued) try d.e.stream.synchronizeSpin();
         const pos = std.mem.bytesAsSlice(i32, d.scalars.bytes[l.absorb..][0 .. 4 * span.n]);
         try context.absorbPositions(span.start, @alignCast(pos));
         d.queued = true;
