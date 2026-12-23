@@ -309,11 +309,21 @@ pub const Chunk = struct {
     window: u32 = 0,
 };
 
+/// Pages a chunk at `p0..p0 + rows - 1` and its sliding window read or write: none alias when `wrap >= spanPages`.
+pub fn spanPages(p0: u32, rows: u32, window: u32) u32 {
+    if (rows == 0 or window == 0) return 0;
+    const first = (p0 -| (window - 1)) / page;
+    const last = (p0 + rows - 1) / page;
+    return last - first + 1;
+}
+
 fn chunkOk(pool: Pool, c: Chunk) bool {
     if (c.rows == 0 or @as(u64, c.p0) + c.rows > std.math.maxInt(c_int) or c.window > std.math.maxInt(c_int)) return false;
     if (!rowsOk(c.q, c.q_ld, q_width) or !rowsOk(c.out, c.o_ld, q_width) or c.table == 0 or c.table % 4 != 0) return false;
     if (c.gate != 0 and !rowsOk(c.gate, c.g_ld, q_width)) return false;
-    return poolOk(pool, c.window, c.rows);
+    if (!aligned(pool.k, 16) or !aligned(pool.v, 16) or pool.count == 0 or !scalesOk(pool)) return false;
+    if (@as(u64, pool.count) * kv_heads * page_elems > std.math.maxInt(i64) / 2) return false;
+    return pool.wrap == 0 or (c.window > 0 and pool.wrap >= spanPages(c.p0, c.rows, c.window) and pool.wrap <= std.math.maxInt(c_int));
 }
 
 /// Prefill of one sequence's chunk with its keys already in the pool: grid (ceil(rows / 8), 2), 256 threads.
@@ -548,6 +558,10 @@ test "mg attention workspace and ring sizes" {
     try std.testing.expectEqual(@as(usize, 16 * 32 * 12 * 2 * 4), partMlBytes(16, 12));
     try std.testing.expectEqual(@as(u32, 33), ringPages(2048, 1));
     try std.testing.expectEqual(@as(u32, 34), ringPages(2048, 16));
+    try std.testing.expectEqual(@as(u32, 8), spanPages(0, 512, 2048));
+    try std.testing.expectEqual(@as(u32, 32), spanPages(0, 2048, 2048));
+    try std.testing.expectEqual(@as(u32, 3), spanPages(168, 2, 2048));
+    try std.testing.expectEqual(@as(u32, 37), spanPages(5000, 256, 2048));
     try std.testing.expectEqual(@as(usize, 2 * 10 * 16384), poolBytes(10, .bf16));
     try std.testing.expectEqual(@as(usize, 2 * 10 * 8192), poolBytes(10, .fp8));
     try std.testing.expectEqual(@as(usize, 2 * 10 * 256), scaleBytes(10));

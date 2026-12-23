@@ -109,6 +109,8 @@ pub const Draft = struct {
     /// Whole-block hold passes by stream count (timeHolds): how a full_block target's rounds price holding streams.
     holds: [hold_counts.len]lanes.depth.HoldCost = undefined,
     n_holds: usize = 0,
+    /// One absorb pass's measured ms (used with lazy_rows so depth-0 rounds skip absorb).
+    absorb_ms: f64 = 0,
     times: Times = .{},
     shortlist_on: bool = false,
     graphs: frame.Graphs = undefined,
@@ -186,6 +188,16 @@ pub const Draft = struct {
         };
         d.step_ms = if (d.tree_nodes > 0) fixedStepMs(quickest[1], d.tree_nodes) else if (t.full_block) fixedStepMs(quickest[1], c.block - 1) else stepMs(quickest[0], quickest[1], c.block);
         std.log.info("dflash2 hip: hold of 1 draft {d:.2} ms, {d} drafts {d:.2} ms; step {d:.3} ms", .{ quickest[0], c.block - 1, quickest[1], d.step_ms });
+        // Time a small absorb pass so lazy_rows pricing accounts for deferred absorb cost.
+        var abs_best = std.math.inf(f64);
+        for (0..4) |_| {
+            owned.ctx.clear();
+            const t0 = std.Io.Clock.awake.now(io);
+            try absorbs.run(d, &.{d.blankRow(&owned.ctx)});
+            try d.t.stream.synchronize();
+            abs_best = @min(abs_best, ms(io, t0));
+        }
+        d.absorb_ms = abs_best;
         owned.ctx.clear();
         try d.pool.append(gpa, owned);
         d.times = .{};
@@ -278,14 +290,16 @@ pub const Draft = struct {
         d.gpa.destroy(o);
     }
 
-    /// Whole-block holds of 1, 2, 4, 8 and 16 pooled contexts at once (as many as the pool and a frame hold), timed.
+    /// Whole-block holds timed at `hold_counts`, with graphs pre-captured for every stream count in 1..cap.
     pub fn timeHolds(d: *Draft) !void {
         if (!d.t.full_block) return;
-        var items: [hold_counts[hold_counts.len - 1]]dr.Hold = undefined;
-        var contexts: [items.len]*Ctx = undefined;
+        const cap = @min(d.pool.items.len, d.frame_streams);
+        var items: [max_streams]dr.Hold = undefined;
+        var contexts: [max_streams]*Ctx = undefined;
         d.n_holds = 0;
-        for (hold_counts) |n| {
-            if (n > d.pool.items.len or n > d.frame_streams) break;
+        for (1..cap + 1) |n| {
+            const timed_n = std.mem.indexOfScalar(usize, &hold_counts, n) != null;
+            if (!timed_n and !d.t.graphs) continue;
             for (items[0..n], contexts[0..n], d.pool.items[0..n]) |*it, *ctx, o| {
                 ctx.* = &o.ctx;
                 o.ctx.clear();
@@ -293,12 +307,13 @@ pub const Draft = struct {
                 it.* = .{ .stream = undefined, .pending = 0, .position = 2, .depth = @intCast(d.c.block - 1) };
             }
             var quickest = std.math.inf(f64);
-            for (0..4) |_| {
+            for (0..if (timed_n) @as(usize, 4) else 2) |_| {
                 const t0 = std.Io.Clock.awake.now(d.io);
                 try d.frames(items[0..n], contexts[0..n]);
                 quickest = @min(quickest, ms(d.io, t0));
             }
             for (d.pool.items[0..n]) |o| o.ctx.clear();
+            if (!timed_n) continue;
             d.holds[d.n_holds] = .{ .streams = @intCast(n), .depth = @intCast(d.c.block - 1), .ms = quickest };
             d.n_holds += 1;
             std.log.info("dflash2 hip: whole-block hold of {d} streams {d:.2} ms", .{ n, quickest });
@@ -349,6 +364,7 @@ pub const Draft = struct {
         for (contexts) |ctx| {
             ctx.held_n = 0;
             ctx.grown = 0;
+            ctx.greedy = false;
         }
         // a frame's regions are its own (an absorb's positions may still be going up); it waits at its end
         const ids = std.mem.bytesAsSlice(u32, st[l.ids..][0 .. 4 * B]);
@@ -409,8 +425,9 @@ pub const Draft = struct {
                 ctx.grown = if (limit > 0) try select.grow(context.most_held + 1, cand, it.pending, per, limit, &ctx.held, &ctx.parents, &ctx.own) else 0;
                 ctx.held_n = ctx.grown;
             } else {
-                try select.chain(cand, it.pending, ctx.held[0..per]);
+                try select.chainProbs(cand, it.pending, ctx.held[0..per], ctx.probs[0..per]);
                 ctx.held_n = @min(it.depth, per);
+                ctx.greedy = it.sampling == null;
             }
         }
     }
@@ -450,7 +467,11 @@ pub const Draft = struct {
             .window_costs = costs,
             .lane_costs = costs,
             .tree_nodes = @intCast(d.tree_nodes),
+            .chances = d.tree_nodes == 0,
+            .slack = if (d.tree_nodes == 0 and d.t.full_block) @intCast(d.c.block - 1) else 0,
             .hold_costs = d.holds[0..d.n_holds],
+            .lazy_rows = dr.owed_max,
+            .absorb_ms = d.absorb_ms,
             .prompt_reach = d.c.promptReach(),
         };
     }
@@ -530,10 +551,19 @@ pub const Draft = struct {
     fn chancesFn(p: *anyopaque, s: *Stream, out: []f64) anyerror!bool {
         const d = cast(p);
         const owned = d.streams.get(s) orelse return error.UnknownStream;
-        if (owned.ctx.grown == 0 or out.len > owned.ctx.grown) return false;
-        const sampled = s.sampling != null;
-        for (out, owned.ctx.parents[0..out.len], owned.ctx.own[0..out.len]) |*o, parent, own| {
-            o.* = d.landing.chance(sampled, own) * (if (parent >= 0) out[@intCast(parent)] else 1);
+        if (owned.ctx.grown > 0) {
+            if (out.len > owned.ctx.grown) return false;
+            const sampled = s.sampling != null;
+            for (out, owned.ctx.parents[0..out.len], owned.ctx.own[0..out.len]) |*o, parent, own| {
+                o.* = d.landing.chance(sampled, own) * (if (parent >= 0) out[@intCast(parent)] else 1);
+            }
+            return true;
+        }
+        if (!owned.ctx.greedy or owned.ctx.held_n == 0 or out.len > owned.ctx.held_n) return false;
+        var reach: f64 = 1;
+        for (out, owned.ctx.probs[0..out.len]) |*o, prob| {
+            reach *= prob;
+            o.* = reach;
         }
         return true;
     }

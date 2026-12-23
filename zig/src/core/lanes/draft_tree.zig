@@ -164,8 +164,8 @@ fn bf32(h: u16) f32 {
     return @bitCast(@as(u32, h) << 16);
 }
 
-/// Row `r`'s `rank`th candidate after `pred`: unary logit + pred . projected . successor, ties to the earlier one.
-fn choice(c: Candidates, r: usize, pred: u32, rank: usize) !u32 {
+/// Row `r`'s `rank`th candidate after `pred`, optionally writing the pick's top-k softmax share to `share`.
+fn choiceShare(c: Candidates, r: usize, pred: u32, rank: usize, share: ?*f64) !u32 {
     try checkRow(c, r);
     if (rank >= c.topk) return error.ProposalNonfinite;
     const row = if (c.table) tableRow(c, r, pred) else null;
@@ -177,8 +177,9 @@ fn choice(c: Candidates, r: usize, pred: u32, rank: usize) !u32 {
     }
     var taken: [lp_top]bool = @splat(false);
     var pick: usize = 0;
+    var best: f32 = -std.math.inf(f32);
     for (0..rank + 1) |_| {
-        var best: f32 = -std.math.inf(f32);
+        best = -std.math.inf(f32);
         var found = false;
         pick = 0;
         for (0..c.topk) |j| if (!taken[j] and scores[j] > best) {
@@ -189,7 +190,16 @@ fn choice(c: Candidates, r: usize, pred: u32, rank: usize) !u32 {
         if (!found) return error.ProposalNonfinite;
         taken[pick] = true;
     }
+    if (share) |sp| {
+        var sum: f64 = 0;
+        for (scores[0..c.topk]) |s| sum += @exp(@as(f64, s - best));
+        sp.* = if (std.math.isFinite(sum) and sum > 0) 1.0 / sum else 0;
+    }
     return idAt(c, r, pick);
+}
+
+fn choice(c: Candidates, r: usize, pred: u32, rank: usize) !u32 {
+    return choiceShare(c, r, pred, rank, null);
 }
 
 /// The path through the rows' candidates: each row's best after the one before.
@@ -197,6 +207,16 @@ pub fn chain(c: Candidates, pending: u32, out: []u32) !void {
     var pred = pending;
     for (out, 0..) |*o, r| {
         o.* = try choice(c, r, pred, 0);
+        pred = o.*;
+    }
+}
+
+/// Like `chain`, also returning each picked draft's softmax share of its row's top-k candidate scores.
+pub fn chainProbs(c: Candidates, pending: u32, out: []u32, probs: []f64) !void {
+    if (probs.len < out.len) return error.ProposalNonfinite;
+    var pred = pending;
+    for (out, probs[0..out.len], 0..) |*o, *p, r| {
+        o.* = try choiceShare(c, r, pred, 0, p);
         pred = o.*;
     }
 }
@@ -512,6 +532,18 @@ test "rows apart walk as their words do: a chain, the planner's lanes and a grow
         try chain(a, 6, x[0..2]);
         try chain(b, 6, y[0..2]);
         try std.testing.expectEqualSlices(u32, x[0..2], y[0..2]);
+        var probs_a: [2]f64 = undefined;
+        var probs_b: [2]f64 = undefined;
+        var px: [2]u32 = undefined;
+        var py: [2]u32 = undefined;
+        try chainProbs(a, 6, &px, &probs_a);
+        try chainProbs(b, 6, &py, &probs_b);
+        try std.testing.expectEqualSlices(u32, x[0..2], &px);
+        try std.testing.expectEqualSlices(u32, y[0..2], &py);
+        for (probs_a, probs_b) |pa, pb| {
+            try std.testing.expect(pa > 0 and pa <= 1);
+            try std.testing.expectApproxEqAbs(pa, pb, 1e-12);
+        }
         try lanesOf(a, 6, 2, &lanes_shape, &x);
         try lanesOf(b, 6, 2, &lanes_shape, &y);
         try std.testing.expectEqualSlices(u32, &x, &y);

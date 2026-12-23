@@ -17,15 +17,29 @@ pub const head = 128;
 pub const chunk = 256;
 pub const chunks = 9;
 pub const q_tile = 16;
-/// The most rows a gather takes by value, and the most block rows a mask's bits reach.
+/// The most rows a gather takes by value, the most block rows a mask's bits reach, and parts a batch takes at once.
 pub const most_rows = 64;
 pub const mask_rows = 32;
+pub const batch_max = 16;
 
 /// draft.hip's DraftRows: rows of a window by value (n 0: in order).
 pub const Rows = extern struct { n: c_int = 0, rows: [most_rows]c_int = @splat(0) };
 
 /// draft.hip's DraftSegment: a stream's drafter ring, its context's first position and the block's first position.
 pub const Segment = extern struct { ring: u64, begin: i64, position: i64 };
+
+/// draft.hip's DraftGatherItem / DraftGatherBatch.
+pub const GatherItem = extern struct { ring: u64 = 0, start: i64 = 0, r: c_int = 0, out_row: c_int = 0, n: c_int = 0, pad: c_int = 0 };
+pub const GatherBatch = extern struct { count: c_int = 0, pad: c_int = 0, items: [batch_max]GatherItem = @splat(.{}) };
+
+/// draft.hip's DraftRingPutItem / DraftRingPutBatch.
+pub const RingPutItem = extern struct { rk: u64 = 0, rv: u64 = 0, pos0: i64 = 0, in_row: c_int = 0, n: c_int = 0 };
+pub const RingPutBatch = extern struct { count: c_int = 0, pad: c_int = 0, items: [batch_max]RingPutItem = @splat(.{}) };
+
+comptime {
+    std.debug.assert(@sizeOf(GatherItem) == 32 and @sizeOf(GatherBatch) == 8 + batch_max * 32);
+    std.debug.assert(@sizeOf(RingPutItem) == 32 and @sizeOf(RingPutBatch) == 8 + batch_max * 32);
+}
 
 /// The fp32 partials of `rows` rows of `heads` heads: max and sum `chunks` a head, then the unnormalized outputs.
 pub const Partials = struct {
@@ -46,7 +60,9 @@ pub const Partials = struct {
 
 pub const Fns = struct {
     gather: Function,
+    gather_batch: Function,
     ring_put: Function,
+    ring_put_batch: Function,
     dyn_conv: Function,
     mask_rows: Function,
     attn_partial: Function,
@@ -55,7 +71,9 @@ pub const Fns = struct {
     pub fn load(m: Module) Error!Fns {
         return .{
             .gather = try m.function("tf_draft_gather"),
+            .gather_batch = try m.function("tf_draft_gather_batch"),
             .ring_put = try m.function("tf_draft_ring_put"),
+            .ring_put_batch = try m.function("tf_draft_ring_put_batch"),
             .dyn_conv = try m.function("tf_draft_dyn_conv"),
             .mask_rows = try m.function("tf_draft_mask_rows"),
             .attn_partial = try m.function("tf_draft_attn_partial"),
@@ -82,6 +100,31 @@ pub fn gather(l: *const Launcher, ring: u64, ring_rows: usize, start: u64, rows:
     try a.add(@as(c_int, @intCast(words)));
     try a.add(out);
     try l.go(l.draft.gather, dim(n, 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
+/// Batched contiguous tap gather over up to `batch_max` slices in one launch.
+pub fn gatherBatch(l: *const Launcher, batch: GatherBatch, total_rows: usize, words: usize, out: u64, s: S) Error!void {
+    if (total_rows == 0 or batch.count <= 0) return;
+    if (batch.count > batch_max or words == 0) return invalid("draft gather batch");
+    var a: Args = .{};
+    try a.add(batch);
+    try a.add(@as(c_int, @intCast(words)));
+    try a.add(out);
+    try l.go(l.draft.gather_batch, dim(total_rows, 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
+/// Batched ring put over up to `batch_max` slices for one layer in one launch.
+pub fn ringPutBatch(l: *const Launcher, keys: u64, values: u64, kind: c_int, batch: RingPutBatch, total_rows: usize, width: usize, ring_rows: usize, s: S) Error!void {
+    if (total_rows == 0 or batch.count <= 0) return;
+    if (batch.count > batch_max or width == 0 or ring_rows == 0) return invalid("draft ring put batch");
+    var a: Args = .{};
+    try a.add(keys);
+    try a.add(values);
+    try a.add(kind);
+    try a.add(batch);
+    try a.add(@as(c_int, @intCast(width)));
+    try a.add(@as(c_int, @intCast(ring_rows)));
+    try l.go(l.draft.ring_put_batch, dim(total_rows, 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
 /// ringPut's shapes: no more rows than ring slots, a nonzero width, and a first position within i64.

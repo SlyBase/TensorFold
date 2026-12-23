@@ -14,6 +14,39 @@ struct DraftSegment {
     long long begin, position;
 };
 
+constexpr int kDraftBatchMax = 16;
+
+// One contiguous stream slice in a batched tap gather.
+struct DraftGatherItem {
+    unsigned long long ring;
+    long long start;
+    int R;
+    int out_row;
+    int n;
+    int pad;
+};
+
+struct DraftGatherBatch {
+    int count;
+    int pad;
+    DraftGatherItem items[kDraftBatchMax];
+};
+
+// One stream slice in a batched layer ring put.
+struct DraftRingPutItem {
+    unsigned long long rk;
+    unsigned long long rv;
+    long long pos0;
+    int in_row;
+    int n;
+};
+
+struct DraftRingPutBatch {
+    int count;
+    int pad;
+    DraftRingPutItem items[kDraftBatchMax];
+};
+
 namespace {
 
 constexpr int kHead = 128;   // the drafter's head width (q, k, v)
@@ -269,6 +302,56 @@ tf_draft_gather(const unsigned* ring, int R, long long start, DraftRows rows, in
     const unsigned* src = ring + (row % R) * words;
     unsigned* dst = out + static_cast<long long>(blockIdx.x) * words;
     for (int i = threadIdx.x; i < words; i += blockDim.x) dst[i] = src[i];
+}
+
+// Batched contiguous tap gather across up to 16 stream slices in one launch. Grid (total_rows).
+__global__ void __launch_bounds__(256)
+tf_draft_gather_batch(DraftGatherBatch batch, int words, unsigned* out) {
+    const int r = static_cast<int>(blockIdx.x);
+    int idx = -1;
+    for (int i = 0; i < batch.count; ++i) {
+        if (r >= batch.items[i].out_row && r < batch.items[i].out_row + batch.items[i].n) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) return;
+    const DraftGatherItem it = batch.items[idx];
+    const long long row = it.start + (r - it.out_row);
+    const unsigned* src = reinterpret_cast<const unsigned*>(it.ring) + (row % it.R) * words;
+    unsigned* dst = out + static_cast<long long>(r) * words;
+    if ((words & 3) == 0 && (reinterpret_cast<uintptr_t>(src) & 15) == 0 && (reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        const int n4 = words >> 2;
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = s4[i];
+    } else {
+        for (int i = threadIdx.x; i < words; i += blockDim.x) dst[i] = src[i];
+    }
+}
+
+// Batched ring put across up to 16 stream slices for one layer in one launch. Grid (total_rows).
+__global__ void __launch_bounds__(256)
+tf_draft_ring_put_batch(const float* K, const uint16_t* V, int kind, DraftRingPutBatch batch, int width, int W) {
+    const int r = static_cast<int>(blockIdx.x);
+    int idx = -1;
+    for (int i = 0; i < batch.count; ++i) {
+        if (r >= batch.items[i].in_row && r < batch.items[i].in_row + batch.items[i].n) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) return;
+    const DraftRingPutItem it = batch.items[idx];
+    const long long slot = (it.pos0 + (r - it.in_row)) % W;
+    void* RK = reinterpret_cast<void*>(it.rk);
+    uint16_t* RV = reinterpret_cast<uint16_t*>(it.rv);
+    const long long src_off = static_cast<long long>(r) * width;
+    const long long dst_off = slot * width;
+    for (int c = threadIdx.x; c < width; c += blockDim.x) {
+        store(RK, kind, dst_off + c, K[src_off + c]);
+        RV[dst_off + c] = V[src_off + c];
+    }
 }
 
 // fp32 keys (stored as `kind`) and values of positions pos0 + i into a layer's rings at pos % W. Grid (rows).

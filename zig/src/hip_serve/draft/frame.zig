@@ -98,13 +98,40 @@ pub fn absorb(o: Ops, net: Net, parts: []const Part, pos: u64) !void {
     const n = partRows(parts);
     const width = c.n_taps * c.hidden;
     const taps = try take(o, net.act, n * width);
+    var all_contig = parts.len > 1;
+    for (parts) |p| if (p.rows != null) {
+        all_contig = false;
+        break;
+    };
     var at: usize = 0;
-    for (parts) |p| {
-        const out = taps.ptr + at * width * net.act.size();
-        if (p.rows) |rs| {
-            try dops.gatherRows(o, p.taps, p.tap_rows, p.start, rs, width, out);
-        } else try dops.gatherTaps(o, p.taps, p.tap_rows, p.start, p.n, width, out);
-        at += p.n;
+    if (all_contig) {
+        var pi: usize = 0;
+        while (pi < parts.len) {
+            const take_n = @min(dops.batch_max, parts.len - pi);
+            var batch: dops.GatherBatch = .{ .count = @intCast(take_n) };
+            var sub_rows: usize = 0;
+            for (parts[pi..][0..take_n], 0..) |p, bi| {
+                batch.items[bi] = .{
+                    .ring = p.taps,
+                    .start = @intCast(p.start),
+                    .r = @intCast(p.tap_rows),
+                    .out_row = @intCast(sub_rows),
+                    .n = @intCast(p.n),
+                };
+                sub_rows += p.n;
+            }
+            try dops.gatherTapsBatch(o, batch, sub_rows, width, taps.ptr + at * width * net.act.size());
+            at += sub_rows;
+            pi += take_n;
+        }
+    } else {
+        for (parts) |p| {
+            const out = taps.ptr + at * width * net.act.size();
+            if (p.rows) |rs| {
+                try dops.gatherRows(o, p.taps, p.tap_rows, p.start, rs, width, out);
+            } else try dops.gatherTaps(o, p.taps, p.tap_rows, p.start, p.n, width, out);
+            at += p.n;
+        }
     }
     const th = try o.project(taps, net.w.fc, n, false);
     const thn = try take(o, net.act, n * c.hidden);
@@ -120,12 +147,37 @@ pub fn absorb(o: Ops, net: Net, parts: []const Part, pos: u64) !void {
             .{ try o.project(thn, l.k, n, false), try o.project(thn, l.v, n, false) };
         const k32 = try o.arena.of(f32, n * kvw);
         try o.qkRope(keys, kvw, head, l.k_norm, c.eps, n, c.kv_heads, head, head, c.theta, pos, k32, null, 0);
-        at = 0;
-        for (parts) |p| {
-            const r = rings(c, p.ring, i);
-            const v: Tensor = .{ .ptr = values.ptr + at * kvw * values.kind.size(), .kind = values.kind };
-            try dops.ringPut(o, k32 + at * kvw * 4, v, r[0], r[1], p.n, kvw, p.put, c.ringRows());
-            at += p.n;
+        if (parts.len > 1) {
+            at = 0;
+            var pi: usize = 0;
+            while (pi < parts.len) {
+                const take_n = @min(dops.batch_max, parts.len - pi);
+                var batch: dops.RingPutBatch = .{ .count = @intCast(take_n) };
+                var sub_rows: usize = 0;
+                for (parts[pi..][0..take_n], 0..) |p, bi| {
+                    const r = rings(c, p.ring, i);
+                    batch.items[bi] = .{
+                        .rk = r[0],
+                        .rv = r[1],
+                        .pos0 = @intCast(p.put),
+                        .in_row = @intCast(sub_rows),
+                        .n = @intCast(p.n),
+                    };
+                    sub_rows += p.n;
+                }
+                const v: Tensor = .{ .ptr = values.ptr + at * kvw * values.kind.size(), .kind = values.kind };
+                try dops.ringPutBatch(o, k32 + at * kvw * 4, v, batch, sub_rows, kvw, c.ringRows());
+                at += sub_rows;
+                pi += take_n;
+            }
+        } else {
+            at = 0;
+            for (parts) |p| {
+                const r = rings(c, p.ring, i);
+                const v: Tensor = .{ .ptr = values.ptr + at * kvw * values.kind.size(), .kind = values.kind };
+                try dops.ringPut(o, k32 + at * kvw * 4, v, r[0], r[1], p.n, kvw, p.put, c.ringRows());
+                at += p.n;
+            }
         }
     }
 }

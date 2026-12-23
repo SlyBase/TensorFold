@@ -236,8 +236,13 @@ pub const Engine = struct {
         try e.ops.postAddRms(e.stream, d.o, d.h, pw, cfg.post_norm_eps, nw, cfg.rms_norm_eps, d.x, rows, c.hidden);
     }
 
+    /// Whether `seg`'s prompt rows and their sliding window fit in `seg.slot`'s own ring without aliasing.
+    pub fn fitsRing(e: *const Engine, seg: Segment) bool {
+        return attn.spanPages(@intCast(seg.p0), @intCast(seg.tokens.len), c.sliding_window) <= e.kv.plan.wrap;
+    }
+
     /// The rows' ids, positions, table rows and verify groups to the device; the round's plan per layer kind.
-    fn uploadMeta(e: *Engine, segments: []const Segment, rows: usize, prompt: bool) !void {
+    fn uploadMeta(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool) !void {
         // the previous forward's copies read this host buffer: they finish before it is rewritten
         try e.stream.synchronize();
         const host = e.meta.slice(u8);
@@ -248,7 +253,7 @@ pub const Engine = struct {
                 m.ids[at + i] = @intCast(t);
                 m.pos[at + i] = @intCast(s.p0 + i);
                 m.slot[at + i] = @intCast(s.slot);
-                m.rows[at + i] = .{ .pos = @intCast(s.p0 + i), .seq = if (prompt) 0 else @intCast(s.slot) };
+                m.rows[at + i] = .{ .pos = @intCast(s.p0 + i), .seq = if (use_wide) 0 else @intCast(s.slot) };
             }
             at += s.tokens.len;
         }
@@ -318,21 +323,26 @@ pub const Engine = struct {
         }
     }
 
-    /// Prefill (a prompt chunk, in the wide ring) or decode/verify and merge over the pages qkKv filled.
-    fn attend(e: *Engine, li: usize, segments: []const Segment, rows: usize, prompt: bool) !void {
+    /// Prefill (one or several prompt segments) or decode/verify and merge over the pages qkKv filled.
+    fn attend(e: *Engine, li: usize, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool) !void {
         const d = e.scratch;
         const s = e.stream.handle;
         const kind = kv.kindOf(li);
-        const pool = e.kv.pool(li, prompt);
+        const pool = e.kv.pool(li, use_wide);
         const table = e.kv.table(kind);
         const ld = e.kv.plan.ld(kind);
         const window = kv.windowOf(kind);
         const rows32: u32 = @intCast(rows);
         if (prompt) {
-            const seg = segments[0];
-            const row = e.kv.promptRow(kind, seg.slot);
-            const chunk: attn.Chunk = .{ .q = d.qn, .gate = d.g, .out = d.att, .table = row, .rows = rows32, .p0 = @intCast(seg.p0), .window = window };
-            return attn.prefill(&e.launcher, pool, chunk, softmax_scale, s);
+            var row_off: usize = 0;
+            for (segments) |seg| {
+                const q_off = @as(u64, row_off) * c.q_width * 2;
+                const row_tbl = if (use_wide) e.kv.promptRow(kind, seg.slot) else e.kv.slotRow(kind, seg.slot);
+                const chunk: attn.Chunk = .{ .q = d.qn + q_off, .gate = d.g + q_off, .out = d.att + q_off, .table = row_tbl, .rows = @intCast(seg.tokens.len), .p0 = @intCast(seg.p0), .window = window };
+                try attn.prefill(&e.launcher, pool, chunk, softmax_scale, s);
+                row_off += seg.tokens.len;
+            }
+            return;
         }
         const k = @backingInt(kind);
         const whole: Part = .{ .r0 = 0, .r1 = rows32, .g0 = 0, .g1 = e.round.groups, .chunks = e.round.chunks, .supers = e.round.supers };
@@ -359,7 +369,9 @@ pub const Engine = struct {
             rows += s.tokens.len;
         }
         if (rows > (if (prompt) e.chunk else round_rows)) return error.Invalid;
-        if (prompt and segments.len != 1) return error.Invalid;
+        if (prompt and segments.len > 1) {
+            for (segments) |s| if (!e.fitsRing(s)) return error.Invalid;
+        }
         return rows;
     }
 
@@ -380,12 +392,12 @@ pub const Engine = struct {
         rows: usize,
         heads: usize,
         fn run(x: Capture) anyerror!void {
-            return x.e.forwardBody(&.{}, x.rows, false, x.heads);
+            return x.e.forwardBody(&.{}, x.rows, false, false, x.heads);
         }
     };
 
     /// The decoder kernels after metadata upload: graph-capturable when `!prompt` and no vision splice.
-    fn forwardBody(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, heads: usize) !void {
+    fn forwardBody(e: *Engine, segments: []const Segment, rows: usize, prompt: bool, use_wide: bool, heads: usize) !void {
         const d = e.scratch;
         const s = e.stream;
         const cfg = &e.w.config;
@@ -403,8 +415,8 @@ pub const Engine = struct {
         for (e.w.layers, 0..) |l, li| {
             try e.project(d.x, &.{ l.q.part(d.q), l.k.part(d.k), l.v.part(d.v), l.gate.part(d.g) }, hidden, rows, .bf16, prompt);
             const inv = if (l.sliding) e.w.inv else 0;
-            try e.qkKv(li, inv, rows, if (prompt) segments[0].slot else null);
-            try e.attend(li, segments, rows, prompt);
+            try e.qkKv(li, inv, rows, if (use_wide) segments[0].slot else null);
+            try e.attend(li, segments, rows, prompt, use_wide);
             try e.projectAdd(d.att, l.o, c.q_width, rows, l.post_attn_norm, l.pre_ffn_norm, prompt);
             try e.project(d.x, &.{ l.mlp_gate.part(d.act), l.mlp_up.part(d.act) }, hidden, rows, .swiglu, prompt);
             const next = if (li + 1 < c.layers) e.w.layers[li + 1].input_norm else e.w.final_norm;
@@ -418,17 +430,27 @@ pub const Engine = struct {
             };
         }
         if (heads == 0) return;
-        const hx = d.x + (rows - heads) * hidden * 2;
+        var hx = d.x + (rows - heads) * hidden * 2;
+        if (prompt and segments.len > 1) {
+            var end: usize = 0;
+            for (segments, 0..) |seg, i| {
+                end += seg.tokens.len;
+                try check(&e.driver, e.driver.api.hipMemcpyDtoDAsync(@ptrFromInt(d.h + i * hidden * 2), @ptrFromInt(d.x + (end - 1) * hidden * 2), hidden * 2, s.handle));
+            }
+            hx = d.h;
+        }
         // vocab (202048) is not a multiple of mg_prefill's 256-col tile; exact WMMA serves every head count
         try e.project(hx, &.{e.w.head.part(d.logits)}, hidden, heads, .bf16, false);
         try e.ops.softcap(s, d.logits, heads * c.vocab, cfg.final_logit_softcapping);
     }
 
-    /// The segments' rows through the decoder, K/V written; logits bf16 [heads, vocab] of the last `heads` rows.
+    /// Decoder forward over segments: K/V written; logits [heads, vocab] of the last rows (or one per prompt seg).
     pub fn forward(e: *Engine, segments: []const Segment, prompt: bool, heads: usize) !?u64 {
         const rows = try e.validate(segments, prompt);
         if (heads > rows or heads > round_rows) return error.Invalid;
-        try e.uploadMeta(segments, rows, prompt);
+        if (prompt and segments.len > 1 and heads != 0 and heads != segments.len) return error.Invalid;
+        const use_wide = prompt and segments.len == 1 and !e.fitsRing(segments[0]);
+        try e.uploadMeta(segments, rows, prompt, use_wide);
         const can_graph = !prompt and !e.round.split and e.graphs_on and !hasSplice(segments) and (e.taps == null or e.taps.?.takePlan != null);
         if (can_graph) {
             const entry = try e.graphs.find(e.graphKey(rows, heads));
@@ -443,22 +465,29 @@ pub const Engine = struct {
                     if (try Graphs.record(e.stream, Capture{ .e = e, .rows = rows, .heads = heads }, Capture.run)) |rec| {
                         if (e.graphs.keep(entry, rec.graph, e.stream, {})) {
                             try entry.exec.?.launchOn(e.stream);
-                        } else |_| try e.forwardBody(segments, rows, false, heads);
+                        } else |_| try e.forwardBody(segments, rows, false, false, heads);
                     } else {
                         entry.state = .failed;
-                        try e.forwardBody(segments, rows, false, heads);
+                        try e.forwardBody(segments, rows, false, false, heads);
                     }
                 },
-                .failed => try e.forwardBody(segments, rows, false, heads),
+                .failed => try e.forwardBody(segments, rows, false, false, heads),
             }
         } else if (prompt) {
-            // a prompt chunk's sliding layers run in the wide ring: the window before it in, the one it ends on back
-            const seg = segments[0];
-            try e.kv.stage(e.stream, seg.slot, seg.p0);
-            errdefer e.kv.wide_slot = null;
-            try e.forwardBody(segments, rows, true, heads);
-            try e.kv.unstage(e.stream, seg.slot, seg.p0 + rows);
-        } else try e.forwardBody(segments, rows, false, heads);
+            if (use_wide) {
+                // a wide prompt chunk's sliding layers run in the wide ring: window in, then back
+                const seg = segments[0];
+                try e.kv.stage(e.stream, seg.slot, seg.p0);
+                errdefer e.kv.wide_slot = null;
+                try e.forwardBody(segments, rows, true, true, heads);
+                try e.kv.unstage(e.stream, seg.slot, seg.p0 + rows);
+            } else {
+                for (segments) |seg| if (e.kv.wide_slot == seg.slot) {
+                    e.kv.wide_slot = null;
+                };
+                try e.forwardBody(segments, rows, true, false, heads);
+            }
+        } else try e.forwardBody(segments, rows, false, false, heads);
         return if (heads == 0) null else e.scratch.logits;
     }
 };

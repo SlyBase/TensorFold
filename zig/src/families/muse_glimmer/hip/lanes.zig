@@ -25,6 +25,7 @@ pub const Lane = struct {
     id: u32 = 0,
     fill: ?glue.Fill = null,
     pending: ?glue.Pending = null,
+    first_handle: ?u64 = null,
     first_row: ?[]u16 = null,
     held: [0]u32 = .{},
     held_n: usize = 0,
@@ -64,6 +65,9 @@ pub const Hip = struct {
     pub const backend = Shared.backend;
     /// Prompt products and attention give a row the same bits wherever its chunk was cut.
     pub const chunk_invariant = true;
+    /// Short fresh text prompts packed into one prompt pass (prefill_many).
+    pub const many_streams: u32 = 16;
+    pub const many_rows: u32 = 512;
 
     pub fn init(a: std.mem.Allocator, e: *Engine) !*Hip {
         const h = try a.create(Hip);
@@ -269,6 +273,64 @@ pub const Hip = struct {
         h.e.arena.reset();
         try h.e.drawer.draw(h.e.drawOps(), h.e.stream, .{ .ptr = logits, .kind = .bf16 }, &.{request}, &token, false);
         return token[0];
+    }
+
+    /// Fresh text prompts up to the sliding window, packed into prompt passes of up to `e.chunk` rows.
+    pub fn prefillMany(h: *Hip, ss: []const *lanes.Stream) !bool {
+        if (ss.len == 0 or ss.len > many_streams or ss.len > h.e.streams()) return false;
+        const max_prompt = @min(h.e.chunk, @as(usize, @import("muse_glimmer_config").sliding_window));
+        for (ss) |s| {
+            const n = s.prompt().len;
+            if (n == 0 or n > max_prompt or n > h.e.window or s.max_new > h.e.window - n) return false;
+            if (s.images.len != 0 or s.reuse.saved != null or h.streams.map.contains(s)) return false;
+        }
+        var opened: usize = 0;
+        errdefer for (ss[0..opened]) |s| {
+            if (h.streams.forget(s)) |lane| h.release(lane);
+            s.fill_at.store(0, .monotonic);
+        };
+        var lane_ptrs: [many_streams]*Lane = undefined;
+        for (ss, 0..) |s, i| {
+            lane_ptrs[i] = try h.begin(s);
+            opened = i + 1;
+        }
+        var at: usize = 0;
+        while (at < ss.len) {
+            var rows: usize = 0;
+            var n: usize = 0;
+            while (at + n < ss.len and rows + ss[at + n].prompt().len <= h.e.chunk) : (n += 1) rows += ss[at + n].prompt().len;
+            try h.prefillBatch(ss[at..][0..n], lane_ptrs[at..][0..n]);
+            at += n;
+        }
+        return true;
+    }
+
+    fn prefillBatch(h: *Hip, ss: []const *lanes.Stream, lane_ptrs: []*Lane) !void {
+        var segments: [many_streams]eng.Segment = undefined;
+        var reqs: [many_streams]serve.draw.Request = undefined;
+        var drawn: [many_streams]u32 = undefined;
+        for (ss, lane_ptrs, 0..) |s, lane, i| {
+            if (s.isCancelled()) return error.Cancelled;
+            const prompt = s.prompt();
+            segments[i] = .{ .slot = lane.slot, .tokens = prompt, .p0 = 0 };
+            if (s.grammar != null and lane.first_row == null) lane.first_row = try h.gpa.alloc(u16, h.drawer().vocab);
+            reqs[i] = .{ .sampling = glue.sampling(s), .position = prompt.len, .keep = if (s.grammar != null) lane.first_row else null };
+        }
+        const logits = (try h.e.forward(segments[0..ss.len], true, ss.len)).?;
+        h.e.arena.reset();
+        try h.e.drawer.draw(h.e.drawOps(), h.e.stream, .{ .ptr = logits, .kind = .bf16 }, reqs[0..ss.len], drawn[0..ss.len], false);
+        for (ss, lane_ptrs, 0..) |s, lane, i| {
+            const prompt = s.prompt();
+            lane.first_handle = h.streams.drawn.take(drawn[i]);
+            // Every row in [0, prompt.len) stays in its rings, so any cut in (0, prompt.len] matches a stepped pass.
+            if (s.reuse.hook != null) for (s.reuse.marks) |mk| if (mk > 0 and mk <= prompt.len) {
+                lane.len = mk;
+                h.keepCut(lane, prompt, mk) catch |err| std.log.warn("prefix not kept: {s}", .{@errorName(err)});
+            };
+            lane.len = prompt.len;
+            lane.fill = null;
+            s.fill_at.store(@intCast(prompt.len), .monotonic);
+        }
     }
 
     fn of(ptr: *anyopaque) *Hip {

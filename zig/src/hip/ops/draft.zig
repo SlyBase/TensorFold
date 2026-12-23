@@ -8,7 +8,10 @@ const Tensor = t.Tensor;
 
 pub const head = launches.head;
 pub const most_rows = launches.most_rows;
+pub const batch_max = launches.batch_max;
 pub const Segment = launches.Segment;
+pub const GatherBatch = launches.GatherBatch;
+pub const RingPutBatch = launches.RingPutBatch;
 pub const Partials = launches.Partials;
 pub const Attention = launches.Attention;
 
@@ -26,6 +29,18 @@ pub fn gatherTaps(o: Ops, ring: u64, ring_rows: usize, start: u64, n: usize, wid
 pub fn gatherRows(o: Ops, ring: u64, ring_rows: usize, start: u64, rows: []const u32, width: usize, out: u64) Error!void {
     if (width % 2 != 0 or rows.len > most_rows) return error.BadShape;
     try launches.gather(o.l, ring, ring_rows, start, rows, rows.len, width / 2, out, o.stream);
+}
+
+/// Batched contiguous tap gather of up to `batch_max` stream slices into `out` in one launch.
+pub fn gatherTapsBatch(o: Ops, batch: GatherBatch, total_rows: usize, width: usize, out: u64) Error!void {
+    if (width % 2 != 0) return error.BadShape;
+    try launches.gatherBatch(o.l, batch, total_rows, width / 2, out, o.stream);
+}
+
+/// Batched ringPut of up to `batch_max` stream slices for one layer in one launch.
+pub fn ringPutBatch(o: Ops, keys: u64, values: Tensor, batch: RingPutBatch, total_rows: usize, width: usize, ring_rows: usize) Error!void {
+    try half(values);
+    try launches.ringPutBatch(o.l, keys, values.ptr, @backingInt(values.kind), batch, total_rows, width, ring_rows, o.stream);
 }
 
 /// keys (fp32, from qkRope) and values of `rows` rows of `width` into a layer's rings at (pos0 + i) % ring_rows.

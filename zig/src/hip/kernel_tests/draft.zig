@@ -124,6 +124,117 @@ test "a ring put stores fp32 keys rounded to the activation and values as they a
     try std.testing.expectError(error.BadShape, draft.ringPut(o, at(dk), wide, at(rk), at(rv), rows, width, 0, ring_rows));
 }
 
+test "batched tap gather and ring put match per-item launches across wrapping rings" {
+    const t = try Rig.open(1 << 20);
+    defer t.close();
+    var rng: rig.Rng = .{ .state = 0xD1F };
+    const ring_rows = 10;
+    const width = 3 * 64;
+    const n_items = 3;
+    const counts = [n_items]usize{ 3, 5, 2 };
+    const starts = [n_items]u64{ 2 * ring_rows + 8, 1, ring_rows + 9 };
+    const total_rows = counts[0] + counts[1] + counts[2];
+
+    var rings_host: [n_items][]u16 = undefined;
+    var rings_dev: [n_items]DeviceBuffer = undefined;
+    for (0..n_items) |i| {
+        rings_host[i] = try gpa.alloc(u16, ring_rows * width);
+        for (rings_host[i]) |*x| x.* = @truncate(rng.next());
+        rings_dev[i] = try t.upload(rings_host[i]);
+    }
+    defer for (0..n_items) |i| {
+        rings_dev[i].free();
+        gpa.free(rings_host[i]);
+    };
+    var out = try t.alloc(total_rows * width * 2);
+    defer out.free();
+
+    var gb: draft.GatherBatch = .{ .count = n_items };
+    var dst_off: usize = 0;
+    for (0..n_items) |i| {
+        gb.items[i] = .{
+            .ring = at(rings_dev[i]),
+            .start = @intCast(starts[i]),
+            .r = ring_rows,
+            .out_row = @intCast(dst_off),
+            .n = @intCast(counts[i]),
+        };
+        dst_off += counts[i];
+    }
+    const o = t.ops(&t.on);
+    try draft.gatherTapsBatch(o, gb, total_rows, width, at(out));
+    try t.stream.synchronize();
+    const got_g = try rig.download(u16, out);
+    defer gpa.free(got_g);
+    dst_off = 0;
+    for (0..n_items) |i| {
+        for (0..counts[i]) |r| {
+            const row = (starts[i] + r) % ring_rows;
+            try std.testing.expectEqualSlices(u16, rings_host[i][row * width ..][0..width], got_g[(dst_off + r) * width ..][0..width]);
+        }
+        dst_off += counts[i];
+    }
+
+    // Batched ring put into three distinct rings at wrapping positions
+    const kv_w = 2 * 128;
+    const keys = try gpa.alloc(f32, total_rows * kv_w);
+    defer gpa.free(keys);
+    for (keys) |*k| k.* = rng.unit() * 3 + 0x1p-12;
+    const vals, const vv = try randomAct(t, &rng, total_rows * kv_w, 2);
+    defer gpa.free(vals);
+    defer gpa.free(vv);
+    var dk = try t.upload(keys);
+    defer dk.free();
+    var dv = try t.upload(vals);
+    defer dv.free();
+    const fill = try gpa.alloc(u16, ring_rows * kv_w);
+    defer gpa.free(fill);
+    @memset(fill, untouched);
+    var rk: [n_items]DeviceBuffer = undefined;
+    var rv: [n_items]DeviceBuffer = undefined;
+    for (0..n_items) |i| {
+        rk[i] = try t.upload(fill);
+        rv[i] = try t.upload(fill);
+    }
+    defer for (0..n_items) |i| {
+        rk[i].free();
+        rv[i].free();
+    };
+    var rb: draft.RingPutBatch = .{ .count = n_items };
+    dst_off = 0;
+    for (0..n_items) |i| {
+        rb.items[i] = .{
+            .rk = at(rk[i]),
+            .rv = at(rv[i]),
+            .pos0 = @intCast(starts[i]),
+            .in_row = @intCast(dst_off),
+            .n = @intCast(counts[i]),
+        };
+        dst_off += counts[i];
+    }
+    try draft.ringPutBatch(o, at(dk), .{ .ptr = at(dv), .kind = kind(t) }, rb, total_rows, kv_w, ring_rows);
+    try t.stream.synchronize();
+    dst_off = 0;
+    for (0..n_items) |i| {
+        const got_k = try rig.download(u16, rk[i]);
+        defer gpa.free(got_k);
+        const got_v = try rig.download(u16, rv[i]);
+        defer gpa.free(got_v);
+        const want_k = try gpa.dupe(u16, fill);
+        defer gpa.free(want_k);
+        const want_v = try gpa.dupe(u16, fill);
+        defer gpa.free(want_v);
+        for (0..counts[i]) |r| {
+            const slot = (starts[i] + r) % ring_rows;
+            for (0..kv_w) |c| want_k[slot * kv_w + c] = bitsOf(t, keys[(dst_off + r) * kv_w + c]);
+            @memcpy(want_v[slot * kv_w ..][0..kv_w], vals[(dst_off + r) * kv_w ..][0..kv_w]);
+        }
+        try std.testing.expectEqualSlices(u16, want_k, got_k);
+        try std.testing.expectEqualSlices(u16, want_v, got_v);
+        dst_off += counts[i];
+    }
+}
+
 test "the dynamic conv matches its fp32 steps rounded a step, and float64, within each stream's block" {
     const t = try Rig.open(1 << 22);
     defer t.close();

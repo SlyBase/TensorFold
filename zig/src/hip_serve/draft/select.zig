@@ -5,6 +5,7 @@ const config = @import("config.zig");
 
 pub const Candidates = walker.Candidates;
 pub const chain = walker.chain;
+pub const chainProbs = walker.chainProbs;
 pub const grow = walker.grow;
 pub const Landing = walker.Landing;
 pub const nodes = walker.nodes;

@@ -203,6 +203,7 @@ pub fn Backend(comptime F: type) type {
     return struct {
         /// Whether the family declares its prompt rows the same at any cut: its steps then take the host's row cap.
         const cuts_anywhere = @hasDecl(F, "chunk_invariant") and F.chunk_invariant;
+        const has_many = @hasDecl(F, "prefillMany");
 
         pub fn backend(h: *F) be.Backend {
             return .{ .ptr = h, .vtable = &vtable, .chunk_invariant = cuts_anywhere };
@@ -212,6 +213,9 @@ pub fn Backend(comptime F: type) type {
             .prefill = prefillFn,
             .prefill_step = prefillStepFn,
             .cancel_prefill = if (@hasField(F, "prefix")) cancelPrefillFn else null,
+            .prefill_many = if (has_many) prefillManyFn else null,
+            .many_rows = if (has_many and @hasDecl(F, "many_rows")) F.many_rows else 0,
+            .many_streams = if (has_many and @hasDecl(F, "many_streams")) F.many_streams else 0,
             .first = firstFn,
             .first_masked = firstMaskedFn,
             .held = heldTokensFn,
@@ -248,6 +252,10 @@ pub fn Backend(comptime F: type) type {
             try h.keepCut(lane, s.prompt(), f.at);
         }
 
+        fn prefillManyFn(ptr: *anyopaque, ss: []const *lanes.Stream) anyerror!bool {
+            return of(ptr).prefillMany(ss);
+        }
+
         /// One chunk of the prompt pass, to the next cut, `max_rows` or the end; the last draws the first token.
         fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, max_rows: u32) anyerror!bool {
             const h = of(ptr);
@@ -277,13 +285,14 @@ pub fn Backend(comptime F: type) type {
                     h.drawer().vocab,
                 );
                 const keep = if (s.grammar != null) lane.first_row else null;
-                _ = h.streams.drawn.take(try h.finish(
+                const handle = h.streams.drawn.take(try h.finish(
                     lane,
                     prompt,
                     f.at,
                     .{ .sampling = sampling(s), .position = prompt.len, .keep = keep },
                     cancel,
                 ));
+                if (comptime @hasField(@TypeOf(lane.*), "first_handle")) lane.first_handle = handle;
                 lane.fill = null;
                 s.fill_at.store(@intCast(to), .monotonic);
                 return true;
@@ -303,6 +312,11 @@ pub fn Backend(comptime F: type) type {
             if (position != s.prompt_len) {
                 std.log.err("first draw at {d}, the prompt has {d} tokens", .{ position, s.prompt_len });
                 return error.PositionMismatch;
+            }
+            if (h.streams.map.get(s)) |lane| {
+                if (comptime @hasField(@TypeOf(lane.*), "first_handle")) {
+                    if (lane.first_handle) |handle| return handle;
+                }
             }
             return h.streams.drawn.last();
         }

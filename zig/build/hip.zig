@@ -143,7 +143,8 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     kernel_module.addCSourceFile(.{ .file = b.path("zig/src/hip/device_arch.c"), .flags = &.{"-D__HIP_PLATFORM_AMD__"} });
     kernel_module.addImport("hip_kernels", objects);
     @import("flashnext_reach.zig").wire(b, target, kernel_module, coreModule(b, target));
-    const kernel_test = b.addTest(.{ .root_module = kernel_module });
+    const kernel_filter = b.option([]const u8, "hip-kernel-filter", "Run one hip-kernel-test filter");
+    const kernel_test = b.addTest(.{ .root_module = kernel_module, .filters = if (kernel_filter) |f| &.{f} else &.{} });
     b.step("hip-kernel-build", "Compile the model-free kernels and their GPU tests without running them").dependOn(&kernel_test.step);
     b.step("hip-kernel-test", "Every model-free kernel against its host reference on the GPU").dependOn(&b.addRunArtifact(kernel_test).step);
     const tune_module = b.createModule(.{ .root_source_file = b.path("zig/src/hip/affine_tune.zig"), .target = target, .link_libc = true });

@@ -233,6 +233,11 @@ pub const Kv = struct {
         return kv.tables.base() + 4 * if (kind == .ring) kv.plan.wideAt() else kv.plan.rowAt(.full, slot);
     }
 
+    /// Device address of `slot`'s own table row in `kind` (its own ring, or its global row).
+    pub fn slotRow(kv: *const Kv, kind: Kind, slot: usize) u64 {
+        return kv.tables.base() + 4 * kv.plan.rowAt(kind, slot);
+    }
+
     /// The pages `slot` holds in every layer of `kind`, in position order (a ring row wraps).
     pub fn pages(kv: *const Kv, kind: Kind, slot: usize) []const u32 {
         if (kind == .full) return kv.leases[slot].ids.items;
