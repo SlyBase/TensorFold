@@ -99,7 +99,7 @@ fn cacheRefused(o: api.Open) ?[]const u8 {
     return if (o.kv8) kv8_refusal else null;
 }
 
-fn readyOptions(o: api.Open, window: usize) serve.Options {
+fn readyOptions(o: api.Open, window: i64) serve.Options {
     return .{
         .window = @intCast(window),
         .streams = @max(o.lanes, 1),
