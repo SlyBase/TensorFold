@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include "common/qmm_frag.cuh"
+#include "common/vec.cuh"
 
 namespace tf_mg_draft {
 

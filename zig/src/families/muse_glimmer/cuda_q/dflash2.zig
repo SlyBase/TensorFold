@@ -75,6 +75,7 @@ pub const Drafter = struct {
     q_raw: u64 = 0, // bf16 [max_batch * block, 4096]
     k_raw: u64 = 0, // bf16 [max_batch * block, 1024]
     v_raw: u64 = 0, // bf16 [max_batch * block, 1024]
+    qkv_raw: u64 = 0, // bf16 [max_batch * block, 6144] (fused [q | k | v])
     kv_pack: u64 = 0, // bf16 [absorb_rows, 2048] (shared for absorb and block k|v pack)
     q_rot: u64 = 0, // bf16 [max_batch * block, 4096]
     att: u64 = 0, // bf16 [max_batch * block, 4096]
@@ -140,6 +141,52 @@ pub const Drafter = struct {
         try dr_.w_bufs.append(dr_.gpa, b);
         dr_.w_bytes += bytes.len;
         return b.ptr;
+    }
+
+    fn allocW(dr_: *Drafter, bytes: usize) !u64 {
+        const b = try DeviceBuffer.alloc(dr_.d, @max(bytes, 256));
+        errdefer {
+            var x_ = b;
+            x_.free();
+        }
+        try dr_.w_bufs.append(dr_.gpa, b);
+        dr_.w_bytes += @max(bytes, 256);
+        return b.ptr;
+    }
+
+    /// Load a drafter conv kernel_projection: quantize BF16 [n, k] to NVFP4 on sm_12x so W4A4 runs it at 43 us.
+    fn loadConvProj(dr_: *Drafter, ck: *core.checkpoint.Checkpoint, stage: *DeviceBuffer, name: []const u8, n: usize, k_in: usize) !wts.Proj {
+        var sb: [160]u8 = undefined;
+        if (ck.has(try std.fmt.bufPrint(&sb, "{s}.weight_scale", .{name})) or dr_.tk.w4a4 == null or n % 64 != 0 or k_in % 128 != 0) {
+            return wts.loadProj(dr_.gpa, dr_.d, dr_.s, dr_.tk, ck, stage, name, n, k_in, &dr_.w_bufs, &dr_.w_bytes);
+        }
+        const t = try ck.expect(try std.fmt.bufPrint(&sb, "{s}.weight", .{name}), .bf16, &.{ n, k_in });
+        var amax: f32 = 0;
+        for (0..n * k_in) |idx| {
+            const v = @abs(bfr.value(std.mem.readInt(u16, t.bytes[2 * idx ..][0..2], .little)));
+            if (v > amax) amax = v;
+        }
+        const g: f32 = @max(amax / (6.0 * 448.0), 1e-12);
+        const codes_bytes = n * (k_in / 2);
+        const scales_bytes = n * (k_in / 16);
+        if (codes_bytes + scales_bytes > stage.len) return error.StageTooSmall;
+        const row_f = try dr_.gpa.alloc(f32, k_in);
+        defer dr_.gpa.free(row_f);
+        const c_tmp = try dr_.gpa.alloc(u8, codes_bytes);
+        defer dr_.gpa.free(c_tmp);
+        const s_tmp = try dr_.gpa.alloc(u8, scales_bytes);
+        defer dr_.gpa.free(s_tmp);
+        for (0..n) |r| {
+            for (0..k_in) |j| row_f[j] = bfr.value(std.mem.readInt(u16, t.bytes[2 * (r * k_in + j) ..][0..2], .little));
+            try core.nvfp4_store.quantize(.{ .global = g, .nan = .zero }, row_f, c_tmp[r * (k_in / 2) ..][0 .. k_in / 2], s_tmp[r * (k_in / 16) ..][0 .. k_in / 16]);
+        }
+        try stage.upload(0, c_tmp);
+        try stage.upload(codes_bytes, s_tmp);
+        const words = try dr_.allocW(cuda.modelopt.padded(n) * (k_in / 2));
+        const tiles = try dr_.allocW(cuda.modelopt.padded(n) * (k_in / 16));
+        try dr_.tk.pack.fp4LaneIn(dr_.s, stage.ptr, stage.ptr + codes_bytes, words, tiles, n, k_in, dr_.tk.frag);
+        try dr_.s.synchronize();
+        return .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, g, n, k_in) };
     }
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, m: *mdl.Model, tk: *const kern.Kernels, s: cuda.Stream, dir: []const u8) !*Drafter {
@@ -216,16 +263,38 @@ pub const Drafter = struct {
             L.post_norm = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.post_attention_layernorm.weight", .{i}), .bf16, &.{cfg.hidden})).bytes);
             L.q_norm = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_norm.weight", .{i}), .bf16, &.{cfg.head_dim})).bytes);
             L.k_norm = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_norm.weight", .{i}), .bf16, &.{cfg.head_dim})).bytes);
-            L.q = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj", .{i}), q_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
-            L.k = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
-            L.v = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
+            var sb_q: [160]u8 = undefined;
+            var sb_k: [160]u8 = undefined;
+            var sb_v: [160]u8 = undefined;
+            const qkv_nvfp4 = ck.has(try std.fmt.bufPrint(&sb_q, "layers.{d}.self_attn.q_proj.weight_scale", .{i})) and
+                ck.has(try std.fmt.bufPrint(&sb_k, "layers.{d}.self_attn.k_proj.weight_scale", .{i})) and
+                ck.has(try std.fmt.bufPrint(&sb_v, "layers.{d}.self_attn.v_proj.weight_scale", .{i})) and
+                q_w_full % 128 == 0 and kv_w_full % 128 == 0;
+            if (qkv_nvfp4) {
+                const qkv_n = q_w_full + 2 * kv_w_full;
+                const words = try self.allocW(qkv_n * (cfg.hidden / 2));
+                const tiles = try self.allocW(qkv_n * (cfg.hidden / 16));
+                L.q = try wts.loadProjInto(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj", .{i}), q_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes, .{ words, tiles });
+                L.k = try wts.loadProjInto(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes, .{ words + q_w_full * (cfg.hidden / 2), tiles + q_w_full * (cfg.hidden / 16) });
+                L.v = try wts.loadProjInto(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes, .{ words + (q_w_full + kv_w_full) * (cfg.hidden / 2), tiles + (q_w_full + kv_w_full) * (cfg.hidden / 16) });
+                const g_q = L.q.nvfp4.scale;
+                const kv_ok = L.k.nvfp4.scale == L.v.nvfp4.scale;
+                L.qkv = if (kv_ok and g_q == L.k.nvfp4.scale) .{ .nvfp4 = cuda.nvfp4.weight(words, tiles, g_q, qkv_n, cfg.hidden) } else null;
+                L.kv = if (kv_ok) .{ .nvfp4 = cuda.nvfp4.weight(words + q_w_full * (cfg.hidden / 2), tiles + q_w_full * (cfg.hidden / 16), L.k.nvfp4.scale, 2 * kv_w_full, cfg.hidden) } else null;
+            } else {
+                L.q = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj", .{i}), q_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
+                L.k = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
+                L.v = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj", .{i}), kv_w_full, cfg.hidden, &self.w_bufs, &self.w_bytes);
+                L.qkv = null;
+                L.kv = null;
+            }
             L.o = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.o_proj", .{i}), cfg.hidden, q_w_full, &self.w_bufs, &self.w_bytes);
             L.gate = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.gate_proj", .{i}), cfg.inter, cfg.hidden, &self.w_bufs, &self.w_bytes);
             L.up = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.up_proj", .{i}), cfg.inter, cfg.hidden, &self.w_bufs, &self.w_bytes);
             L.down = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.down_proj", .{i}), cfg.hidden, cfg.inter, &self.w_bufs, &self.w_bytes);
-            L.aconv.proj = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.kernel_projection", .{i}), dyn_w, cfg.hidden, &self.w_bufs, &self.w_bytes);
+            L.aconv.proj = try self.loadConvProj(&ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.kernel_projection", .{i}), dyn_w, cfg.hidden);
             L.aconv.base = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.attention_conv.base_kernel", .{i}), .bf16, &.{ 2, cfg.conv_k, cfg.hidden })).bytes);
-            L.mconv.proj = try wts.loadProj(gpa, d, s, tk, &ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.kernel_projection", .{i}), dyn_w, cfg.hidden, &self.w_bufs, &self.w_bytes);
+            L.mconv.proj = try self.loadConvProj(&ck, &stage, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.kernel_projection", .{i}), dyn_w, cfg.hidden);
             L.mconv.base = try self.uploadW((try ck.expect(try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.base_kernel", .{i}), .bf16, &.{ 2, cfg.conv_k, cfg.hidden })).bytes);
             self.layers[i] = L;
         }
@@ -248,6 +317,7 @@ pub const Drafter = struct {
         self.q_raw = try self.allocS(max_r * q_w * 2);
         self.k_raw = try self.allocS(max_r * kv_w * 2);
         self.v_raw = try self.allocS(max_r * kv_w * 2);
+        self.qkv_raw = try self.allocS(max_r * (q_w + 2 * kv_w) * 2);
         self.kv_pack = try self.allocS(@as(usize, @max(absorb_rows, max_r)) * 2 * kv_w * 2);
         self.q_rot = try self.allocS(max_r * q_w * 2);
         self.att = try self.allocS(max_r * q_w * 2);

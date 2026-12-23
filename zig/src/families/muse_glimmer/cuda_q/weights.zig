@@ -232,6 +232,24 @@ pub fn loadProj(
     buffers: *std.ArrayList(DeviceBuffer),
     total_bytes: *usize,
 ) !Proj {
+    return loadProjInto(gpa, d, s, k, ck, stage, name, n, k_in, buffers, total_bytes, null);
+}
+
+/// Like `loadProj`, optionally packing NVFP4 weights into caller-allocated `(words, tiles)` buffers.
+pub fn loadProjInto(
+    gpa: std.mem.Allocator,
+    d: *const cuda.Driver,
+    s: cuda.Stream,
+    k: *const kern.Kernels,
+    ck: *core.checkpoint.Checkpoint,
+    stage: *DeviceBuffer,
+    name: []const u8,
+    n: usize,
+    k_in: usize,
+    buffers: *std.ArrayList(DeviceBuffer),
+    total_bytes: *usize,
+    into: ?[2]u64,
+) !Proj {
     var w: Weights = .{ .gpa = gpa, .config = undefined, .buffers = buffers.*, .bytes = total_bytes.* };
     errdefer {
         buffers.* = w.buffers;
@@ -240,7 +258,7 @@ pub fn loadProj(
     var sb: [160]u8 = undefined;
     const is_nvfp4 = ck.has(try std.fmt.bufPrint(&sb, "{s}.weight_scale", .{name}));
     var ctx: Ctx = .{ .w = &w, .d = d, .s = s, .k = k, .ck = ck, .stage = stage.*, .nvfp4 = is_nvfp4 };
-    const out = try ctx.proj(name, n, k_in, stage);
+    const out = if (is_nvfp4) try ctx.projNvfp4Slice(name, n, k_in, 0, n, 0, k_in, stage, into) else try ctx.projBf16Slice(name, n, k_in, 0, n, 0, k_in, stage);
     buffers.* = w.buffers;
     total_bytes.* = w.bytes;
     return out;

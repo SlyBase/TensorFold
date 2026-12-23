@@ -146,6 +146,8 @@ pub const DLayer = struct {
     q: wts.Proj,
     k: wts.Proj,
     v: wts.Proj,
+    qkv: ?wts.Proj = null, // contiguous NVFP4 [q | k | v] when q/k/v share weight_scale_2
+    kv: ?wts.Proj = null, // contiguous NVFP4 [k | v] slice of qkv
     o: wts.Proj,
     gate: wts.Proj,
     up: wts.Proj,
@@ -162,6 +164,7 @@ pub const DKernels = struct {
     add_norm: Function,
     prep: Function,
     conv: Function,
+    conv_vec8: Function,
     attn_part: Function,
     attn_merge: Function,
     topk_part: Function, // tf_fn_df2_topk16 in two launches: 16 vocab chunks a row, then their merge
@@ -187,6 +190,7 @@ pub const DKernels = struct {
             .add_norm = try mod_d.function("tf_rcd_add_norm"),
             .prep = try mod_d.function("tf_rcd_prep"),
             .conv = try mod_d.function("tf_rcd_conv"),
+            .conv_vec8 = try mod_m.function("tf_mg_draft_conv_vec8"),
             .attn_part = attn_part,
             .attn_merge = try mod_a.function("tf_rcd_attn_merge"),
             .topk_part = try mod_m.function("tf_mg_draft_topk_part"),

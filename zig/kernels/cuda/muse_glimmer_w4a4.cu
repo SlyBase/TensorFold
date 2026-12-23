@@ -20,6 +20,8 @@ extern "C" __global__ void __launch_bounds__(128)
 extern "C" __global__ void __launch_bounds__(256)
     tf_mg4_quant_row(const __nv_bfloat16* __restrict__ x, int ldx, int K, uint8_t* __restrict__ codes,
                      uint8_t* __restrict__ scales, float* __restrict__ inv) {
+    tf_common::pdl_wait();
+    tf_common::pdl_launch();
     const int row = blockIdx.x, nb = K / 16;
     const uint4* src = reinterpret_cast<const uint4*>(x + static_cast<size_t>(row) * ldx);
     float amax = 0.0f;
@@ -108,7 +110,7 @@ extern "C" __global__ void __launch_bounds__(256)
 }
 
 namespace tf_mg4 {
-// RMS: x is the branch\x27s input, first normed as tf_rms_rows_bf16 (wb, eps_b) stores it, its bf16 kept in registers.
+// RMS: branch input normed as tf_rms_rows_bf16 (wb, eps_b); SMEM-staged, bit-exact to separate launches (incl. r == h).
 template <bool RMS>
 __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__ x, const float* __restrict__ wb,
                                                float eps_b, const __nv_bfloat16* __restrict__ r,
@@ -116,76 +118,63 @@ __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__
                                                __nv_bfloat16* __restrict__ y, int width, float eps,
                                                uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
                                                float* __restrict__ inv) {
-    constexpr int NT = tf_rms_tail::NT, MOST = tf_rms_tail::MOST;
-    tf_common::pdl_wait();  // the previous kernel\x27s rows first
+    constexpr int NT = tf_rms_tail::NT;
+    tf_common::pdl_wait();  // the previous kernel's rows first
     tf_common::pdl_launch();
     const int row = blockIdx.x;
     const int64_t at = static_cast<int64_t>(row) * width;
     const int chunks = width / 8;
-    float v[MOST][8], wv[MOST][8], bv[RMS ? MOST : 1][8];
-    uint4 xp[MOST], rp[MOST];
-#pragma unroll
-    for (int j = 0; j < MOST; ++j) {
-        const int c = threadIdx.x + j * NT;
-        if (c < chunks) {
-            xp[j] = reinterpret_cast<const uint4*>(x + at)[c];
-            if constexpr (RMS) load8w(wb + 8 * c, bv[j]);
-            rp[j] = reinterpret_cast<const uint4*>(r + at)[c];
-            load8w(w + 8 * c, wv[j]);
-        }
-    }
+    __shared__ uint4 s_row[1024];  // up to width 8192 (16 KiB)
+    float rb = 1.0f;
     if constexpr (RMS) {
         float part = 0.f;
+        for (int c = threadIdx.x; c < chunks; c += NT) {
+            const uint4 op = reinterpret_cast<const uint4*>(x + at)[c];
+            s_row[c] = op;
+            float f[8];
+            tf_common::unpack8(op, f);
 #pragma unroll
-        for (int j = 0; j < MOST; ++j)
-            if (threadIdx.x + j * NT < chunks) {
-                tf_common::unpack8(xp[j], v[j]);
-#pragma unroll
-                for (int i = 0; i < 8; ++i) part = __fmaf_rn(v[j][i], v[j][i], part);
-            }
-        const float rb = tf_rms_tail::inv_rms<false>(part, width, eps_b);
-#pragma unroll
-        for (int j = 0; j < MOST; ++j) {
-            float b[8];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) b[i] = __fmul_rn(__fmul_rn(v[j][i], rb), bv[j][i]);
-            xp[j] = tf_common::pack8(b);
+            for (int i = 0; i < 8; ++i) part = __fmaf_rn(f[i], f[i], part);
         }
+        rb = tf_rms_tail::inv_rms<false>(part, width, eps_b);
     }
+    float part2 = 0.f;
+    for (int c = threadIdx.x; c < chunks; c += NT) {
+        float xv[8], rv[8];
+        if constexpr (RMS) {
+            float ov[8], bv[8];
+            tf_common::unpack8(s_row[c], ov);
+            load8w(wb + 8 * c, bv);
 #pragma unroll
-    for (int j = 0; j < MOST; ++j) {
-        const int c = threadIdx.x + j * NT;
-        if (c < chunks) {
-            float xv[8], rv[8];
-            tf_common::unpack8(xp[j], xv);
-            tf_common::unpack8(rp[j], rv);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) v[j][i] = __fadd_rn(xv[i], rv[i]);
-            const uint4 hp = tf_common::pack8(v[j]);
-            reinterpret_cast<uint4*>(h + at)[c] = hp;
-            tf_common::unpack8(hp, v[j]);
+            for (int i = 0; i < 8; ++i) xv[i] = __fmul_rn(__fmul_rn(ov[i], rb), bv[i]);
+            tf_common::unpack8(tf_common::pack8(xv), xv);
+        } else {
+            tf_common::unpack8(reinterpret_cast<const uint4*>(x + at)[c], xv);
         }
+        tf_common::unpack8(reinterpret_cast<const uint4*>(r + at)[c], rv);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) xv[i] = __fadd_rn(xv[i], rv[i]);
+        const uint4 hp = tf_common::pack8(xv);
+        reinterpret_cast<uint4*>(h + at)[c] = hp;
+        s_row[c] = hp;
+        tf_common::unpack8(hp, xv);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) part2 = __fmaf_rn(xv[i], xv[i], part2);
     }
-    float part = 0.f;
-#pragma unroll
-    for (int j = 0; j < MOST; ++j)
-        if (threadIdx.x + j * NT < chunks)
-#pragma unroll
-            for (int i = 0; i < 8; ++i) part = __fmaf_rn(v[j][i], v[j][i], part);
-    const float inv_rms = tf_rms_tail::inv_rms<false>(part, width, eps);
+    const float inv_rms = tf_rms_tail::inv_rms<false>(part2, width, eps);
     float amax = 0.f;
+    for (int c = threadIdx.x; c < chunks; c += NT) {
+        float hv[8], wv[8];
+        tf_common::unpack8(s_row[c], hv);
+        load8w(w + 8 * c, wv);
 #pragma unroll
-    for (int j = 0; j < MOST; ++j) {
-        const int c = threadIdx.x + j * NT;
-        if (c < chunks) {
+        for (int i = 0; i < 8; ++i) hv[i] = __fmul_rn(__fmul_rn(hv[i], inv_rms), wv[i]);
+        const uint4 yp = tf_common::pack8(hv);
+        if (y != nullptr) reinterpret_cast<uint4*>(y + at)[c] = yp;
+        s_row[c] = yp;
+        tf_common::unpack8(yp, hv);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) v[j][i] = __fmul_rn(__fmul_rn(v[j][i], inv_rms), wv[j][i]);
-            const uint4 yp = tf_common::pack8(v[j]);
-            if (y != nullptr) reinterpret_cast<uint4*>(y + at)[c] = yp;
-            tf_common::unpack8(yp, v[j]);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) amax = max_nan(amax, fabsf(v[j][i]));
-        }
+        for (int i = 0; i < 8; ++i) amax = max_nan(amax, fabsf(hv[i]));
     }
 #pragma unroll
     for (int o = 16; o; o >>= 1) amax = max_nan(amax, __shfl_xor_sync(0xffffffffu, amax, o));
@@ -197,29 +186,23 @@ __device__ __forceinline__ void add_rms_quant2(const __nv_bfloat16* __restrict__
     for (int k = 1; k < NT / 32; ++k) amax = max_nan(amax, red[k]);
     const float g = 2688.0f / fmaxf(amax, 1e-12f);
     if (threadIdx.x == 0) inv[row] = 1.0f / g;
-#pragma unroll
-    for (int j = 0; j < MOST; ++j) {
-        const int c = threadIdx.x + j * NT;
+    const int nb = width / 16;
+    for (int blk = threadIdx.x; blk < nb; blk += NT) {
         float f[16];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            f[i] = v[j][i];
-            f[8 + i] = __shfl_xor_sync(0xffffffffu, v[j][i], 1);
-        }
-        if (c < chunks && (c & 1) == 0) {
-            const int blk = c / 2, at2 = (blk >> 2) * 8 + (blk & 3);
-            uint2 q;
-            uint32_t sf = tf_mg4::block4f<true>(f, g, q);
-            tf_mg4::put(codes, scales, row, at2, 2 * width, q, sf);
-            sf = tf_mg4::block4f<false>(f, g, q);
-            tf_mg4::put(codes, scales, row, at2 + 4, 2 * width, q, sf);
-        }
+        tf_common::unpack8(s_row[2 * blk], *reinterpret_cast<float(*)[8]>(f));
+        tf_common::unpack8(s_row[2 * blk + 1], *reinterpret_cast<float(*)[8]>(f + 8));
+        const int at2 = (blk >> 2) * 8 + (blk & 3);
+        uint2 q;
+        uint32_t sf = tf_mg4::block4f<true>(f, g, q);
+        tf_mg4::put(codes, scales, row, at2, 2 * width, q, sf);
+        sf = tf_mg4::block4f<false>(f, g, q);
+        tf_mg4::put(codes, scales, row, at2 + 4, 2 * width, q, sf);
     }
 }
 }  // namespace tf_mg4
 
 // tf_add_rms_rows_bf16h_f32w then tf_mg4_quant_row2 in one launch, their bytes (h, codes, scales, inv; y if not null).
-extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
+extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT, 4)
     tf_mg4_add_rms_quant2(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ r,
                           const float* __restrict__ w, __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ y,
                           int width, float eps, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
@@ -228,7 +211,7 @@ extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
 }
 
 // tf_rms_rows_bf16 (o, wb, eps_b) ahead of tf_mg4_add_rms_quant2 in the same launch: the branch never reaches DRAM.
-extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT)
+extern "C" __global__ void __launch_bounds__(tf_rms_tail::NT, 4)
     tf_mg4_rms_add_rms_quant2(const __nv_bfloat16* __restrict__ o, const float* __restrict__ wb, float eps_b,
                               const __nv_bfloat16* __restrict__ r, const float* __restrict__ w,
                               __nv_bfloat16* __restrict__ h, __nv_bfloat16* __restrict__ y, int width, float eps,
@@ -263,6 +246,12 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Pair2::THREADS, 2) tf_mg4_g
 extern "C" __global__ void __launch_bounds__(tf_mg4::Decode::THREADS, 1) tf_mg4_gemm_swiglu_decode(TF_MG4_ARGS) {
     tf_mg4::gemm<tf_mg4::Decode, tf_mg4::SWIGLU>(TF_MG4_PASS);
 }
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1::THREADS, 2) tf_mg4_gemm_p1(TF_MG4_ARGS) {
+    tf_mg4::gemm<tf_mg4::Pair1, tf_mg4::BF16>(TF_MG4_PASS);
+}
+extern "C" __global__ void __launch_bounds__(tf_mg4::Pair1Swi::THREADS, 1) tf_mg4_gemm_swiglu_p1(TF_MG4_ARGS) {
+    tf_mg4::gemm<tf_mg4::Pair1Swi, tf_mg4::SWIGLU>(TF_MG4_PASS);
+}
 
 // Decode and verify two-term tiles, 1 to 256 rows (kernels.zig rows2Pre, gateUp2Rows).
 #define TF_MG4_DEC2(name, G, OUT)                                                           \
@@ -270,7 +259,13 @@ extern "C" __global__ void __launch_bounds__(tf_mg4::Decode::THREADS, 1) tf_mg4_
         tf_mg4::gemm<tf_mg4::G, tf_mg4::OUT>(TF_MG4_PASS);                                  \
     }
 TF_MG4_DEC2(tf_mg4_gemm2_swiglu_d16, Dec2Swi16, SWIGLU)
-TF_MG4_DEC2(tf_mg4_gemm2_swiglu_d64, Dec2Swi64, SWIGLU)
+extern "C" __global__ void __launch_bounds__(tf_mg4::Dec2Swi64::THREADS, 2) tf_mg4_gemm2_swiglu_d64(TF_MG4_ARGS) {
+    tf_mg4::gemm<tf_mg4::Dec2Swi64, tf_mg4::SWIGLU>(TF_MG4_PASS);
+}
+extern "C" __global__ void __launch_bounds__(tf_mg4::Dec2Swi64::THREADS, 2)
+    tf_mg4_gemm2_swiglu_d64_amax(TF_MG4_ARGS, uint32_t* __restrict__ row_amax) {
+    tf_mg4::gemm<tf_mg4::Dec2Swi64, tf_mg4::SWIGLU, false, true>(TF_MG4_PASS, row_amax);
+}
 TF_MG4_DEC2(tf_mg4_gemm2_swiglu_d256, Dec2Swi256, SWIGLU)
 TF_MG4_DEC2(tf_mg4_gemm2_d16, Dec2Out16, BF16)
 TF_MG4_DEC2(tf_mg4_gemm2_d64, Dec2Out64, BF16)
