@@ -746,7 +746,7 @@ pub fn open(
     errdefer e.deinit();
 
     if (drafter_dir) |ddir| {
-        if (dev.policy.choices().head_screen == .on) {
+        if (dev.policy.head_screen == .on and dev.policy.kernels != .reference) {
             e.draft2b = try head_screen_mod.Draft2b.attach(gpa, &e.driver, &e.lib, e.stream, e.weights.lm_head, cfg.vocab);
             if (e.draft2b) |sc| {
                 std.log.info("muse_glimmer: draft2b head screen attached ({d:.1} MiB, stride={d}, active_vocab={d})", .{
