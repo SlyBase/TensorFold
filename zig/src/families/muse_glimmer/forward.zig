@@ -123,7 +123,21 @@ pub const Options = struct {
     pos0_dev: u64 = 0,
     /// Optional fixed Split-KV count for full-attention layers during graph capture (0: auto).
     attn_splits: usize = 0,
+    /// Explicit sliding-window staging override for cached graphs (null: true under pos0_dev, else pos0+rows > lslots).
+    sliding_stage: ?bool = null,
 };
+
+/// Whether sliding-window K/V writes wrap over live keys and require k_stage/v_stage + kvCommit.
+pub fn needsSlidingStage(window: usize, rows: usize, pos0: usize, sliding_slots: usize) bool {
+    return window > 0 and rows > 1 and pos0 + rows > sliding_slots;
+}
+
+/// Resolve staging policy for a layer under optional device pos0 and explicit graph key override.
+pub fn resolveSlidingStage(win: usize, rows: usize, pos0: usize, lslots: usize, pos0_dev: u64, override: ?bool) bool {
+    if (win == 0 or rows <= 1) return false;
+    if (override) |ov| return ov;
+    return pos0_dev != 0 or pos0 + rows > lslots;
+}
 
 /// Run one text-only forward pass for `rows` tokens at positions `[pos0, pos0 + rows)`.
 pub fn forward(
@@ -193,8 +207,8 @@ pub fn forwardOpts(
         const vc = try kv.layerPtrSlot(kv.v, opts.stream_slot, i);
         const lslots = kv.layerSlotCount(i);
         const win = cfg.windowPast(i);
-        // Always stage sliding layers with rows > 1 under device pos0 so one cached graph covers pos0 <= 2048 and > 2048.
-        const needs_stage = win > 0 and rows > 1 and (opts.pos0_dev != 0 or pos0 + rows > lslots);
+        // Only stage sliding layers when wrapping (or forced); avoids splitting online softmax at pos0 under <= 2048.
+        const needs_stage = resolveSlidingStage(win, rows, pos0, lslots, opts.pos0_dev, opts.sliding_stage);
         const k_stage: u64 = if (needs_stage) try o.arena.take(rows * kv_dim * 2) else 0;
         const v_stage: u64 = if (needs_stage) try o.arena.take(rows * kv_dim * 2) else 0;
         try mgl.qkNormRopePos(o.l, q.ptr, @backingInt(q.kind), k.ptr, @backingInt(k.kind), v.ptr, @backingInt(v.kind), q_rot, kc, vc, k_stage, v_stage, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, eps, cfg.ropeTheta(i), win, opts.pos0_dev, o.stream);
@@ -317,4 +331,17 @@ test "canUseWmmaPrefillAttn selects WMMA12 only for Muse prefill geometry" {
     try std.testing.expect(!mgl.canUseWmmaPrefillAttn(false, true, false, 2048, 32, 2, 128));
     try std.testing.expect(!mgl.canUseWmmaPrefillAttn(true, true, false, 2048, 32, 4, 128));
     try std.testing.expect(!mgl.canUseWmmaPrefillAttn(true, true, false, 2048, 32, 2, 64));
+}
+
+test "resolveSlidingStage keeps pre-wrap decode unstaged to match single-pass softmax" {
+    try std.testing.expect(!needsSlidingStage(2047, 7, 165, 2048));
+    try std.testing.expect(!needsSlidingStage(2047, 8, 2040, 2048));
+    try std.testing.expect(needsSlidingStage(2047, 8, 2041, 2048));
+    try std.testing.expect(!needsSlidingStage(2047, 1, 2048, 2048));
+    try std.testing.expect(!needsSlidingStage(0, 16, 4096, 4096));
+    try std.testing.expect(!resolveSlidingStage(2047, 7, 165, 2048, 0x1000, false));
+    try std.testing.expect(resolveSlidingStage(2047, 7, 165, 2048, 0x1000, true));
+    try std.testing.expect(resolveSlidingStage(2047, 7, 165, 2048, 0x1000, null));
+    try std.testing.expect(!resolveSlidingStage(2047, 1, 2048, 2048, 0x1000, true));
+    try std.testing.expect(!resolveSlidingStage(0, 16, 165, 2048, 0x1000, true));
 }

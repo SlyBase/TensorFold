@@ -10,6 +10,7 @@ pub const Key = struct {
     taps: bool = false,
     last_only: bool = false,
     splits: u8 = 1,
+    sliding_stage: bool = false,
 };
 const Graphs = hip.graph_cache.CacheOf(Key, u8, hip.graph_split.Split);
 
@@ -360,9 +361,13 @@ test "TargetGraph replays cached void exec without re-capture or update and sepa
     try std.testing.expectEqual(@as(usize, 3), Mock.launches);
     try std.testing.expectEqual(@as(usize, 2), tg.graphs.replayed);
     try std.testing.expectEqual(@as(usize, 1), calls);
-    // Different splits bucket or slot captures a separate graph exec.
+    // Different splits bucket, sliding_stage, or slot captures a separate graph exec.
     const k8_sp: Key = .{ .phase = .verify, .rows = 8, .slot = 0, .taps = true, .splits = 16 };
     try tg.submit(void, k8_sp, s, ctx, Ctx.body);
     try std.testing.expectEqual(@as(usize, 2), Mock.exec_n);
     try std.testing.expectEqual(@as(usize, 2), calls);
+    const k8_st: Key = .{ .phase = .verify, .rows = 8, .slot = 0, .taps = true, .splits = 16, .sliding_stage = true };
+    try tg.submit(void, k8_st, s, ctx, Ctx.body);
+    try std.testing.expectEqual(@as(usize, 3), Mock.exec_n);
+    try std.testing.expectEqual(@as(usize, 3), calls);
 }

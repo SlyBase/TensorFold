@@ -242,6 +242,11 @@ const Engine = struct {
         return sc.screenedDraftTopk(o, e.weights.lm_head, x, rows, topk, oid, ovl);
     }
 
+    fn needsSlidingStage(e: *const Engine, rows: usize, pos0: usize) bool {
+        if (rows <= 1 or e.weights.cfg.window == 0) return false;
+        return fwd.needsSlidingStage(e.weights.cfg.window, rows, pos0, @min(e.context, e.weights.cfg.window + 1));
+    }
+
     fn canCapture(e: *const Engine, rows: usize, pos0: usize) bool {
         _ = pos0;
         if (e.target_graph == null or e.ids_host == null or e.tok_host == null or e.pos_host == null or e.pos_buf == null) return false;
@@ -272,6 +277,7 @@ const Engine = struct {
             const th = e.tok_host.?;
             const ph = e.pos_host.?;
             const splits = hip.launches.muse_glimmer.graphSplitsBucket(pos0 + ids.len);
+            const sliding_stage = e.needsSlidingStage(ids.len, pos0);
             const ids_dst = ih.slice(i32);
             for (ids, 0..) |tok, i| ids_dst[i] = @intCast(tok);
             ph.slice(i32)[0] = @intCast(pos0);
@@ -282,6 +288,7 @@ const Engine = struct {
                 head_rows: usize,
                 last_only: bool,
                 splits: usize,
+                sliding_stage: bool,
                 opts: fwd.Options,
                 ih_view: hip.HostBuffer,
                 th_view: hip.HostBuffer,
@@ -300,6 +307,7 @@ const Engine = struct {
                     var opts_g = c.opts;
                     opts_g.pos0_dev = eng.pos_buf.?.base();
                     opts_g.attn_splits = c.splits;
+                    opts_g.sliding_stage = c.sliding_stage;
                     try fwd.forwardOpts(eng.makeOps(false), &eng.weights, &eng.kv, eng.ids_buf.base(), c.pos0, c.rows, eng.logits_buf.base(), c.last_only, opts_g);
                     const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
                     const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.head_rows * parts) else 0;
@@ -308,13 +316,14 @@ const Engine = struct {
                     try eng.tok_buf.downloadAsync(0, c.th_view, eng.stream);
                 }
             };
-            try tg.submit(void, .{ .phase = .head, .rows = ids.len, .slot = @intCast(slot), .taps = fwd_opts.taps != null, .last_only = last_only, .splits = @intCast(splits) }, e.stream, Ctx{
+            try tg.submit(void, .{ .phase = .head, .rows = ids.len, .slot = @intCast(slot), .taps = fwd_opts.taps != null, .last_only = last_only, .splits = @intCast(splits), .sliding_stage = sliding_stage }, e.stream, Ctx{
                 .eng = e,
                 .pos0 = pos0,
                 .rows = ids.len,
                 .head_rows = head_rows,
                 .last_only = last_only,
                 .splits = splits,
+                .sliding_stage = sliding_stage,
                 .opts = fwd_opts,
                 .ih_view = ih.view(0, ids.len * 4),
                 .th_view = th.view(0, head_rows * 4),
@@ -418,6 +427,7 @@ const Engine = struct {
             const th = e.tok_host.?;
             const ph = e.pos_host.?;
             const splits = hip.launches.muse_glimmer.graphSplitsBucket(pos0 + ids.len);
+            const sliding_stage = e.needsSlidingStage(ids.len, pos0);
             const ids_dst = ih.slice(i32);
             for (ids, 0..) |tok, i| ids_dst[i] = @intCast(tok);
             ph.slice(i32)[0] = @intCast(pos0);
@@ -427,6 +437,7 @@ const Engine = struct {
                 pos0: usize,
                 rows: usize,
                 splits: usize,
+                sliding_stage: bool,
                 tap_ptr: ?*const taps_mod.TapRing,
                 ih_view: hip.HostBuffer,
                 th_view: hip.HostBuffer,
@@ -450,6 +461,7 @@ const Engine = struct {
                         .stream_slot = c.slot,
                         .pos0_dev = eng.pos_buf.?.base(),
                         .attn_splits = c.splits,
+                        .sliding_stage = c.sliding_stage,
                     });
                     const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
                     const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.rows * parts) else 0;
@@ -458,12 +470,13 @@ const Engine = struct {
                     try eng.tok_buf.downloadAsync(0, c.th_view, eng.stream);
                 }
             };
-            try tg.submit(void, .{ .phase = .verify, .rows = ids.len, .slot = @intCast(slot), .taps = tap_ptr != null, .last_only = false, .splits = @intCast(splits) }, e.stream, Ctx{
+            try tg.submit(void, .{ .phase = .verify, .rows = ids.len, .slot = @intCast(slot), .taps = tap_ptr != null, .last_only = false, .splits = @intCast(splits), .sliding_stage = sliding_stage }, e.stream, Ctx{
                 .eng = e,
                 .slot = slot,
                 .pos0 = pos0,
                 .rows = ids.len,
                 .splits = splits,
+                .sliding_stage = sliding_stage,
                 .tap_ptr = tap_ptr,
                 .ih_view = ih.view(0, ids.len * 4),
                 .th_view = th.view(0, ids.len * 4),
