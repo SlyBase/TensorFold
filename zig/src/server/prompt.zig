@@ -54,8 +54,14 @@ pub fn renderStarts(srv: *Server, cx: *Cx, messages: Value, tools: []const Value
         if (srv.text.tokenId(srv.markers.close)) |close| return try std.mem.concat(cx.a, u32, &.{ ids, &.{close} });
     }
     // Recipient-routed templates (Muse) leave generation prompts at `<|start|>assistant`;
-    // with thinking off, open `to=user<|message|>` directly to avoid hidden `to=self` tokens.
-    if (!thinking and generation and srv.recipients and ids.len > 0) {
+    // with thinking off and no offered tools (or tool_choice=none), open `to=user<|message|>`
+    // directly to avoid hidden `to=self` tokens.
+    const tool_choice_none = if (cx.template_fields.get("tool_choice")) |tc|
+        tc == .string and std.mem.eql(u8, tc.string, "none")
+    else
+        false;
+    const tools_offered = tools.len > 0 and !tool_choice_none;
+    if (!thinking and generation and srv.recipients and !tools_offered and ids.len > 0) {
         if (srv.text.tokenId("<|start|>")) |start_id| if (srv.text.tokenId("<|message|>")) |msg_id| {
             if (std.mem.lastIndexOfScalar(u32, ids, start_id)) |at| {
                 const lead = try srv.text.decode(cx.a, ids[at + 1 ..]);

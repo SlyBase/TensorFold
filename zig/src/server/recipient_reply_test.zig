@@ -396,6 +396,52 @@ test "recipient replies: thinking off appends to=user<|message|> and keeps self 
     try std.testing.expectEqualStrings("xhigh", high.effort[0..high.effort_len]);
 }
 
+test "recipient replies: thinking off with tools omits to=user<|message|> so ATEM tool calls parse" {
+    const tool_reply = " to=get_weather<|message|>" ++ atem("Paris", "3") ++ "<|eot|>";
+    const choices = [_][]const u8{ "", ",\"tool_choice\":\"required\"", ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}" };
+    for (choices) |tc| {
+        const body = try std.mem.concat(std.testing.allocator, u8, &.{ ask, no_thinking, weather, tc, "}" });
+        defer std.testing.allocator.free(body);
+        var whole = try send(.{}, tool_reply, 4096, body);
+        defer whole.deinit();
+        try std.testing.expectEqual(@as(u16, 200), whole.status);
+        try std.testing.expectEqual(@as(usize, 1), whole.calls);
+        try std.testing.expectEqualStrings("{\"city\":\"Paris\",\"days\":3}", whole.arguments.items);
+        try std.testing.expectEqualStrings("", whole.content.items);
+        try std.testing.expectEqualStrings("", whole.reasoning.items);
+        const streamed_body = try std.mem.concat(std.testing.allocator, u8, &.{ ask, no_thinking, weather, tc, ",\"stream\":true}" });
+        defer std.testing.allocator.free(streamed_body);
+        var streamed = try send(.{}, tool_reply, 7, streamed_body);
+        defer streamed.deinit();
+        try std.testing.expectEqual(@as(usize, 1), streamed.calls);
+        try std.testing.expectEqualStrings("{\"city\":\"Paris\",\"days\":3}", streamed.arguments.items);
+    }
+    {
+        var text: Text = .{};
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var backend: Script = .{ .reply = try text.tokens(a, "ok<|eot|>"), .stride = 64, .eos = Text.eosIds(&text)[0] };
+        var srv = try server.Server.init(std.testing.allocator, std.testing.io, backend.engine(), text.text(), .{
+            .served_name = "test-model",
+            .model_ids = &.{"test-model"},
+            .enable_thinking = true,
+            .use_drafts = false,
+        }, null);
+        defer srv.deinit();
+        const messages = (try json.parse(a, "[{\"role\":\"user\",\"content\":\"x\"}]")).ok;
+        const tools = (try json.parse(a, weather[",\"tools\":".len..])).ok.array;
+        var cx_tools: @import("errors.zig").Cx = .{ .a = a };
+        const ids_tools = try @import("prompt.zig").renderIds(srv, &cx_tools, messages, tools, false, null, true);
+        const dec_tools = try text.text().decode(a, ids_tools);
+        try std.testing.expect(!std.mem.endsWith(u8, dec_tools, " to=user<|message|>"));
+        var cx_none: @import("errors.zig").Cx = .{ .a = a, .template_fields = (try json.parse(a, "{\"tool_choice\":\"none\"}")).ok };
+        const ids_none = try @import("prompt.zig").renderIds(srv, &cx_none, messages, tools, false, null, true);
+        const dec_none = try text.text().decode(a, ids_none);
+        try std.testing.expect(std.mem.endsWith(u8, dec_none, " to=user<|message|>"));
+    }
+}
+
 test "recipient replies: a streamed read goes on from the last call and equals a fresh read at every length" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
