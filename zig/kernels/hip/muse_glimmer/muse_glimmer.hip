@@ -264,30 +264,30 @@ extern "C" __global__ void __launch_bounds__(kBlock) mg_rms_plain(
 }
 
 extern "C" __global__ void __launch_bounds__(kBlock) mg_post_norm_add(
-    float* res, const float* sub, const float* w,
-    int rows, int hidden, float eps) {
+    float* res, const void* sub, const float* w,
+    int rows, int hidden, float eps, int sub_kind) {
     __shared__ float smem[32];
     const int r = blockIdx.x;
     if (r >= rows) return;
     float* dst = res + static_cast<long long>(r) * hidden;
-    const float* src = sub + static_cast<long long>(r) * hidden;
+    const long long base = static_cast<long long>(r) * hidden;
     float sum = 0.0f;
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        const float v = src[i];
+        const float v = load(sub, sub_kind, base + i);
         sum += v * v;
     }
     const float inv = rsqrtf(block_reduce_sum(sum, smem) / static_cast<float>(hidden) + eps);
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        dst[i] += src[i] * inv * (1.0f + w[i]);
+        dst[i] += load(sub, sub_kind, base + i) * inv * (1.0f + w[i]);
     }
 }
 
 extern "C" __global__ void __launch_bounds__(256) mg_qk_norm_rope(
-    const float* q_in, const float* k_in, const float* v_in,
+    const void* q_in, const void* k_in, const void* v_in,
     float* q_out, uint16_t* k_cache, uint16_t* v_cache,
     uint16_t* k_stage, uint16_t* v_stage,
     int rows, int n_q, int n_kv, int d, int pos0, int total_slots,
-    float eps, float theta, int window) {
+    float eps, float theta, int window, int q_kind, int k_kind, int v_kind) {
     const int r = blockIdx.y;
     const int h = blockIdx.x;
     if (r >= rows) return;
@@ -297,12 +297,14 @@ extern "C" __global__ void __launch_bounds__(256) mg_qk_norm_rope(
     const bool is_q = (h < n_q);
     const int kh = h - n_q;
     if (!is_q && kh >= n_kv) return;
-    const float* src = is_q
-        ? q_in + (static_cast<long long>(r) * n_q + h) * d
-        : k_in + (static_cast<long long>(r) * n_kv + kh) * d;
+    const void* src = is_q ? q_in : k_in;
+    const int src_kind = is_q ? q_kind : k_kind;
+    const long long src_off = is_q
+        ? (static_cast<long long>(r) * n_q + h) * d
+        : (static_cast<long long>(r) * n_kv + kh) * d;
     __shared__ float smem[256];
     __shared__ float rsum[8];
-    const float v = src[tid];
+    const float v = load(src, src_kind, src_off + tid);
     const float sq = wave_reduce_sum(v * v);
     if ((tid & 31) == 0) rsum[tid >> 5] = sq;
     __syncthreads();
@@ -344,7 +346,7 @@ extern "C" __global__ void __launch_bounds__(256) mg_qk_norm_rope(
     }
     if (!is_q) {
         uint16_t* vdst = use_stage ? v_stage : v_cache;
-        vdst[k_row_off + tid] = float_to_bf16(v_in[(static_cast<long long>(r) * n_kv + kh) * d + tid]);
+        vdst[k_row_off + tid] = float_to_bf16(load(v_in, v_kind, (static_cast<long long>(r) * n_kv + kh) * d + tid));
     }
 }
 
@@ -553,27 +555,27 @@ extern "C" __global__ void __launch_bounds__(kAttnThreads) mg_causal_attn_reduce
 }
 
 extern "C" __global__ void __launch_bounds__(kBlock) mg_mul_sigmoid(
-    const float* att, const float* gate, uint16_t* out, long long count) {
+    const float* att, const void* gate, uint16_t* out, long long count, int gate_kind) {
     const long long i = gid();
-    if (i < count) out[i] = float_to_bf16(att[i] * sigmoid(gate[i]));
+    if (i < count) out[i] = float_to_bf16(att[i] * sigmoid(load(gate, gate_kind, i)));
 }
 
 extern "C" __global__ void __launch_bounds__(kBlock) mg_swiglu(
-    const float* gate, const float* up, uint16_t* out, long long count) {
+    const void* gate, const void* up, uint16_t* out, long long count, int gate_kind, int up_kind) {
     const long long i = gid();
-    if (i < count) out[i] = float_to_bf16(silu(gate[i]) * up[i]);
+    if (i < count) out[i] = float_to_bf16(silu(load(gate, gate_kind, i)) * load(up, up_kind, i));
 }
 
 extern "C" __global__ void __launch_bounds__(kBlock) mg_softcap_slice(
-    const float* in, float* out, int rows, int in_stride, int vocab,
-    float out_mult, float softcap) {
+    const void* in, float* out, int rows, int in_stride, int vocab,
+    float out_mult, float softcap, int in_kind) {
     const long long idx = gid();
     const long long total = static_cast<long long>(rows) * vocab;
 
     if (idx >= total) return;
     const int r = static_cast<int>(idx / vocab);
     const int c = static_cast<int>(idx - static_cast<long long>(r) * vocab);
-    float v = in[static_cast<long long>(r) * in_stride + c] * out_mult;
+    float v = load(in, in_kind, static_cast<long long>(r) * in_stride + c) * out_mult;
     if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
     out[idx] = v;
 }

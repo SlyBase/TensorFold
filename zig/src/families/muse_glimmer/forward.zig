@@ -123,10 +123,18 @@ pub fn forward(
 
         try mgl.rmsBias1(o.l, res, L.input_norm, norm_bf16, rows, h, eps, o.stream);
         const x_norm: Tensor = .{ .ptr = norm_bf16, .kind = .bf16 };
-        const q = try hip.ops.exl3.project(o, x_norm, L.q, L.q.exl3.?, rows, true);
-        const k = try hip.ops.exl3.project(o, x_norm, L.k, L.k.exl3.?, rows, true);
-        const v = try hip.ops.exl3.project(o, x_norm, L.v, L.v.exl3.?, rows, true);
-        const g = try hip.ops.exl3.project(o, x_norm, L.g, L.g.exl3.?, rows, true);
+        var qkvg: [4]Tensor = undefined;
+        const qkvg_ps = [_]hip.ops.Projection{ L.q, L.k, L.v, L.g };
+        if (!try hip.ops.exl3.projectGroup(o, x_norm, &qkvg_ps, rows, &qkvg)) {
+            qkvg[0] = try hip.ops.exl3.project(o, x_norm, L.q, L.q.exl3.?, rows, false);
+            qkvg[1] = try hip.ops.exl3.project(o, x_norm, L.k, L.k.exl3.?, rows, false);
+            qkvg[2] = try hip.ops.exl3.project(o, x_norm, L.v, L.v.exl3.?, rows, false);
+            qkvg[3] = try hip.ops.exl3.project(o, x_norm, L.g, L.g.exl3.?, rows, false);
+        }
+        const q = qkvg[0];
+        const k = qkvg[1];
+        const v = qkvg[2];
+        const g = qkvg[3];
 
         const kc = kv.layerPtr(kv.k, i);
         const vc = kv.layerPtr(kv.v, i);
@@ -135,7 +143,7 @@ pub fn forward(
         const needs_stage = win > 0 and rows > 1 and pos0 + rows > lslots;
         const k_stage: u64 = if (needs_stage) try o.arena.take(rows * kv_dim * 2) else 0;
         const v_stage: u64 = if (needs_stage) try o.arena.take(rows * kv_dim * 2) else 0;
-        try mgl.qkNormRope(o.l, q.ptr, k.ptr, v.ptr, q_rot, kc, vc, k_stage, v_stage, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, eps, cfg.ropeTheta(i), win, o.stream);
+        try mgl.qkNormRope(o.l, q.ptr, @backingInt(q.kind), k.ptr, @backingInt(k.kind), v.ptr, @backingInt(v.kind), q_rot, kc, vc, k_stage, v_stage, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, eps, cfg.ropeTheta(i), win, o.stream);
 
         const max_klen = if (win > 0) @min(pos0 + rows, win + 1) else (pos0 + rows);
         const splits = mgl.attnSplits(rows, cfg.heads, max_klen);
@@ -145,26 +153,32 @@ pub fn forward(
         if (needs_stage) {
             try mgl.kvCommit(o.l, k_stage, v_stage, kc, vc, rows, cfg.kv_heads, cfg.head_dim, pos0, lslots, win, o.stream);
         }
-        try mgl.mulSigmoid(o.l, att_f32, g.ptr, gate_bf16, rows * q_dim, o.stream);
+        try mgl.mulSigmoid(o.l, att_f32, g.ptr, @backingInt(g.kind), gate_bf16, rows * q_dim, o.stream);
 
         const o_in: Tensor = .{ .ptr = gate_bf16, .kind = .bf16 };
-        const attn_out = try hip.ops.exl3.project(o, o_in, L.o, L.o.exl3.?, rows, true);
-        try mgl.postNormAdd(o.l, res, attn_out.ptr, L.post_attn_norm, rows, h, post_eps, o.stream);
+        const attn_out = try hip.ops.exl3.project(o, o_in, L.o, L.o.exl3.?, rows, false);
+        try mgl.postNormAdd(o.l, res, attn_out.ptr, @backingInt(attn_out.kind), L.post_attn_norm, rows, h, post_eps, o.stream);
 
         try mgl.rmsBias1(o.l, res, L.pre_ffn_norm, norm_bf16, rows, h, eps, o.stream);
         const ffn_in: Tensor = .{ .ptr = norm_bf16, .kind = .bf16 };
-        const mg = try hip.ops.exl3.project(o, ffn_in, L.mlp_gate, L.mlp_gate.exl3.?, rows, true);
-        const mu = try hip.ops.exl3.project(o, ffn_in, L.mlp_up, L.mlp_up.exl3.?, rows, true);
-        try mgl.swiglu(o.l, mg.ptr, mu.ptr, mlp_bf16, rows * inter, o.stream);
-        const md = try hip.ops.exl3.project(o, .{ .ptr = mlp_bf16, .kind = .bf16 }, L.mlp_down, L.mlp_down.exl3.?, rows, true);
-        try mgl.postNormAdd(o.l, res, md.ptr, L.post_ffn_norm, rows, h, post_eps, o.stream);
+        var gu: [2]Tensor = undefined;
+        const gu_ps = [_]hip.ops.Projection{ L.mlp_gate, L.mlp_up };
+        if (!try hip.ops.exl3.projectGroup(o, ffn_in, &gu_ps, rows, &gu)) {
+            gu[0] = try hip.ops.exl3.project(o, ffn_in, L.mlp_gate, L.mlp_gate.exl3.?, rows, false);
+            gu[1] = try hip.ops.exl3.project(o, ffn_in, L.mlp_up, L.mlp_up.exl3.?, rows, false);
+        }
+        const mg = gu[0];
+        const mu = gu[1];
+        try mgl.swiglu(o.l, mg.ptr, @backingInt(mg.kind), mu.ptr, @backingInt(mu.kind), mlp_bf16, rows * inter, o.stream);
+        const md = try hip.ops.exl3.project(o, .{ .ptr = mlp_bf16, .kind = .bf16 }, L.mlp_down, L.mlp_down.exl3.?, rows, false);
+        try mgl.postNormAdd(o.l, res, md.ptr, @backingInt(md.kind), L.post_ffn_norm, rows, h, post_eps, o.stream);
     }
 
     const head_rows: usize = if (last_only) 1 else rows;
     const res_head = if (last_only) res + (rows - 1) * h * 4 else res;
     try mgl.rmsPlain(o.l, res_head, w.final_norm, norm_bf16, head_rows, h, eps, o.stream);
-    const raw_logits = try hip.ops.exl3.project(o, .{ .ptr = norm_bf16, .kind = .bf16 }, w.lm_head, w.lm_head.exl3.?, head_rows, true);
-    try mgl.softcapSlice(o.l, raw_logits.ptr, logits_out, head_rows, w.lm_head.n, cfg.vocab, @floatCast(cfg.out_mult), @floatCast(cfg.softcap), o.stream);
+    const raw_logits = try hip.ops.exl3.project(o, .{ .ptr = norm_bf16, .kind = .bf16 }, w.lm_head, w.lm_head.exl3.?, head_rows, false);
+    try mgl.softcapSlice(o.l, raw_logits.ptr, @backingInt(raw_logits.kind), logits_out, head_rows, w.lm_head.n, cfg.vocab, @floatCast(cfg.out_mult), @floatCast(cfg.softcap), o.stream);
 }
 
 test "kvBytes matches Muse-Glimmer-1.5-30B 39xsliding(2048)+13xfull math" {

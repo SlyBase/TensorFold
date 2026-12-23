@@ -87,19 +87,22 @@ pub fn rmsPlain(l: *const Launcher, x: u64, w: u64, y: u64, rows: usize, hidden:
     try l.go(l.muse_glimmer.rms_plain, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
-pub fn postNormAdd(l: *const Launcher, res: u64, sub: u64, w: u64, rows: usize, hidden: usize, eps: f32, s: S) Error!void {
+pub fn postNormAdd(l: *const Launcher, res: u64, sub: u64, sub_kind: c_int, w: u64, rows: usize, hidden: usize, eps: f32, s: S) Error!void {
     if (rows == 0 or hidden == 0) return invalid("mg_post_norm_add");
     var a: Args = .{};
     try a.add(res); try a.add(sub); try a.add(w);
-    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(hidden))); try a.add(eps);
+    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(hidden))); try a.add(eps); try a.add(sub_kind);
     try l.go(l.muse_glimmer.post_norm_add, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
 pub fn qkNormRope(
     l: *const Launcher,
     q_in: u64,
+    q_kind: c_int,
     k_in: u64,
+    k_kind: c_int,
     v_in: u64,
+    v_kind: c_int,
     q_out: u64,
     k_cache: u64,
     v_cache: u64,
@@ -125,6 +128,7 @@ pub fn qkNormRope(
     try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_q))); try a.add(@as(c_int, @intCast(n_kv)));
     try a.add(@as(c_int, @intCast(d))); try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots)));
     try a.add(eps); try a.add(theta); try a.add(@as(c_int, @intCast(window)));
+    try a.add(q_kind); try a.add(k_kind); try a.add(v_kind);
     try l.go(l.muse_glimmer.qk_norm_rope, dim(n_q + n_kv, rows, 1), dim(d, 1, 1), 0, s, &a);
 }
 
@@ -192,27 +196,27 @@ pub fn causalAttn(
     }
 }
 
-pub fn mulSigmoid(l: *const Launcher, att: u64, gate: u64, out: u64, count: usize, s: S) Error!void {
+pub fn mulSigmoid(l: *const Launcher, att: u64, gate: u64, gate_kind: c_int, out: u64, count: usize, s: S) Error!void {
     if (count == 0) return invalid("mg_mul_sigmoid");
     var a: Args = .{};
-    try a.add(att); try a.add(gate); try a.add(out); try a.add(@as(c_longlong, @intCast(count)));
+    try a.add(att); try a.add(gate); try a.add(out); try a.add(@as(c_longlong, @intCast(count))); try a.add(gate_kind);
     try l.go(l.muse_glimmer.mul_sigmoid, dim(cdiv(count, 256), 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
-pub fn swiglu(l: *const Launcher, gate: u64, up: u64, out: u64, count: usize, s: S) Error!void {
+pub fn swiglu(l: *const Launcher, gate: u64, gate_kind: c_int, up: u64, up_kind: c_int, out: u64, count: usize, s: S) Error!void {
     if (count == 0) return invalid("mg_swiglu");
     var a: Args = .{};
-    try a.add(gate); try a.add(up); try a.add(out); try a.add(@as(c_longlong, @intCast(count)));
+    try a.add(gate); try a.add(up); try a.add(out); try a.add(@as(c_longlong, @intCast(count))); try a.add(gate_kind); try a.add(up_kind);
     try l.go(l.muse_glimmer.swiglu, dim(cdiv(count, 256), 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
-pub fn softcapSlice(l: *const Launcher, in_ptr: u64, out_ptr: u64, rows: usize, in_stride: usize, vocab: usize, out_mult: f32, softcap: f32, s: S) Error!void {
+pub fn softcapSlice(l: *const Launcher, in_ptr: u64, in_kind: c_int, out_ptr: u64, rows: usize, in_stride: usize, vocab: usize, out_mult: f32, softcap: f32, s: S) Error!void {
     if (rows == 0 or vocab == 0 or in_stride < vocab) return invalid("mg_softcap_slice");
     const total = rows * vocab;
     var a: Args = .{};
     try a.add(in_ptr); try a.add(out_ptr);
     try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(in_stride))); try a.add(@as(c_int, @intCast(vocab)));
-    try a.add(out_mult); try a.add(softcap);
+    try a.add(out_mult); try a.add(softcap); try a.add(in_kind);
     try l.go(l.muse_glimmer.softcap_slice, dim(cdiv(total, 256), 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
