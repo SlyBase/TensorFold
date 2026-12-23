@@ -4,6 +4,7 @@ const std = @import("std");
 const hip = @import("hip");
 const load = @import("load.zig");
 const config = @import("config.zig");
+const taps_mod = @import("taps.zig");
 const mgl = hip.launches.muse_glimmer;
 
 const Weights = load.Weights;
@@ -88,6 +89,14 @@ pub fn kvBytes(cfg: Config, slots: usize) usize {
     return computeKvLayout(cfg, slots).total_bytes_one * 2;
 }
 
+/// Optional hooks for DFlash2 tap capture and non-final prefill chunk skips.
+pub const Options = struct {
+    taps: ?*const taps_mod.TapRing = null,
+    tap_skip_rows: usize = 0,
+    kv_only_final_layer: bool = false,
+    emit_logits: bool = true,
+};
+
 /// Run one text-only forward pass for `rows` tokens at positions `[pos0, pos0 + rows)`.
 pub fn forward(
     o: Ops,
@@ -98,6 +107,20 @@ pub fn forward(
     rows: usize,
     logits_out: u64,
     last_only: bool,
+) !void {
+    return forwardOpts(o, w, kv, ids_dev, pos0, rows, logits_out, last_only, .{});
+}
+
+pub fn forwardOpts(
+    o: Ops,
+    w: *const Weights,
+    kv: *const KvCache,
+    ids_dev: u64,
+    pos0: usize,
+    rows: usize,
+    logits_out: u64,
+    last_only: bool,
+    opts: Options,
 ) !void {
     const cfg = w.cfg;
     const h = cfg.hidden;
@@ -145,6 +168,14 @@ pub fn forward(
         const v_stage: u64 = if (needs_stage) try o.arena.take(rows * kv_dim * 2) else 0;
         try mgl.qkNormRope(o.l, q.ptr, @backingInt(q.kind), k.ptr, @backingInt(k.kind), v.ptr, @backingInt(v.kind), q_rot, kc, vc, k_stage, v_stage, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, eps, cfg.ropeTheta(i), win, o.stream);
 
+        // PR #11120: on non-final single-slot prefill chunks, break after layer 51 writes K/V (unless tapped).
+        if (opts.kv_only_final_layer and i + 1 == cfg.layers and (opts.taps == null or opts.taps.?.slotOf(i) == null)) {
+            if (needs_stage) {
+                try mgl.kvCommit(o.l, k_stage, v_stage, kc, vc, rows, cfg.kv_heads, cfg.head_dim, pos0, lslots, win, o.stream);
+            }
+            break;
+        }
+
         const max_klen = if (win > 0) @min(pos0 + rows, win + 1) else (pos0 + rows);
         const splits = mgl.attnSplits(rows, cfg.heads, max_klen);
         const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * 2) else 0;
@@ -172,8 +203,18 @@ pub fn forward(
         try mgl.swiglu(o.l, mg.ptr, @backingInt(mg.kind), mu.ptr, @backingInt(mu.kind), mlp_bf16, rows * inter, o.stream);
         const md = try hip.ops.exl3.project(o, .{ .ptr = mlp_bf16, .kind = .bf16 }, L.mlp_down, L.mlp_down.exl3.?, rows, false);
         try mgl.postNormAdd(o.l, res, md.ptr, @backingInt(md.kind), L.post_ffn_norm, rows, h, post_eps, o.stream);
+        if (opts.taps) |tr| {
+            if (tr.slotOf(i)) |slot| {
+                if (opts.tap_skip_rows < rows) {
+                    const keep_rows = rows - opts.tap_skip_rows;
+                    const res_src = res + opts.tap_skip_rows * h * 4;
+                    try mgl.tapRingRow(o.l, res_src, tr.base(), keep_rows, h, tr.n_taps, slot, pos0 + opts.tap_skip_rows, tr.rows, o.stream);
+                }
+            }
+        }
     }
 
+    if (!opts.emit_logits) return;
     const head_rows: usize = if (last_only) 1 else rows;
     const res_head = if (last_only) res + (rows - 1) * h * 4 else res;
     try mgl.rmsPlain(o.l, res_head, w.final_norm, norm_bf16, head_rows, h, eps, o.stream);

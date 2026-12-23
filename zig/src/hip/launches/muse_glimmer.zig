@@ -30,6 +30,7 @@ pub const Fns = struct {
     argmax: Function,
     argmax_part: Function,
     argmax_join: Function,
+    tap_ring_row: Function,
 
     pub fn load(m: Module) Error!Fns {
         return .{
@@ -47,6 +48,7 @@ pub const Fns = struct {
             .argmax = try m.function("mg_argmax"),
             .argmax_part = try m.function("mg_argmax_part"),
             .argmax_join = try m.function("mg_argmax_join"),
+            .tap_ring_row = try m.function("mg_tap_ring_row"),
         };
     }
 };
@@ -251,4 +253,26 @@ pub fn argmaxParts(
     try b.add(part_v); try b.add(part_i); try b.add(out);
     try b.add(@as(c_int, @intCast(rows))); try b.add(@as(c_int, @intCast(used_parts))); try b.add(@as(c_int, @intCast(vocab)));
     try l.go(l.muse_glimmer.argmax_join, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &b);
+}
+
+pub fn tapRingRow(
+    l: *const Launcher,
+    res: u64,
+    ring: u64,
+    rows: usize,
+    hidden: usize,
+    n_taps: usize,
+    slot: usize,
+    pos0: usize,
+    ring_rows: usize,
+    s: S,
+) Error!void {
+    if (rows == 0) return;
+    if (hidden == 0 or n_taps == 0 or slot >= n_taps or ring_rows == 0) return invalid("mg_tap_ring_row");
+    var a: Args = .{};
+    try a.add(res); try a.add(ring);
+    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(hidden)));
+    try a.add(@as(c_int, @intCast(n_taps))); try a.add(@as(c_int, @intCast(slot)));
+    try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(ring_rows)));
+    try l.go(l.muse_glimmer.tap_ring_row, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
 }

@@ -3,12 +3,16 @@
 pub const config = @import("config.zig");
 pub const load = @import("load.zig");
 pub const forward = @import("forward.zig");
+pub const prefill_plan = @import("prefill_plan.zig");
+pub const taps = @import("taps.zig");
 pub const native = @import("native.zig");
 
 test {
     _ = config;
     _ = load;
     _ = forward;
+    _ = prefill_plan;
+    _ = taps;
     _ = native;
     _ = @import("config_test.zig");
 }

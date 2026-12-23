@@ -660,3 +660,16 @@ extern "C" __global__ void __launch_bounds__(kBlock) mg_argmax_join(
     block_argmax_reduce(have, best_v, best_i, vocab, sv, si, out_v, out_i);
     if (threadIdx.x == 0) out[r] = out_i;
 }
+
+extern "C" __global__ void __launch_bounds__(kBlock) mg_tap_ring_row(
+    const float* res, uint16_t* ring,
+    int rows, int hidden, int n_taps, int slot, int pos0, int ring_rows) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int ring_row = (pos0 + r) % ring_rows;
+    const float* src = res + static_cast<long long>(r) * hidden;
+    uint16_t* dst = ring + (static_cast<long long>(ring_row) * n_taps + slot) * hidden;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        dst[i] = float_to_bf16(src[i]);
+    }
+}
