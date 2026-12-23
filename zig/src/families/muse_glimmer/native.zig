@@ -295,7 +295,7 @@ const Engine = struct {
                 .ih_view = ih.view(0, ids.len * 4),
                 .th_view = th.view(0, head_rows * 4),
             }, Ctx.body);
-            try e.stream.synchronize();
+            try e.stream.synchronizeSpin();
             tg.afterRead();
             e.logits_owner = slot;
             return @intCast(th.slice(i32)[head_rows - 1]);
@@ -312,7 +312,7 @@ const Engine = struct {
         const part_v: u64 = if (parts > 1) try e.arena.of(f32, head_rows * parts) else 0;
         const part_i: u64 = if (parts > 1) try e.arena.of(i32, head_rows * parts) else 0;
         try hip.launches.muse_glimmer.argmaxParts(&e.lib, e.logits_buf.base(), part_v, part_i, e.tok_buf.base(), head_rows, e.weights.cfg.vocab, parts, e.stream.handle);
-        try e.stream.synchronize();
+        try e.stream.synchronizeSpin();
         var out_id: [1]i32 = undefined;
         try e.tok_buf.download((head_rows - 1) * 4, std.mem.sliceAsBytes(&out_id));
         if (e.target_graph) |*tg| tg.afterRead();
@@ -428,7 +428,7 @@ const Engine = struct {
             }, Ctx.body);
             e.logits_owner = null;
             if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, pos0, ids.len);
-            try e.stream.synchronize();
+            try e.stream.synchronizeSpin();
             tg.afterRead();
             const out_ids = th.slice(i32);
             for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
@@ -452,7 +452,7 @@ const Engine = struct {
         const part_v: u64 = if (parts > 1) try e.arena.of(f32, ids.len * parts) else 0;
         const part_i: u64 = if (parts > 1) try e.arena.of(i32, ids.len * parts) else 0;
         try hip.launches.muse_glimmer.argmaxParts(&e.lib, e.logits_buf.base(), part_v, part_i, e.tok_buf.base(), ids.len, e.weights.cfg.vocab, parts, e.stream.handle);
-        try e.stream.synchronize();
+        try e.stream.synchronizeSpin();
         var out_ids: [verify_tile_rows]i32 = undefined;
         try e.tok_buf.download(0, std.mem.sliceAsBytes(out_ids[0..ids.len]));
         if (e.target_graph) |*tg| tg.afterRead();
