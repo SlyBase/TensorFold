@@ -16,7 +16,7 @@ const bits_refusal = "--drafter-bits {d}: the HIP engine runs the DFlash2 drafte
 pub fn groupRefusal(a: Allocator, o: api.Open) ?[]const u8 {
     if (o.drafter == null) return null;
     if (o.tp > 1) return std.fmt.allocPrint(a, tp_refusal, .{o.tp}) catch tp_refusal;
-    if (o.drafter_bits != 4) return std.fmt.allocPrint(a, bits_refusal, .{o.drafter_bits}) catch bits_refusal;
+    if (o.drafter_bits != 4 and !(o.drafter_bits == 0 and std.mem.eql(u8, o.model_type, "muse_glimmer"))) return std.fmt.allocPrint(a, bits_refusal, .{o.drafter_bits}) catch bits_refusal;
     return null;
 }
 
@@ -151,6 +151,7 @@ test "--drafter passes the group check on one rank at 4 bits; --drafter-bits 0 i
     const bits = "--drafter-bits 0: the HIP engine runs the DFlash2 drafter at 4 bits; serve with --drafter-bits 4";
     try std.testing.expectEqualStrings(bits, groupRefusal(a, bf16) orelse "");
     try std.testing.expect(groupRefusal(a, .{ .dir = "d", .model_type = "qwen3_5", .tp = 2, .drafter_bits = 0 }) == null);
+    try std.testing.expect(groupRefusal(a, .{ .dir = "d", .model_type = "muse_glimmer", .drafter = "/models/drafter", .drafter_bits = 0 }) == null);
 }
 
 test "--drafter loads on dense qwen3_5 and flashnext; every other HIP family refuses it by name before it loads" {

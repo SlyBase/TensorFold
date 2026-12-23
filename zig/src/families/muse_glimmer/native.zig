@@ -894,12 +894,14 @@ pub fn open(
             .prior = &draft_prior,
             .causal = false,
         };
-        const d = try serve.draft.Draft.init(gpa, io, target, ddir, n_streams);
+        const drafter_bits: u8 = if (@hasField(@TypeOf(o), "drafter_bits")) o.drafter_bits else 4;
+        const d = try serve.draft.Draft.initWithBits(gpa, io, target, ddir, n_streams, drafter_bits);
         e.draft = d;
         e.draft_active = true;
         try e.priceVerifyWindows(io, d);
         e.draft_active = false;
-        std.log.info("muse_glimmer: DFlash2 holds {d:.2} ms at 1 draft, {d:.2} at {d} (streams={d}, tap ring {d:.1} MiB, draft kv {d:.1} MiB)", .{
+        std.log.info("muse_glimmer: DFlash2 bits={d} holds {d:.2} ms at 1 draft, {d:.2} at {d} (streams={d}, tap ring {d:.1} MiB, draft kv {d:.1} MiB)", .{
+            drafter_bits,
             d.hold_ms[0],
             d.hold_ms[1],
             d.c.block - 1,

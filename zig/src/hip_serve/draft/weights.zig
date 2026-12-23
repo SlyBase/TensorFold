@@ -207,10 +207,18 @@ const Loader = struct {
     up: hip.Upload,
     ck: *core.Checkpoint,
     pack_w12: bool = false,
+    bits: u8 = 4,
 
-    /// A bf16 (n, k) tensor quantized on the host and uploaded as an MLX projection.
+    /// A bf16 (n, k) tensor uploaded directly (bits=0) or quantized on the host as MLX affine-4 (bits=4).
     fn linear(l: Loader, name: []const u8, n: usize, k: usize) !Projection {
         const t = try l.ck.expect(name, .bf16, &.{ n, k });
+        if (l.bits == 0) {
+            return .{
+                .n = @intCast(n),
+                .k = @intCast(k),
+                .handle = .{ .dense = .{ .weight = (try l.up.uploader().tensor(t)).ptr, .dtype = .bf16 } },
+            };
+        }
         var q = try quantize(l.gpa, std.mem.bytesAsSlice(u16, t.bytes), n, k);
         defer q.deinit(l.gpa);
         const do_pack = l.pack_w12 and n % 16 == 0 and k % 64 == 0;
@@ -228,9 +236,23 @@ const Loader = struct {
         return (try l.up.uploader().tensor(wide)).ptr;
     }
 
-    /// Every layer's k_proj then v_proj, quantized as `linear` does, uploaded as one stacked product.
+    /// Every layer's k_proj then v_proj, uploaded as one stacked product (BF16 when bits=0, else affine-4).
     fn stackedKv(l: Loader, s: Shape) !Projection {
         const n = 2 * s.layers * s.kv_width;
+        if (l.bits == 0) {
+            const all_bf16 = try l.gpa.alloc(u16, n * s.hidden);
+            defer l.gpa.free(all_bf16);
+            var buf0: [96]u8 = undefined;
+            for (0..2 * s.layers) |j| {
+                const name = try std.fmt.bufPrint(&buf0, "layers.{d}.self_attn.{s}_proj.weight", .{ j / 2, if (j % 2 == 0) "k" else "v" });
+                const t = try l.ck.expect(name, .bf16, &.{ s.kv_width, s.hidden });
+                const src = std.mem.bytesAsSlice(u16, t.bytes);
+                @memcpy(all_bf16[j * src.len ..][0..src.len], src);
+            }
+            const bytes = std.mem.sliceAsBytes(all_bf16);
+            const ptr = (try l.up.uploader().tensor(.{ .dtype = .bf16, .rank = 2, .shape = .{ n, s.hidden, 1, 1, 1 }, .bytes = bytes })).ptr;
+            return .{ .n = @intCast(n), .k = @intCast(s.hidden), .handle = .{ .dense = .{ .weight = ptr, .dtype = .bf16 } } };
+        }
         var all: Quantized = .{ .n = n, .k = s.hidden, .words = try l.gpa.alloc(u32, n * s.hidden / 8), .scales = &.{}, .biases = &.{} };
         defer l.gpa.free(all.words);
         all.scales = try l.gpa.alloc(u16, n * s.hidden / 64);
@@ -275,29 +297,48 @@ const Loader = struct {
     }
 };
 
-/// Rows `first` .. `first + n` of an MLX projection, at its own addresses.
+/// Rows `first` .. `first + n` of an MLX or BF16 dense projection, at its own addresses.
 pub fn rowsOf(p: Projection, first: usize, n: usize) Projection {
     var v = p;
-    var m = p.handle.?.mlx;
-    m.words += first * p.k / 2;
-    m.scale += first * (p.k / 64) * 2;
-    m.bias += first * (p.k / 64) * 2;
+    switch (p.handle.?) {
+        .mlx => |m0| {
+            var m = m0;
+            m.words += first * p.k / 2;
+            m.scale += first * (p.k / 64) * 2;
+            m.bias += first * (p.k / 64) * 2;
+            v.handle = .{ .mlx = m };
+        },
+        .dense => |d0| {
+            var d = d0;
+            d.weight += first * p.k * 2;
+            v.handle = .{ .dense = d };
+        },
+        .bf16 => |b0| {
+            var b = b0;
+            b.weight += first * p.k * 2;
+            v.handle = .{ .bf16 = b };
+        },
+    }
     v.n = @intCast(n);
-    v.handle = .{ .mlx = m };
     return v;
 }
 
 /// The drafter checkpoint in `dir` (model.safetensors) on the device `d`, shaped as `s`.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape) !Weights {
-    return loadWith(gpa, io, d, dir, s, false);
+    return loadWithBits(gpa, io, d, dir, s, false, 4);
 }
 
 pub fn loadWith(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape, pack_w12: bool) !Weights {
+    return loadWithBits(gpa, io, d, dir, s, pack_w12, 4);
+}
+
+pub fn loadWithBits(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape, pack_w12: bool, bits: u8) !Weights {
+    if (bits != 0 and bits != 4) return error.UnsupportedDraftBits;
     var ck = try Checkpoint.openModel(gpa, io, dir);
     defer ck.close();
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .pack_w12 = pack_w12 };
+    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .pack_w12 = pack_w12 and bits == 4, .bits = bits };
     w.fc = try l.linear("fc.weight", s.hidden, s.taps * s.hidden);
     w.hidden_norm = try l.vector("hidden_norm.weight", &.{s.hidden});
     w.final_norm = try l.vector("norm.weight", &.{s.hidden});

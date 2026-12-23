@@ -93,6 +93,11 @@ pub const Draft = struct {
 
     /// The drafter of `dir` on the target `e`, whose taps must already be the drafter's; frames of `streams` at most.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, e: Target, dir: []const u8, streams: usize) !*Draft {
+        return initWithBits(gpa, io, e, dir, streams, 4);
+    }
+
+    pub fn initWithBits(gpa: std.mem.Allocator, io: std.Io, e: Target, dir: []const u8, streams: usize, bits: u8) !*Draft {
+        if (bits != 0 and bits != 4) return error.UnsupportedDraftBits;
         if (streams == 0 or streams > max_streams) return error.BadDraftFrame;
         if (e.split or e.act.size() != 2) return error.UnsupportedTarget;
         var c = try config.Config.read(gpa, io, dir, e.shape);
@@ -118,8 +123,8 @@ pub const Draft = struct {
         };
         var probe_arena = hip.Arena.counting();
         const probe_ops = e.ops(&probe_arena);
-        const pack_w12 = e.act == .bf16 and streams * c.block <= 64 and !probe_ops.window and !probe_ops.prefill and probe_ops.fused() and probe_ops.l.affine.wmma12 != null;
-        d.w = try weights.loadWith(gpa, io, e.driver, dir, weights.Shape.of(c), pack_w12);
+        const pack_w12 = bits == 4 and e.act == .bf16 and streams * c.block <= 64 and !probe_ops.window and !probe_ops.prefill and probe_ops.fused() and probe_ops.l.affine.wmma12 != null;
+        d.w = try weights.loadWithBits(gpa, io, e.driver, dir, weights.Shape.of(c), pack_w12, bits);
         errdefer d.w.deinit();
         const drafts = streams * (c.block - 1);
         d.logits = try gpa.alloc(f32, drafts * c.topk);
