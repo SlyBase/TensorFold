@@ -189,6 +189,46 @@ pub const cuda = [_]R{
             .{ .regs = 40, .static = 0, .bound = 256 },
         },
     },
+    .{
+        .launch = .{ .name = "muse_glimmer_kv8 tf_mg_qk_kv_fp8_wht", .image = "muse_glimmer_kv8", .symbol = "tf_mg_qk_kv_fp8_wht", .threads = 128, .min_sm = 89 },
+        .usage = .{
+            .{ .regs = 4, .static = 0, .bound = 128 },
+            .{ .regs = 4, .static = 0, .bound = 128 },
+            .{ .regs = 29, .static = 0, .bound = 128 },
+            .{ .regs = 29, .static = 0, .bound = 128 },
+            .{ .regs = 29, .static = 0, .bound = 128 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer_kv8 tf_mg_pattn_gqa_128_fp8_wht", .image = "muse_glimmer_kv8", .symbol = "tf_mg_pattn_gqa_128_fp8_wht", .threads = 256, .dynamic = 99344, .opt_in = true, .min_sm = 89 },
+        .usage = .{
+            .{ .regs = 4, .static = 0, .bound = 256 },
+            .{ .regs = 4, .static = 0, .bound = 256 },
+            .{ .regs = 236, .static = 0, .bound = 256 },
+            .{ .regs = 255, .static = 0, .bound = 256 },
+            .{ .regs = 255, .static = 0, .bound = 256 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer_kv8 tf_mg_pattn_gqa_128_fp8_wht_gate", .image = "muse_glimmer_kv8", .symbol = "tf_mg_pattn_gqa_128_fp8_wht_gate", .threads = 256, .dynamic = 99344, .opt_in = true, .min_sm = 89 },
+        .usage = .{
+            .{ .regs = 4, .static = 0, .bound = 256 },
+            .{ .regs = 4, .static = 0, .bound = 256 },
+            .{ .regs = 236, .static = 0, .bound = 256 },
+            .{ .regs = 255, .static = 0, .bound = 256 },
+            .{ .regs = 255, .static = 0, .bound = 256 },
+        },
+    },
+    .{
+        .launch = .{ .name = "muse_glimmer_kv8 tf_mg_attn_chunk_segs_fp8", .image = "muse_glimmer_kv8", .symbol = "tf_mg_attn_chunk_segs_fp8", .threads = 256, .min_sm = 89 },
+        .usage = .{
+            .{ .regs = 4, .static = 0, .bound = 256 },
+            .{ .regs = 4, .static = 0, .bound = 256 },
+            .{ .regs = 78, .static = 28928, .bound = 256 },
+            .{ .regs = 80, .static = 28928, .bound = 256 },
+            .{ .regs = 80, .static = 28928, .bound = 256 },
+        },
+    },
 };
 
 test "Muse Glimmer records: each launch fits every SM by its measured record" {

@@ -153,12 +153,13 @@ const Pass = struct {
         }
     }
 
-    fn fullAttnI8Wht(p: Pass, idx: usize, src: cuda.qk_rows.Src, gate: ?u64, gate_ld: usize) !void {
+    fn fullAttnKv8(p: Pass, idx: usize, src: cuda.qk_rows.Src, gate: ?u64, gate_ld: usize) !void {
         const x = p.m.s;
         const m = p.m;
         const pb = m.pageBytes();
         const qw = m.w.q_width;
         const pl = m.cacheI8(idx);
+        const fp8 = m.kv_fmt == .fp8_wht;
         var row0: usize = 0;
         var at: usize = 0;
         while (at < p.chains.len) : (at += kern.max_segs) {
@@ -189,19 +190,31 @@ const Pass = struct {
                 .v_hs = src.v_hs,
             };
             const qa = x.q + row0 * qw * 2;
-            try p.k.kv8.qkKv(p.s, s_grp, m.w.qk_norms, sg, qa, rows, m.w.q_heads, m.w.kv_heads, m.w.config.rms_norm_eps, !p.prompt);
+            if (fp8) {
+                try p.k.kv8.qkKvFp8(p.s, s_grp, m.w.qk_norms, sg, qa, rows, m.w.q_heads, m.w.kv_heads, m.w.config.rms_norm_eps, !p.prompt);
+            } else {
+                try p.k.kv8.qkKv(p.s, s_grp, m.w.qk_norms, sg, qa, rows, m.w.q_heads, m.w.kv_heads, m.w.config.rms_norm_eps, !p.prompt);
+            }
             const ya = (if (gate != null) x.y else x.att) + row0 * qw * 2;
             if (p.prompt) {
                 for (group, sg.row0[0..group.len]) |ch, first| {
                     const r: usize = @intCast(first);
                     const n = ch.tokens.len;
-                    if (gate) |g| {
+                    if (fp8) {
+                        if (gate) |g| {
+                            try p.k.kv8.promptGateFp8(p.s, qa + r * qw * 2, pl.kc, pl.vc, g + (row0 + r) * gate_ld * 2, gate_ld, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
+                        } else try p.k.kv8.promptFp8(p.s, qa + r * qw * 2, pl.kc, pl.vc, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
+                    } else if (gate) |g| {
                         try p.k.kv8.promptGate(p.s, qa + r * qw * 2, pl.kc, pl.vc, pl.ks, pl.vs, g + (row0 + r) * gate_ld * 2, gate_ld, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
                     } else try p.k.kv8.prompt(p.s, qa + r * qw * 2, pl.kc, pl.vc, pl.ks, pl.vs, ya + r * qw * 2, ch.p0, n, m.w.q_heads, m.w.kv_heads, m.tableOf(ch.slot), pb);
                 }
             } else {
                 if (rows > mdl.attn_po_rows) return error.BadWindow;
-                try p.k.kv8.attend(p.s, sg, qa, x.po, x.pm, x.pl, ya, rows, m.w.q_heads, m.w.kv_heads, m.chunks(), m.chunkBlocks());
+                if (fp8) {
+                    try p.k.kv8.attendFp8(p.s, sg, qa, x.po, x.pm, x.pl, ya, rows, m.w.q_heads, m.w.kv_heads, m.chunks(), m.chunkBlocks());
+                } else {
+                    try p.k.kv8.attend(p.s, sg, qa, x.po, x.pm, x.pl, ya, rows, m.w.q_heads, m.w.kv_heads, m.chunks(), m.chunkBlocks());
+                }
             }
             row0 += rows;
         }
@@ -447,8 +460,8 @@ fn forwardBody(m: *const Model, k: *const kern.Kernels, s: Stream, chains: []con
             .v_hs = c.head_dim,
         };
         const ag: ?u64 = if (prompt) at[3] else null;
-        if (!l.sliding and m.kv_fmt == .i8_wht) {
-            try p.fullAttnI8Wht(full_at, src, ag, ld[3]);
+        if (!l.sliding and m.kv_fmt != .bf16) {
+            try p.fullAttnKv8(full_at, src, ag, ld[3]);
             full_at += 1;
         } else {
             const qk_shape: cuda.qk_rows.Shape = .{

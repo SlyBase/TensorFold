@@ -17,17 +17,24 @@ pub const probe_seed: u64 = 0x6d67;
 pub fn parts(t: *const Target, at: u32, out: anytype, a: Allocator) !void {
     const row: u64 = t.m.w.kv_width * 2;
     for (0..2 * mdl.sliding_layers) |_| try out.append(a, .{ .bytes = snap.tail(at) * row });
-    if (t.m.kv_fmt == .bf16) {
-        for (0..2 * mdl.full_layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * row, .row = @intCast(row) });
-    } else {
-        const cb: u64 = t.m.w.kv_width;
-        const sb: u64 = t.m.w.kv_heads * 4;
-        for (0..mdl.full_layers) |_| {
-            try out.append(a, .{ .bytes = @as(u64, at) * cb, .row = @intCast(cb) });
-            try out.append(a, .{ .bytes = @as(u64, at) * cb, .row = @intCast(cb) });
-            try out.append(a, .{ .bytes = @as(u64, at) * sb, .row = @intCast(sb) });
-            try out.append(a, .{ .bytes = @as(u64, at) * sb, .row = @intCast(sb) });
-        }
+    switch (t.m.kv_fmt) {
+        .bf16 => {
+            for (0..2 * mdl.full_layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * row, .row = @intCast(row) });
+        },
+        .i8_wht => {
+            const cb: u64 = t.m.w.kv_width;
+            const sb: u64 = t.m.w.kv_heads * 4;
+            for (0..mdl.full_layers) |_| {
+                try out.append(a, .{ .bytes = @as(u64, at) * cb, .row = @intCast(cb) });
+                try out.append(a, .{ .bytes = @as(u64, at) * cb, .row = @intCast(cb) });
+                try out.append(a, .{ .bytes = @as(u64, at) * sb, .row = @intCast(sb) });
+                try out.append(a, .{ .bytes = @as(u64, at) * sb, .row = @intCast(sb) });
+            }
+        },
+        .fp8_wht => {
+            const cb: u64 = t.m.w.kv_width;
+            for (0..2 * mdl.full_layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * cb, .row = @intCast(cb) });
+        },
     }
     const tb = t.m.tapRowBytes();
     if (tb > 0) try out.append(a, .{ .bytes = snap.taps(at) * tb });
@@ -91,7 +98,7 @@ test "Muse Glimmer disk: the parts are snap.each's runs in its order and sum to 
     m.tap_buf = null;
     var t: Target = undefined;
     t.m = &m;
-    for ([_]kern.KvFmt{ .bf16, .i8_wht }) |fmt| {
+    for ([_]kern.KvFmt{ .bf16, .i8_wht, .fp8_wht }) |fmt| {
         m.kv_fmt = fmt;
         for ([_]u32{ 1, 511, 512, 2047, 2048, 3000, 4000 }) |at| {
             var list: std.ArrayList(Piece) = .empty;
@@ -112,5 +119,8 @@ test "Muse Glimmer disk: the parts are snap.each's runs in its order and sum to 
     const f_bf16 = facts(&t);
     m.kv_fmt = .i8_wht;
     const f_i8 = facts(&t);
+    m.kv_fmt = .fp8_wht;
+    const f_fp8 = facts(&t);
     try testing.expect(!std.mem.eql(u64, &f_bf16, &f_i8));
+    try testing.expect(!std.mem.eql(u64, &f_i8, &f_fp8));
 }

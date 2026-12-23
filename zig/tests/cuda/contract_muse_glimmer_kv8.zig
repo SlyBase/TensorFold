@@ -5,6 +5,7 @@ const core = @import("core");
 const check = @import("check.zig");
 const rig_ = @import("contract_rig.zig");
 const ref = @import("contract_muse_glimmer_kv8_ref.zig");
+const fp8_set = @import("contract_muse_glimmer_kv8_fp8.zig");
 
 const c = core.contract.spec;
 const g = core.contract.gates;
@@ -332,6 +333,7 @@ pub const Set = struct {
     qk: [2]ref.QkKvCase = undefined,
     pattn: [4]PattnI8Wht = undefined,
     dec: [2]DecodeI8Wht = undefined,
+    fp8: fp8_set.Set = .{},
     used: bool = false,
 
     pub fn add(self: *Set, gpu: check.Gpu, s: cuda.Stream, kernels: *std.ArrayList(g.Kernel)) !void {
@@ -361,11 +363,13 @@ pub const Set = struct {
             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .chunk_fn = chunk_fn, .merge_fn = merge_fn, .control = i == 1 };
             try kernels.append(gpu.gpa, x.kernel());
         }
+        try self.fp8.add(gpu, s, self.mod.?, merge_fn, kernels);
         self.used = true;
     }
 
     pub fn deinit(self: *Set) void {
         if (self.used) {
+            self.fp8.deinit();
             for (&self.qk) |*x| x.deinit();
             for (&self.pattn) |*x| x.deinit();
             for (&self.dec) |*x| x.deinit();

@@ -79,12 +79,13 @@ pub fn each(m: *const mdl.Model, slot: usize, at: usize, ctx: anytype, comptime 
         const sc_rb = m.w.kv_heads * 4;
         const cb = kern.page * kvw;
         const sb = kern.page * sc_rb;
-        const planes = [4]struct { off: usize, row: usize }{
+        const all_planes = [4]struct { off: usize, row: usize }{
             .{ .off = 0, .row = kvw },
             .{ .off = cb, .row = kvw },
             .{ .off = 2 * cb, .row = sc_rb },
             .{ .off = 2 * cb + sb, .row = sc_rb },
         };
+        const planes = if (m.kv_fmt == .fp8_wht) all_planes[0..2] else all_planes[0..4];
         for (0..mdl.full_layers) |fl| {
             for (planes) |pl| {
                 const base_off = fl * lpb + pl.off;
@@ -156,4 +157,5 @@ test "snapshot byte size matches run total" {
     try std.testing.expectEqual(@as(u64, 39 * 2 * 2047 * 512 + 13 * 2 * 2500 * 512), bytes(at));
     try std.testing.expectEqual(bytes(at) + 2064 * 66560, bytesFor(at, mdl.kv_width, c.kv_heads, .bf16, 66560));
     try std.testing.expectEqual(@as(u64, 39 * 2 * 2047 * 512 + 13 * 2500 * 528), bytesFor(at, mdl.kv_width, c.kv_heads, .i8_wht, 0));
+    try std.testing.expectEqual(@as(u64, 39 * 2 * 2047 * 512 + 13 * 2500 * 512), bytesFor(at, mdl.kv_width, c.kv_heads, .fp8_wht, 0));
 }

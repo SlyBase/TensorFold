@@ -97,6 +97,7 @@ pub const Model = struct {
         return switch (fmt) {
             .bf16 => kv_w * 2 * 2,
             .i8_wht => kv_w * 2 + kv_h * 2 * 4,
+            .fp8_wht => kv_w * 2,
         };
     }
 
@@ -377,6 +378,7 @@ pub const Model = struct {
     pub fn cacheI8(m: *const Model, a: usize) I8Planes {
         const base = m.arena + a * m.layerPageBytes();
         const cb = kern.page * m.w.kv_width;
+        if (m.kv_fmt == .fp8_wht) return .{ .kc = base, .vc = base + cb, .ks = 0, .vs = 0 };
         const sb = kern.page * m.w.kv_heads * 4;
         return .{ .kc = base, .vc = base + cb, .ks = base + 2 * cb, .vs = base + 2 * cb + sb };
     }
@@ -416,6 +418,7 @@ test "model sizes: 13 full layers (6.5 MiB bf16 / 3.35 MiB i8_wht page), 39 slid
     try std.testing.expectEqual(@as(usize, 6144), ring);
     try std.testing.expectEqual(@as(usize, 13 * 2 * 512 * 256 * 2), Model.pageBytesFor(kv_width, c.kv_heads, .bf16));
     try std.testing.expectEqual(@as(usize, 13 * 512 * 528), Model.pageBytesFor(kv_width, c.kv_heads, .i8_wht));
+    try std.testing.expectEqual(@as(usize, 13 * 512 * 512), Model.pageBytesFor(kv_width, c.kv_heads, .fp8_wht));
     try std.testing.expectEqual(@as(usize, 39 * 2 * 6144 * 256 * 2), Model.fixed_bytes);
     const inv = inverseFrequencies(c.rope_theta);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), inv[0], 1e-6);

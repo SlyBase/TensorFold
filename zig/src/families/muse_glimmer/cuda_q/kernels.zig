@@ -96,7 +96,8 @@ pub const Kernels = struct {
         k.chunk = try m[3].function("tf_nemo_attn_chunk_segs");
         k.merge = try m[3].function("tf_nemo_attn_merge_segs");
         k.embed_nvfp4 = try m[4].function("tf_mg_embed_nvfp4");
-        const cap_major = (try ctx.capability()) / 10;
+        const cap = try ctx.capability();
+        const cap_major = cap / 10;
         k.frag = cap_major == 12;
         k.lane = try cuda.qmmf.Lane.loadImage(d, cap_major, if (k.frag) cuda.kernels.qmmf_frag else cuda.kernels.qmmf);
         k.lane.pdl = true;
@@ -124,7 +125,7 @@ pub const Kernels = struct {
         errdefer if (k.w4a4) |*q| q.mod.unload();
         k.kv8 = try kv8_mod.Kv8.load(d);
         const env = @import("sys").environment;
-        k.kv_fmt = kv8_mod.selectKvFmt(try env.read(?u32, "TF_MG_CUDA_KV", null));
+        k.kv_fmt = kv8_mod.selectKvFmt(try env.read(?u32, "TF_MG_CUDA_KV", null), cap);
         const ffn = promptFfn(precision, try env.read(?u32, "TF_MG_MLP4", null), try env.read(?u32, "TF_MG_DOWN4", null));
         k.mlp4 = ffn.mlp4;
         k.down4 = ffn.down4;
