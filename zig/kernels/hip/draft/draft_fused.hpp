@@ -129,9 +129,9 @@ __device__ __forceinline__ uint32_t df_pack2(float y0, float y1) {
     }
 }
 
-// 1-launch gfx12 WMMA drafter attention (head=128, gqa=8): 8-wave cooperative Q, dynamic eff_parts, Last-Split merge.
+// 1-launch gfx12 WMMA drafter attention (head=128, gqa=4 or 8): 8-wave cooperative Q, dynamic eff_parts, Last-Split merge.
 // ROPE: Q and KB are the 16-bit q and k rows, each block norming and rotating its heads and block keys as tf_qk_rope.
-template <int kKind, bool ROPE = false>
+template <int kKind, bool ROPE = false, int kGqa = 8>
 __device__ __forceinline__ void draft_attn_wmma12_impl(const float* __restrict__ Q, const float* __restrict__ KB,
                                                        const uint16_t* __restrict__ VB, const unsigned* __restrict__ mask,
                                                        const DraftSegment* __restrict__ segments, int block_rows,
@@ -141,7 +141,8 @@ __device__ __forceinline__ void draft_attn_wmma12_impl(const float* __restrict__
                                                        void* __restrict__ OUT, const float* qn = nullptr,
                                                        const float* kn = nullptr, const int* pos = nullptr,
                                                        float theta = 0.f, float eps = 0.f) {
-    constexpr int kDim = 128, kGqa = 8, kNks = 8, kW = 8;
+    static_assert(kGqa == 4 || kGqa == 8, "draft_attn_wmma12_impl supports kGqa 4 or 8");
+    constexpr int kDim = 128, kNks = 8, kW = 8;
     constexpr float kGrow = 14.0f;
 
     const int tid = threadIdx.x;
@@ -186,8 +187,10 @@ __device__ __forceinline__ void draft_attn_wmma12_impl(const float* __restrict__
 
     // 0. ROPE: wave w's q head and block keys w, w + 8, .. normed and rotated into fp32 rows in LDS.
     if constexpr (ROPE) {
-        df_norm_rope_128(Q, kKind, (static_cast<long long>(m) * heads + kvh * kGqa + wave) * kDim, qn, eps, pos[m],
-                         theta, sm.s.rq[wave], nullptr, 0);
+        if (wave < kGqa) {
+            df_norm_rope_128(Q, kKind, (static_cast<long long>(m) * heads + kvh * kGqa + wave) * kDim, qn, eps, pos[m],
+                             theta, sm.s.rq[wave], nullptr, 0);
+        }
         for (int r = wave; r < block_rows; r += kW) {
             const int row = stream * block_rows + r;
             df_norm_rope_128(KB, kKind, (static_cast<long long>(row) * kv_heads + kvh) * kDim, kn, eps, pos[row], theta,
@@ -341,19 +344,23 @@ __device__ __forceinline__ void draft_attn_wmma12_impl(const float* __restrict__
     __syncthreads();
 
     const int hl = wave;
+    const bool head_active = (hl < kGqa);
     float top = -INFINITY;
-    float mw[kW], lw[kW];
+    float ww[kW];
+    float lsum = 0.f;
+    if (head_active) {
+        float mw[kW], lw[kW];
 #pragma unroll
-    for (int w = 0; w < kW; ++w) {
-        mw[w] = sm_m[w][hl];
-        lw[w] = sm_l[w][hl];
-        if (lw[w] > 0.f) top = fmaxf(top, mw[w]);
-    }
-    float ww[kW], lsum = 0.f;
+        for (int w = 0; w < kW; ++w) {
+            mw[w] = sm_m[w][hl];
+            lw[w] = sm_l[w][hl];
+            if (lw[w] > 0.f) top = fmaxf(top, mw[w]);
+        }
 #pragma unroll
-    for (int w = 0; w < kW; ++w) {
-        ww[w] = (lw[w] > 0.f) ? df_ex2(mw[w] - top) : 0.f;
-        lsum += lw[w] * ww[w];
+        for (int w = 0; w < kW; ++w) {
+            ww[w] = (lw[w] > 0.f) ? df_ex2(mw[w] - top) : 0.f;
+            lsum += lw[w] * ww[w];
+        }
     }
 
     if (c < kGqa) {
@@ -363,32 +370,33 @@ __device__ __forceinline__ void draft_attn_wmma12_impl(const float* __restrict__
     __syncthreads();
 
     const int dbase = lane * 4;
-    float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll 1
-    for (int w = 0; w < kW; ++w) {
-        const float4 v = *reinterpret_cast<const float4*>(&sm.o[w][hl][dbase]);
-        sum.x += v.x * ww[w];
-        sum.y += v.y * ww[w];
-        sum.z += v.z * ww[w];
-        sum.w += v.w * ww[w];
-    }
-
     const long long row_head = static_cast<long long>(m) * heads + kvh * kGqa + hl;
     uint16_t* out16 = static_cast<uint16_t*>(OUT);
-    if (eff_parts == 1) {
-        const float inv_l = (lsum > 0.f) ? (1.f / lsum) : 0.f;
-        const uint32_t o0 = df_pack2<kKind>(sum.x * inv_l, sum.y * inv_l);
-        const uint32_t o1 = df_pack2<kKind>(sum.z * inv_l, sum.w * inv_l);
-        *reinterpret_cast<uint2*>(out16 + row_head * kDim + dbase) = make_uint2(o0, o1);
-        return;
+    if (head_active) {
+        float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll 1
+        for (int w = 0; w < kW; ++w) {
+            const float4 v = *reinterpret_cast<const float4*>(&sm.o[w][hl][dbase]);
+            sum.x += v.x * ww[w];
+            sum.y += v.y * ww[w];
+            sum.z += v.z * ww[w];
+            sum.w += v.w * ww[w];
+        }
+        if (eff_parts == 1) {
+            const float inv_l = (lsum > 0.f) ? (1.f / lsum) : 0.f;
+            const uint32_t o0 = df_pack2<kKind>(sum.x * inv_l, sum.y * inv_l);
+            const uint32_t o1 = df_pack2<kKind>(sum.z * inv_l, sum.w * inv_l);
+            *reinterpret_cast<uint2*>(out16 + row_head * kDim + dbase) = make_uint2(o0, o1);
+        } else {
+            const long long pslot = row_head * kChunks + part;
+            if (lane == 0) {
+                PM[pslot] = (lsum > 0.f) ? top : -INFINITY;
+                PL[pslot] = lsum;
+            }
+            *reinterpret_cast<float4*>(PO + pslot * kDim + dbase) = sum;
+        }
     }
-
-    const long long pslot = row_head * kChunks + part;
-    if (lane == 0) {
-        PM[pslot] = (lsum > 0.f) ? top : -INFINITY;
-        PL[pslot] = lsum;
-    }
-    *reinterpret_cast<float4*>(PO + pslot * kDim + dbase) = sum;
+    if (eff_parts == 1) return;
 
     __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     __syncthreads();
@@ -400,7 +408,7 @@ __device__ __forceinline__ void draft_attn_wmma12_impl(const float* __restrict__
         if (is_last_s) __scoped_atomic_store_n(&flags[fidx], 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
     }
     __syncthreads();
-    if (!is_last_s) return;
+    if (!is_last_s || !head_active) return;
     __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
 
     const long long base = row_head * kChunks;

@@ -49,4 +49,50 @@ tf_draft_attn_wmma12_rope_bf16(const void* Q, const void* K, const uint16_t* VB,
 #endif
 }
 
+__global__ void __launch_bounds__(256)
+tf_draft_attn_wmma12_gqa4_f16(const float* Q, const float* KB, const uint16_t* VB, const unsigned* mask,
+                              const DraftSegment* segments, int block_rows, int heads, int kv_heads, int W, int window,
+                              int layer, int parts, float* PM, float* PL, float* PO, unsigned int* flags, void* OUT) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12_generic__)
+    draft_attn_wmma12_impl<1, false, 4>(Q, KB, VB, mask, segments, block_rows, heads, kv_heads, W, window, layer, parts,
+                                        PM, PL, PO, flags, OUT);
+#else
+    (void)Q; (void)KB; (void)VB; (void)mask; (void)segments; (void)block_rows; (void)heads; (void)kv_heads;
+    (void)W; (void)window; (void)layer; (void)parts; (void)PM; (void)PL; (void)PO; (void)flags; (void)OUT;
+    __builtin_trap();
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+tf_draft_attn_wmma12_gqa4_bf16(const float* Q, const float* KB, const uint16_t* VB, const unsigned* mask,
+                               const DraftSegment* segments, int block_rows, int heads, int kv_heads, int W, int window,
+                               int layer, int parts, float* PM, float* PL, float* PO, unsigned int* flags, void* OUT) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12_generic__)
+    draft_attn_wmma12_impl<2, false, 4>(Q, KB, VB, mask, segments, block_rows, heads, kv_heads, W, window, layer, parts,
+                                        PM, PL, PO, flags, OUT);
+#else
+    (void)Q; (void)KB; (void)VB; (void)mask; (void)segments; (void)block_rows; (void)heads; (void)kv_heads;
+    (void)W; (void)window; (void)layer; (void)parts; (void)PM; (void)PL; (void)PO; (void)flags; (void)OUT;
+    __builtin_trap();
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+tf_draft_attn_wmma12_rope_gqa4_bf16(const void* Q, const void* K, const uint16_t* VB, const unsigned* mask,
+                                    const DraftSegment* segments, int block_rows, int heads, int kv_heads, int W,
+                                    int window, int layer, int parts, float* PM, float* PL, float* PO,
+                                    unsigned int* flags, void* OUT, const float* qn, const float* kn, const int* pos,
+                                    float theta, float eps) {
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx12_generic__)
+    draft_attn_wmma12_impl<2, true, 4>(static_cast<const float*>(Q), static_cast<const float*>(K), VB, mask, segments,
+                                       block_rows, heads, kv_heads, W, window, layer, parts, PM, PL, PO, flags, OUT,
+                                       qn, kn, pos, theta, eps);
+#else
+    (void)Q; (void)K; (void)VB; (void)mask; (void)segments; (void)block_rows; (void)heads; (void)kv_heads;
+    (void)W; (void)window; (void)layer; (void)parts; (void)PM; (void)PL; (void)PO; (void)flags; (void)OUT;
+    (void)qn; (void)kn; (void)pos; (void)theta; (void)eps;
+    __builtin_trap();
+#endif
+}
+
 }  // extern "C"

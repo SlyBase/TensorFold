@@ -22,10 +22,27 @@ pub const chunks = 9;
 pub const q_tile = 16;
 /// Max hidden width supported by `tf_draft_dyn_conv_rms` (LDS row buffer).
 pub const dyn_conv_rms_max_d = 2048;
-/// Query heads per KV head handled by the fused WMMA12 kernel (draft_fused.hpp kGqa=8); other GQA ratios take the scalar path.
+/// Query heads per KV head handled by the fused WMMA12 kernels (draft_fused.hpp kGqa=4 or 8).
 pub const wmma_gqa = 8;
-/// Back-compat alias for the fused WMMA12 GQA guard.
+/// Back-compat alias for the Qwen4 fused WMMA12 GQA ratio.
 pub const head_group = wmma_gqa;
+
+pub const AttnKernel = enum { scalar, wmma12_gqa4, wmma12_gqa8 };
+
+pub fn wmmaGqaSupported(gqa: usize) bool {
+    return gqa == 4 or gqa == 8;
+}
+
+pub fn selectAttnKernel(at: Attention, kind: c_int, gfx12: bool, fuse: bool, flags_on: bool, aligned: bool, mask_ok: bool) AttnKernel {
+    if (!gfx12 or !fuse or (kind != 1 and kind != 2) or !flags_on or !aligned or !mask_ok) return .scalar;
+    if (at.rows * at.kv_heads > exl3.Fns.flags_cap) return .scalar;
+    const gqa = at.heads / at.kv_heads;
+    return switch (gqa) {
+        4 => .wmma12_gqa4,
+        8 => .wmma12_gqa8,
+        else => .scalar,
+    };
+}
 /// The most rows a gather takes by value, and the most block rows a mask's bits reach.
 pub const most_rows = 64;
 pub const mask_rows = 32;
@@ -91,10 +108,12 @@ pub const Fns = struct {
     qk_rope: Function,
     dyn_conv_rms: Function,
     attn_wmma12: [2]Function,
+    attn_wmma12_gqa4: [2]Function,
     gather_pass: Function,
     ring_put_pass: Function,
     absorb_kv_pass: Function,
     attn_wmma12_rope: Function,
+    attn_wmma12_rope_gqa4: Function,
 
     pub fn load(m: Module) Error!Fns {
         return .{
@@ -108,10 +127,12 @@ pub const Fns = struct {
             .qk_rope = try m.function("tf_draft_qk_rope"),
             .dyn_conv_rms = try m.function("tf_draft_dyn_conv_rms"),
             .attn_wmma12 = .{ try m.function("tf_draft_attn_wmma12_f16"), try m.function("tf_draft_attn_wmma12_bf16") },
+            .attn_wmma12_gqa4 = .{ try m.function("tf_draft_attn_wmma12_gqa4_f16"), try m.function("tf_draft_attn_wmma12_gqa4_bf16") },
             .gather_pass = try m.function("tf_draft_gather_pass"),
             .ring_put_pass = try m.function("tf_draft_ring_put_pass"),
             .absorb_kv_pass = try m.function("tf_draft_absorb_kv_pass"),
             .attn_wmma12_rope = try m.function("tf_draft_attn_wmma12_rope_bf16"),
+            .attn_wmma12_rope_gqa4 = try m.function("tf_draft_attn_wmma12_rope_gqa4_bf16"),
         };
     }
 };
@@ -333,8 +354,8 @@ pub fn dynConvRms(l: *const Launcher, x: u64, dyn: u64, base: u64, res: u64, nor
 /// qkRope then attention in one gfx12 launch over bf16 q and k rows; false, nothing launched, where it does not fit.
 pub fn attentionRope(l: *const Launcher, q: u64, k: u64, vb: u64, norms: [2]u64, pos: u64, theta: f32, eps: f32, mask: u64, segments: u64, at: Attention, p: Partials, out: u64, s: S) Error!bool {
     if (!at.check(mask != 0)) return invalid("draft attention");
-    if (!gfx12_arch or !l.fuse or at.heads / at.kv_heads != wmma_gqa or l.exl3.flags == 0 or at.block_rows > mask_rows) return false;
-    if (at.rows * at.kv_heads > exl3.Fns.flags_cap or ((q | k | vb | p.o | out) & 15) != 0) return false;
+    const pick = selectAttnKernel(at, 2, gfx12_arch, l.fuse, l.exl3.flags != 0, ((q | k | vb | p.o | out) & 15) == 0, at.block_rows <= mask_rows);
+    if (pick == .scalar) return false;
     var wa: Args = .{};
     inline for (.{ q, k, vb, mask, segments }) |v| try wa.add(v);
     inline for (.{ at.block_rows, at.heads, at.kv_heads, at.ring_rows, at.window, at.layer }) |v| try wa.add(@as(c_int, @intCast(v)));
@@ -342,7 +363,8 @@ pub fn attentionRope(l: *const Launcher, q: u64, k: u64, vb: u64, norms: [2]u64,
     inline for (.{ p.m, p.l, p.o, l.exl3.flags, out, norms[0], norms[1], pos }) |v| try wa.add(v);
     try wa.add(theta);
     try wa.add(eps);
-    try l.go(l.draft.attn_wmma12_rope, dim(at.kv_heads, at.rows, chunks), dim(256, 1, 1), 0, s, &wa);
+    const fn_h = if (pick == .wmma12_gqa4) l.draft.attn_wmma12_rope_gqa4 else l.draft.attn_wmma12_rope;
+    try l.go(fn_h, dim(at.kv_heads, at.rows, chunks), dim(256, 1, 1), 0, s, &wa);
     return true;
 }
 
@@ -353,10 +375,11 @@ pub fn attention(l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segmen
 
 pub fn attentionWith(kernel: enum { auto, scalar }, l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segments: u64, kind: c_int, at: Attention, p: Partials, out: u64, s: S) Error!void {
     if (!at.check(mask != 0)) return invalid("draft attention");
-    const row_kv = at.rows * at.kv_heads;
-    if (kernel == .auto and gfx12_arch and l.fuse and (kind == 1 or kind == 2) and at.heads / at.kv_heads == wmma_gqa and
-        l.exl3.flags != 0 and row_kv <= exl3.Fns.flags_cap and ((q | kb | vb | p.o | out) & 15) == 0)
-    {
+    const pick = if (kernel == .auto)
+        selectAttnKernel(at, kind, gfx12_arch, l.fuse, l.exl3.flags != 0, ((q | kb | vb | p.o | out) & 15) == 0, at.block_rows <= mask_rows)
+    else
+        .scalar;
+    if (pick != .scalar) {
         var wa: Args = .{};
         try wa.add(q);
         try wa.add(kb);
@@ -376,7 +399,8 @@ pub fn attentionWith(kernel: enum { auto, scalar }, l: *const Launcher, q: u64, 
         try wa.add(l.exl3.flags);
         try wa.add(out);
         const kidx: usize = if (kind == 2) 1 else 0;
-        try l.go(l.draft.attn_wmma12[kidx], dim(at.kv_heads, at.rows, chunks), dim(256, 1, 1), 0, s, &wa);
+        const fn_h = if (pick == .wmma12_gqa4) l.draft.attn_wmma12_gqa4[kidx] else l.draft.attn_wmma12[kidx];
+        try l.go(fn_h, dim(at.kv_heads, at.rows, chunks), dim(256, 1, 1), 0, s, &wa);
         return;
     }
     var a: Args = .{};
@@ -436,7 +460,7 @@ test "the mask rows refuse a block under 2 rows and a zero width" {
     try std.testing.expect(!maskRowsFits(0, 8));
 }
 
-test "attention accepts Muse gqa=4 block=16 non-causal shape while keeping WMMA guard at gqa=8" {
+test "attention dispatches Muse gqa=4 block=16 and Qwen4 gqa=8 block=8 to WMMA12" {
     const muse_at: Attention = .{
         .rows = 16,
         .block_rows = 16,
@@ -449,5 +473,37 @@ test "attention accepts Muse gqa=4 block=16 non-causal shape while keeping WMMA 
     try std.testing.expect(muse_at.check(false));
     try std.testing.expect(muse_at.check(true));
     try std.testing.expectEqual(@as(usize, 4), muse_at.heads / muse_at.kv_heads);
-    try std.testing.expect(muse_at.heads / muse_at.kv_heads != wmma_gqa);
+    try std.testing.expect(wmmaGqaSupported(4));
+    try std.testing.expect(wmmaGqaSupported(8));
+    try std.testing.expect(!wmmaGqaSupported(2));
+    try std.testing.expectEqual(AttnKernel.wmma12_gqa4, selectAttnKernel(muse_at, 2, true, true, true, true, true));
+    try std.testing.expectEqual(AttnKernel.wmma12_gqa4, selectAttnKernel(muse_at, 1, true, true, true, true, true));
+    try std.testing.expectEqual(AttnKernel.scalar, selectAttnKernel(muse_at, 0, true, true, true, true, true));
+    try std.testing.expectEqual(AttnKernel.scalar, selectAttnKernel(muse_at, 2, false, true, true, true, true));
+    try std.testing.expectEqual(AttnKernel.scalar, selectAttnKernel(muse_at, 2, true, false, true, true, true));
+    try std.testing.expectEqual(AttnKernel.scalar, selectAttnKernel(muse_at, 2, true, true, true, false, true));
+    try std.testing.expectEqual(AttnKernel.scalar, selectAttnKernel(muse_at, 2, true, true, true, true, false));
+
+    const qwen_at: Attention = .{
+        .rows = 8,
+        .block_rows = 8,
+        .heads = 32,
+        .kv_heads = 4,
+        .ring_rows = 2056,
+        .window = 2048,
+        .layer = 0,
+    };
+    try std.testing.expect(qwen_at.check(true));
+    try std.testing.expectEqual(AttnKernel.wmma12_gqa8, selectAttnKernel(qwen_at, 2, true, true, true, true, true));
+
+    const other_at: Attention = .{
+        .rows = 16,
+        .block_rows = 16,
+        .heads = 32,
+        .kv_heads = 2,
+        .ring_rows = 2064,
+        .window = 2048,
+        .layer = 0,
+    };
+    try std.testing.expectEqual(AttnKernel.scalar, selectAttnKernel(other_at, 2, true, true, true, true, true));
 }
