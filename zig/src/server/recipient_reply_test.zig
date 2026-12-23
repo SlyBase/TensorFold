@@ -356,16 +356,28 @@ test "recipient replies: a call to no offered tool stays as the model wrote it, 
     }
 }
 
-test "recipient replies: thinking off keeps self messages out of the reply and the template at its lowest effort" {
-    for ([_][]const u8{ no_thinking, ",\"reasoning_effort\":\"none\"" }) |off| {
-        const body = try std.mem.concat(std.testing.allocator, u8, &.{ ask, off, "}" });
-        defer std.testing.allocator.free(body);
-        var whole = try send(.{}, chat_reply, 4096, body);
+test "recipient replies: thinking off appends to=user<|message|> and keeps self messages out of the reply" {
+    // enable_thinking:false closes the prompt header straight into to=user<|message|>
+    {
+        const body = ask ++ no_thinking ++ "}";
+        var whole = try send(.{}, "Blue sky.<|eot|>", 4096, body);
         defer whole.deinit();
-        const streamed_body = try std.mem.concat(std.testing.allocator, u8, &.{ ask, off, ",\"stream\":true}" });
-        defer std.testing.allocator.free(streamed_body);
+        var streamed = try send(.{}, "Blue sky.<|eot|>", 1, ask ++ no_thinking ++ ",\"stream\":true}");
+        defer streamed.deinit();
+        for ([_]*const Shown{ &whole, &streamed }) |s| {
+            try std.testing.expectEqualStrings("Blue sky.", s.content.items);
+            try std.testing.expectEqualStrings("", s.reasoning.items);
+            try std.testing.expectEqualStrings("low", s.effort[0..s.effort_len]);
+        }
+    }
+    // reasoning_effort:none also sets thinking=false, closing the prompt straight into to=user<|message|>
+    {
+        const off = ",\"reasoning_effort\":\"none\"";
+        const body = ask ++ off ++ "}";
+        var whole = try send(.{}, "Blue sky.<|eot|>", 4096, body);
+        defer whole.deinit();
         for ([_]usize{ 1, 7 }) |stride| {
-            var streamed = try send(.{}, chat_reply, stride, streamed_body);
+            var streamed = try send(.{}, "Blue sky.<|eot|>", stride, ask ++ off ++ ",\"stream\":true}");
             defer streamed.deinit();
             for ([_]*const Shown{ &whole, &streamed }) |s| {
                 try std.testing.expectEqualStrings("Blue sky.", s.content.items);
@@ -428,4 +440,32 @@ test "recipient replies: a reply with no markup streams as it comes; one that ma
     var h: recipient_reply.Reading = .{ .lead = "assistant" };
     for ([_][]const u8{ " t", " to", " to=se", " <" }) |p| try std.testing.expectEqualStrings("", (try h.split(a, p, .streaming)).answer);
     try std.testing.expectEqualStrings("hi", (try h.split(a, " to=user<|message|>hi", .streaming)).answer);
+}
+
+test "recipient replies: reasoningCount counts tokens inside to=self blocks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var mt: Text = .{};
+    const t = mt.text();
+
+    const r_closed: recipient_reply.Reading = .{ .lead = "assistant" };
+    const full_toks = try mt.tokens(a, chat_reply);
+    const self_toks = try mt.tokens(a, " to=self<|message|>The sky question is simple.<|eom|>");
+    try std.testing.expectEqual(self_toks.len, try r_closed.reasoningCount(a, t, full_toks));
+
+    const r_open: recipient_reply.Reading = .{ .lead = "assistant to=self<|message|>" };
+    const open_reply = "The sky question is simple.<|eom|><|start|>assistant to=user<|message|>Blue sky.<|eot|>";
+    const open_self = try mt.tokens(a, "The sky question is simple.<|eom|>");
+    try std.testing.expectEqual(open_self.len, try r_open.reasoningCount(a, t, try mt.tokens(a, open_reply)));
+
+    const cut_toks = try mt.tokens(a, "Still thinking");
+    try std.testing.expectEqual(cut_toks.len, try r_open.reasoningCount(a, t, cut_toks));
+
+    const r_user: recipient_reply.Reading = .{ .lead = "assistant to=user<|message|>" };
+    try std.testing.expectEqual(@as(usize, 0), try r_user.reasoningCount(a, t, try mt.tokens(a, "Blue sky.<|eot|>")));
+
+    const unclosed = try mt.tokens(a, " to=self<|message|>abc<|start|>assistant to=user<|message|>ok<|eot|>");
+    const unclosed_self = try mt.tokens(a, " to=self<|message|>abc");
+    try std.testing.expectEqual(unclosed_self.len, try r_closed.reasoningCount(a, t, unclosed));
 }

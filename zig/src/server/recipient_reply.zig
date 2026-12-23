@@ -267,4 +267,68 @@ pub const Reading = struct {
         }
         return .{ .reasoning = st.reasoning.items, .answer = st.answer.items };
     }
+
+    /// Tokens belonging to `to=self` reasoning blocks (including headers and closing `<|eom|>`/`<|eot|>`).
+    pub fn reasoningCount(r: *const Reading, a: Allocator, text: anytype, tokens: []const u32) Allocator.Error!usize {
+        if (tokens.len == 0) return 0;
+        const start_id = text.tokenId(start) orelse return 0;
+        const msg_id = text.tokenId(message) orelse return 0;
+        const eom_id = text.tokenId(ends[0]);
+        const eot_id = text.tokenId(ends[1]);
+        var count: usize = 0;
+        var in_reasoning = false;
+        var first = true;
+        if (findTag(r.lead, 0, message)) |m| {
+            var header = r.lead[0..m];
+            if (std.mem.startsWith(u8, header, start)) header = header[start.len..];
+            in_reasoning = kindOf(header) == .reasoning;
+            first = false;
+        }
+        var i: usize = 0;
+        while (i < tokens.len) {
+            const t = tokens[i];
+            if (in_reasoning) {
+                if (t == start_id) {
+                    in_reasoning = false;
+                    continue;
+                }
+                count += 1;
+                i += 1;
+                if ((eom_id != null and t == eom_id.?) or (eot_id != null and t == eot_id.?)) {
+                    in_reasoning = false;
+                }
+                continue;
+            }
+            if (first or t == start_id) {
+                const hdr_start = if (t == start_id) i + 1 else i;
+                var msg_pos: ?usize = null;
+                var j = hdr_start;
+                while (j < tokens.len) : (j += 1) {
+                    const u = tokens[j];
+                    if (u == msg_id) {
+                        msg_pos = j;
+                        break;
+                    }
+                    if (u == start_id or (eom_id != null and u == eom_id.?) or (eot_id != null and u == eot_id.?)) break;
+                }
+                if (msg_pos) |mp| {
+                    var header = try text.decode(a, tokens[hdr_start..mp]);
+                    if (first) {
+                        first = false;
+                        if (t != start_id) header = try std.mem.concat(a, u8, &.{ r.lead, header });
+                    }
+                    if (std.mem.startsWith(u8, header, start)) header = header[start.len..];
+                    if (kindOf(header) == .reasoning) {
+                        in_reasoning = true;
+                        count += (mp - i) + 1;
+                    }
+                    i = mp + 1;
+                    continue;
+                }
+                first = false;
+            }
+            i += 1;
+        }
+        return count;
+    }
 };

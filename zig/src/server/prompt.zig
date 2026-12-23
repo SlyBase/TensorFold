@@ -53,6 +53,29 @@ pub fn renderStarts(srv: *Server, cx: *Cx, messages: Value, tools: []const Value
     if (!thinking and generation and std.mem.eql(u8, srv.markers.close, @import("reply_text.zig").mm_markers.close)) {
         if (srv.text.tokenId(srv.markers.close)) |close| return try std.mem.concat(cx.a, u32, &.{ ids, &.{close} });
     }
+    // Recipient-routed templates (Muse) leave generation prompts at `<|start|>assistant`;
+    // with thinking off, open `to=user<|message|>` directly to avoid hidden `to=self` tokens.
+    if (!thinking and generation and srv.recipients and ids.len > 0) {
+        if (srv.text.tokenId("<|start|>")) |start_id| if (srv.text.tokenId("<|message|>")) |msg_id| {
+            if (std.mem.lastIndexOfScalar(u32, ids, start_id)) |at| {
+                const lead = try srv.text.decode(cx.a, ids[at + 1 ..]);
+                if (std.mem.indexOf(u8, lead, "<|message|>") == null and
+                    std.mem.indexOf(u8, lead, "<|eom|>") == null and
+                    std.mem.indexOf(u8, lead, "<|eot|>") == null and
+                    std.mem.indexOf(u8, lead, "to=") == null)
+                {
+                    const to_user = srv.text.encode(cx.a, " to=user", false) catch |e| switch (e) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.Template => &[_]u32{},
+                    };
+                    if (to_user.len > 0) {
+                        ids = try std.mem.concat(cx.a, u32, &.{ ids, to_user, &.{msg_id} });
+                        closed = true;
+                    }
+                }
+            }
+        };
+    }
     if (!thinking and generation and ids.len > 0) {
         const last = try srv.text.decode(cx.a, ids[ids.len - 1 ..]);
         if (std.mem.eql(u8, @import("reply_text.zig").pyStrip(last), "<think>")) {
