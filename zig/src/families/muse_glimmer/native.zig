@@ -110,7 +110,10 @@ const Engine = struct {
         e.arena.reset();
         try fwd.forward(e.makeOps(prefill_mode), &e.weights, &e.kv, e.ids_buf.base(), pos0, ids.len, e.logits_buf.base(), last_only);
         const head_rows: usize = if (last_only) 1 else ids.len;
-        try hip.launches.muse_glimmer.argmax(&e.lib, e.logits_buf.base(), e.tok_buf.base(), head_rows, e.weights.cfg.vocab, e.stream.handle);
+        const parts = hip.launches.muse_glimmer.argmaxPartCount(e.weights.cfg.vocab);
+        const part_v: u64 = if (parts > 1) try e.arena.of(f32, head_rows * parts) else 0;
+        const part_i: u64 = if (parts > 1) try e.arena.of(i32, head_rows * parts) else 0;
+        try hip.launches.muse_glimmer.argmaxParts(&e.lib, e.logits_buf.base(), part_v, part_i, e.tok_buf.base(), head_rows, e.weights.cfg.vocab, parts, e.stream.handle);
         try e.stream.synchronize();
         var out_id: [1]i32 = undefined;
         try e.tok_buf.download((head_rows - 1) * 4, std.mem.sliceAsBytes(&out_id));

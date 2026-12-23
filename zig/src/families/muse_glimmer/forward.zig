@@ -1,4 +1,4 @@
-//! Muse-Glimmer-1.5-30B text-only MVP forward pass (EXL3 mul1/mul24 on HIP).
+//! Muse-Glimmer-1.5-30B text-only forward pass (EXL3 mul1/mul24 on HIP, ring KV for sliding layers).
 
 const std = @import("std");
 const hip = @import("hip");
@@ -12,6 +12,34 @@ const Ops = hip.ops.Ops;
 const Tensor = hip.ops.Tensor;
 const Runtime = hip.Runtime;
 
+/// KV slots allocated for a layer: full_attention gets `slots`, sliding_attention gets a `window + 1` ring buffer.
+pub fn layerSlots(cfg: Config, layer: usize, slots: usize) usize {
+    return if (cfg.full[layer]) slots else @min(slots, cfg.window + 1);
+}
+
+const KvLayout = struct {
+    layer_offsets: [config.max_layers]usize,
+    layer_slots: [config.max_layers]usize,
+    total_bytes_one: usize,
+};
+
+fn computeKvLayout(cfg: Config, slots: usize) KvLayout {
+    var lay: KvLayout = .{
+        .layer_offsets = @splat(0),
+        .layer_slots = @splat(0),
+        .total_bytes_one = 0,
+    };
+    var off: usize = 0;
+    for (0..cfg.layers) |i| {
+        const ls = layerSlots(cfg, i, slots);
+        lay.layer_offsets[i] = off;
+        lay.layer_slots[i] = ls;
+        off += cfg.kv_heads * ls * cfg.head_dim * 2;
+    }
+    lay.total_bytes_one = off;
+    return lay;
+}
+
 pub const KvCache = struct {
     k: hip.DeviceBuffer,
     v: hip.DeviceBuffer,
@@ -19,13 +47,26 @@ pub const KvCache = struct {
     layers: usize,
     kv_heads: usize,
     head_dim: usize,
+    layer_offsets: [config.max_layers]usize,
+    layer_slots: [config.max_layers]usize,
+    total_bytes_one: usize,
 
     pub fn init(r: *const Runtime, cfg: Config, slots: usize) !KvCache {
-        const bytes = cfg.layers * cfg.kv_heads * slots * cfg.head_dim * 2;
-        var k = try hip.DeviceBuffer.alloc(r, bytes);
+        const lay = computeKvLayout(cfg, slots);
+        var k = try hip.DeviceBuffer.alloc(r, lay.total_bytes_one);
         errdefer k.free();
-        const v = try hip.DeviceBuffer.alloc(r, bytes);
-        return .{ .k = k, .v = v, .slots = slots, .layers = cfg.layers, .kv_heads = cfg.kv_heads, .head_dim = cfg.head_dim };
+        const v = try hip.DeviceBuffer.alloc(r, lay.total_bytes_one);
+        return .{
+            .k = k,
+            .v = v,
+            .slots = slots,
+            .layers = cfg.layers,
+            .kv_heads = cfg.kv_heads,
+            .head_dim = cfg.head_dim,
+            .layer_offsets = lay.layer_offsets,
+            .layer_slots = lay.layer_slots,
+            .total_bytes_one = lay.total_bytes_one,
+        };
     }
 
     pub fn deinit(c: *KvCache) void {
@@ -35,13 +76,16 @@ pub const KvCache = struct {
     }
 
     pub fn layerPtr(c: *const KvCache, base: hip.DeviceBuffer, layer: usize) u64 {
-        const stride = c.kv_heads * c.slots * c.head_dim * 2;
-        return base.base() + layer * stride;
+        return base.base() + c.layer_offsets[layer];
+    }
+
+    pub fn layerSlotCount(c: *const KvCache, layer: usize) usize {
+        return c.layer_slots[layer];
     }
 };
 
 pub fn kvBytes(cfg: Config, slots: usize) usize {
-    return cfg.layers * cfg.kv_heads * slots * cfg.head_dim * 2 * 2;
+    return computeKvLayout(cfg, slots).total_bytes_one * 2;
 }
 
 /// Run one text-only forward pass for `rows` tokens at positions `[pos0, pos0 + rows)`.
@@ -59,6 +103,7 @@ pub fn forward(
     const h = cfg.hidden;
     const inter = cfg.intermediate;
     const q_dim = cfg.heads * cfg.head_dim;
+    const kv_dim = cfg.kv_heads * cfg.head_dim;
     const eps: f32 = @floatCast(cfg.eps);
     const post_eps: f32 = @floatCast(cfg.post_eps);
     const sm_scale = cfg.smScale();
@@ -85,8 +130,21 @@ pub fn forward(
 
         const kc = kv.layerPtr(kv.k, i);
         const vc = kv.layerPtr(kv.v, i);
-        try mgl.qkNormRope(o.l, q.ptr, k.ptr, v.ptr, q_rot, kc, vc, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, kv.slots, eps, cfg.ropeTheta(i), o.stream);
-        try mgl.causalAttn(o.l, q_rot, kc, vc, att_f32, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, kv.slots, sm_scale, cfg.windowPast(i), o.stream);
+        const lslots = kv.layerSlotCount(i);
+        const win = cfg.windowPast(i);
+        const needs_stage = win > 0 and rows > 1 and pos0 + rows > lslots;
+        const k_stage: u64 = if (needs_stage) try o.arena.take(rows * kv_dim * 2) else 0;
+        const v_stage: u64 = if (needs_stage) try o.arena.take(rows * kv_dim * 2) else 0;
+        try mgl.qkNormRope(o.l, q.ptr, k.ptr, v.ptr, q_rot, kc, vc, k_stage, v_stage, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, eps, cfg.ropeTheta(i), win, o.stream);
+
+        const max_klen = if (win > 0) @min(pos0 + rows, win + 1) else (pos0 + rows);
+        const splits = mgl.attnSplits(rows, cfg.heads, max_klen);
+        const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * 2) else 0;
+        const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * cfg.head_dim) else 0;
+        try mgl.causalAttn(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, part_ml, part_acc, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, splits, o.stream);
+        if (needs_stage) {
+            try mgl.kvCommit(o.l, k_stage, v_stage, kc, vc, rows, cfg.kv_heads, cfg.head_dim, pos0, lslots, win, o.stream);
+        }
         try mgl.mulSigmoid(o.l, att_f32, g.ptr, gate_bf16, rows * q_dim, o.stream);
 
         const o_in: Tensor = .{ .ptr = gate_bf16, .kind = .bf16 };
@@ -105,15 +163,11 @@ pub fn forward(
     const head_rows: usize = if (last_only) 1 else rows;
     const res_head = if (last_only) res + (rows - 1) * h * 4 else res;
     try mgl.rmsPlain(o.l, res_head, w.final_norm, norm_bf16, head_rows, h, eps, o.stream);
-    const raw_logits = try hip.ops.exl3.project(o, .{ .ptr = norm_head_ptr(norm_bf16), .kind = .bf16 }, w.lm_head, w.lm_head.exl3.?, head_rows, true);
+    const raw_logits = try hip.ops.exl3.project(o, .{ .ptr = norm_bf16, .kind = .bf16 }, w.lm_head, w.lm_head.exl3.?, head_rows, true);
     try mgl.softcapSlice(o.l, raw_logits.ptr, logits_out, head_rows, w.lm_head.n, cfg.vocab, @floatCast(cfg.out_mult), @floatCast(cfg.softcap), o.stream);
 }
 
-fn norm_head_ptr(p: u64) u64 {
-    return p;
-}
-
-test "kvBytes matches Muse-Glimmer-1.5-30B 32K math" {
+test "kvBytes matches Muse-Glimmer-1.5-30B 39xsliding(2048)+13xfull math" {
     var c: Config = .{
         .layers = 52,
         .hidden = 6656,
@@ -129,7 +183,19 @@ test "kvBytes matches Muse-Glimmer-1.5-30B 32K math" {
         .out_mult = 0.19611613513818404,
         .softcap = 20.0,
     };
-    try std.testing.expectEqual(@as(usize, 1744830464), kvBytes(c, 32768));
-    c.full[3] = true;
+    for (0..52) |i| c.full[i] = (i % 4 == 3);
+    // 13 full layers * 1024 B/tok + 39 sliding layers * 2048 * 1024 B
+    try std.testing.expectEqual(@as(usize, 13 * 32768 * 1024 + 39 * 2048 * 1024), kvBytes(c, 32768));
+    try std.testing.expectEqual(@as(usize, 1826619392), kvBytes(c, 131072)); // 1.70 GiB
+    try std.testing.expectEqual(@as(usize, 2808086528), kvBytes(c, 204800)); // 2.62 GiB
+    try std.testing.expectEqual(@as(usize, 2048), layerSlots(c, 0, 131072));
+    try std.testing.expectEqual(@as(usize, 131072), layerSlots(c, 3, 131072));
+    try std.testing.expectEqual(@as(usize, 512), layerSlots(c, 0, 512));
     try std.testing.expectEqual(@as(usize, 0), c.windowPast(3));
+    try std.testing.expectEqual(@as(usize, 2047), c.windowPast(0));
+    // Check non-overlapping layer offsets.
+    const lay = computeKvLayout(c, 131072);
+    try std.testing.expectEqual(@as(usize, 1826619392 / 2), lay.total_bytes_one);
+    try std.testing.expectEqual(@as(usize, 3 * 2048 * 512), lay.layer_offsets[3]);
+    try std.testing.expectEqual(@as(usize, 3 * 2048 * 512 + 131072 * 512), lay.layer_offsets[4]);
 }

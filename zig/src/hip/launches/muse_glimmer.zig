@@ -1,4 +1,4 @@
-//! Muse-Glimmer text-only MVP kernel launches.
+//! Muse-Glimmer text-only kernel launches (ring KV, warp-parallel Split-KV attn, multi-WG argmax).
 
 const std = @import("std");
 const Launcher = @import("../launches.zig").Launcher;
@@ -12,17 +12,24 @@ const dim = util.dim;
 const cdiv = util.cdiv;
 const invalid = util.invalid;
 
+pub const attn_warps: usize = 4;
+pub const max_attn_splits: usize = 32;
+
 pub const Fns = struct {
     embed_norm: Function,
     rms_bias1: Function,
     rms_plain: Function,
     post_norm_add: Function,
     qk_norm_rope: Function,
+    kv_commit: Function,
     causal_attn: Function,
+    causal_attn_reduce: Function,
     mul_sigmoid: Function,
     swiglu: Function,
     softcap_slice: Function,
     argmax: Function,
+    argmax_part: Function,
+    argmax_join: Function,
 
     pub fn load(m: Module) Error!Fns {
         return .{
@@ -31,14 +38,30 @@ pub const Fns = struct {
             .rms_plain = try m.function("mg_rms_plain"),
             .post_norm_add = try m.function("mg_post_norm_add"),
             .qk_norm_rope = try m.function("mg_qk_norm_rope"),
+            .kv_commit = try m.function("mg_kv_commit"),
             .causal_attn = try m.function("mg_causal_attn"),
+            .causal_attn_reduce = try m.function("mg_causal_attn_reduce"),
             .mul_sigmoid = try m.function("mg_mul_sigmoid"),
             .swiglu = try m.function("mg_swiglu"),
             .softcap_slice = try m.function("mg_softcap_slice"),
             .argmax = try m.function("mg_argmax"),
+            .argmax_part = try m.function("mg_argmax_part"),
+            .argmax_join = try m.function("mg_argmax_join"),
         };
     }
 };
+
+pub fn attnSplits(rows: usize, n_q: usize, max_klen: usize) usize {
+    const q_blocks = cdiv(n_q, attn_warps);
+    if (rows * q_blocks >= 64 or max_klen <= 256) return 1;
+    const target = cdiv(max_klen, 256);
+    return @max(1, @min(max_attn_splits, target));
+}
+
+pub fn argmaxPartCount(vocab: usize) usize {
+    if (vocab <= 4096) return 1;
+    return @min(@as(usize, 64), cdiv(vocab, 4096));
+}
 
 pub fn embedNorm(l: *const Launcher, table: u64, ids: u64, out: u64, rows: usize, hidden: usize, vocab: usize, eps: f32, s: S) Error!void {
     if (rows == 0 or hidden == 0 or vocab == 0) return invalid("mg_embed_norm");
@@ -72,27 +95,101 @@ pub fn postNormAdd(l: *const Launcher, res: u64, sub: u64, w: u64, rows: usize, 
     try l.go(l.muse_glimmer.post_norm_add, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
-pub fn qkNormRope(l: *const Launcher, q_in: u64, k_in: u64, v_in: u64, q_out: u64, k_cache: u64, v_cache: u64, rows: usize, n_q: usize, n_kv: usize, d: usize, pos0: usize, total_slots: usize, eps: f32, theta: f32, s: S) Error!void {
+pub fn qkNormRope(
+    l: *const Launcher,
+    q_in: u64,
+    k_in: u64,
+    v_in: u64,
+    q_out: u64,
+    k_cache: u64,
+    v_cache: u64,
+    k_stage: u64,
+    v_stage: u64,
+    rows: usize,
+    n_q: usize,
+    n_kv: usize,
+    d: usize,
+    pos0: usize,
+    total_slots: usize,
+    eps: f32,
+    theta: f32,
+    window: usize,
+    s: S,
+) Error!void {
     if (rows == 0 or n_q == 0 or n_kv == 0 or d == 0 or d > 256 or (d & 1) != 0) return invalid("mg_qk_norm_rope");
-    if (pos0 + rows > total_slots) return invalid("mg_qk_norm_rope slots");
+    if (total_slots == 0 or (window == 0 and pos0 + rows > total_slots)) return invalid("mg_qk_norm_rope slots");
     var a: Args = .{};
     try a.add(q_in); try a.add(k_in); try a.add(v_in);
     try a.add(q_out); try a.add(k_cache); try a.add(v_cache);
+    try a.add(k_stage); try a.add(v_stage);
     try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_q))); try a.add(@as(c_int, @intCast(n_kv)));
     try a.add(@as(c_int, @intCast(d))); try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots)));
-    try a.add(eps); try a.add(theta);
+    try a.add(eps); try a.add(theta); try a.add(@as(c_int, @intCast(window)));
     try l.go(l.muse_glimmer.qk_norm_rope, dim(n_q + n_kv, rows, 1), dim(d, 1, 1), 0, s, &a);
 }
 
-pub fn causalAttn(l: *const Launcher, q_in: u64, k_cache: u64, v_cache: u64, out: u64, rows: usize, n_q: usize, n_kv: usize, d: usize, pos0: usize, total_slots: usize, sm_scale: f32, window: usize, s: S) Error!void {
-    if (rows == 0 or n_q == 0 or n_kv == 0 or n_q % n_kv != 0 or d == 0 or d > 256) return invalid("mg_causal_attn");
-    if (pos0 + rows > total_slots) return invalid("mg_causal_attn slots");
+pub fn kvCommit(
+    l: *const Launcher,
+    k_stage: u64,
+    v_stage: u64,
+    k_cache: u64,
+    v_cache: u64,
+    rows: usize,
+    n_kv: usize,
+    d: usize,
+    pos0: usize,
+    total_slots: usize,
+    window: usize,
+    s: S,
+) Error!void {
+    if (rows == 0 or n_kv == 0 or d == 0 or d > 256 or total_slots == 0) return invalid("mg_kv_commit");
     var a: Args = .{};
-    try a.add(q_in); try a.add(k_cache); try a.add(v_cache); try a.add(out);
+    try a.add(k_stage); try a.add(v_stage); try a.add(k_cache); try a.add(v_cache);
+    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_kv))); try a.add(@as(c_int, @intCast(d)));
+    try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots))); try a.add(@as(c_int, @intCast(window)));
+    try l.go(l.muse_glimmer.kv_commit, dim(n_kv, rows, 1), dim(d, 1, 1), 0, s, &a);
+}
+
+pub fn causalAttn(
+    l: *const Launcher,
+    q_in: u64,
+    k_cache: u64,
+    v_cache: u64,
+    k_stage: u64,
+    v_stage: u64,
+    out: u64,
+    part_ml: u64,
+    part_acc: u64,
+    rows: usize,
+    n_q: usize,
+    n_kv: usize,
+    d: usize,
+    pos0: usize,
+    total_slots: usize,
+    sm_scale: f32,
+    window: usize,
+    splits: usize,
+    s: S,
+) Error!void {
+    if (rows == 0 or n_q == 0 or n_kv == 0 or n_q % n_kv != 0 or d == 0 or d > 256) return invalid("mg_causal_attn");
+    if (total_slots == 0 or splits == 0 or (window == 0 and pos0 + rows > total_slots)) return invalid("mg_causal_attn slots");
+    if (splits > 1 and (part_ml == 0 or part_acc == 0)) return invalid("mg_causal_attn splits");
+    var a: Args = .{};
+    try a.add(q_in); try a.add(k_cache); try a.add(v_cache);
+    try a.add(k_stage); try a.add(v_stage);
+    try a.add(out); try a.add(part_ml); try a.add(part_acc);
     try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_q))); try a.add(@as(c_int, @intCast(n_kv)));
     try a.add(@as(c_int, @intCast(d))); try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots)));
-    try a.add(sm_scale); try a.add(@as(c_int, @intCast(window)));
-    try l.go(l.muse_glimmer.causal_attn, dim(n_q, rows, 1), dim(d, 1, 1), 0, s, &a);
+    try a.add(sm_scale); try a.add(@as(c_int, @intCast(window))); try a.add(@as(c_int, @intCast(splits)));
+    const q_blocks = cdiv(n_q, attn_warps);
+    try l.go(l.muse_glimmer.causal_attn, dim(q_blocks, rows, splits), dim(attn_warps * 32, 1, 1), 0, s, &a);
+    if (splits > 1) {
+        var b: Args = .{};
+        try b.add(part_ml); try b.add(part_acc); try b.add(out);
+        try b.add(@as(c_int, @intCast(rows))); try b.add(@as(c_int, @intCast(n_q))); try b.add(@as(c_int, @intCast(d)));
+        try b.add(@as(c_int, @intCast(splits)));
+        try l.go(l.muse_glimmer.causal_attn_reduce, dim(q_blocks, rows, 1), dim(attn_warps * 32, 1, 1), 0, s, &b);
+    }
 }
 
 pub fn mulSigmoid(l: *const Launcher, att: u64, gate: u64, out: u64, count: usize, s: S) Error!void {
@@ -125,4 +222,29 @@ pub fn argmax(l: *const Launcher, logits: u64, out: u64, rows: usize, vocab: usi
     try a.add(logits); try a.add(out);
     try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(vocab)));
     try l.go(l.muse_glimmer.argmax, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
+pub fn argmaxParts(
+    l: *const Launcher,
+    logits: u64,
+    part_v: u64,
+    part_i: u64,
+    out: u64,
+    rows: usize,
+    vocab: usize,
+    parts: usize,
+    s: S,
+) Error!void {
+    if (rows == 0 or vocab == 0 or parts == 0) return invalid("mg_argmax_part");
+    if (parts == 1 or part_v == 0 or part_i == 0) return argmax(l, logits, out, rows, vocab, s);
+    const per = cdiv(cdiv(vocab, parts), 4) * 4;
+    const used_parts = cdiv(vocab, per);
+    var a: Args = .{};
+    try a.add(logits); try a.add(part_v); try a.add(part_i);
+    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(vocab))); try a.add(@as(c_int, @intCast(per)));
+    try l.go(l.muse_glimmer.argmax_part, dim(used_parts, rows, 1), dim(256, 1, 1), 0, s, &a);
+    var b: Args = .{};
+    try b.add(part_v); try b.add(part_i); try b.add(out);
+    try b.add(@as(c_int, @intCast(rows))); try b.add(@as(c_int, @intCast(used_parts))); try b.add(@as(c_int, @intCast(vocab)));
+    try l.go(l.muse_glimmer.argmax_join, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &b);
 }

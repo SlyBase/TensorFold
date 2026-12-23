@@ -1,31 +1,209 @@
-// Muse-Glimmer text-only MVP kernels (strict IEEE FP32 math, bf16/f32 storage).
+// Muse-Glimmer text-only kernels (strict IEEE FP32 math, bf16/f32 storage, ring KV, warp-parallel Split-KV attn).
 #include "../ops/common.hpp"
 #include <cmath>
+#include <cstdint>
 
 namespace {
 
 constexpr int kBlock = 256;
+constexpr int kAttnWarps = 4;
+constexpr int kAttnThreads = kAttnWarps * 32;
+
+__device__ __forceinline__ float wave_reduce_sum(float v) {
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) v += __shfl_xor(v, mask, 32);
+    return v;
+}
 
 __device__ __forceinline__ float block_reduce_sum(float v, float* smem) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) v += __shfl_xor(v, mask, 32);
+    v = wave_reduce_sum(v);
     if (lane == 0) smem[warp] = v;
     __syncthreads();
     float out = 0.0f;
     if (warp == 0) {
         out = (lane < (blockDim.x >> 5)) ? smem[lane] : 0.0f;
-#pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1) out += __shfl_xor(out, mask, 32);
+        out = wave_reduce_sum(out);
         if (lane == 0) smem[0] = out;
     }
     __syncthreads();
     return smem[0];
 }
 
-}  // namespace
+__device__ __forceinline__ int ring_slot(int pos, int total_slots, int window, bool pow2, int slot_mask) {
+    return (window > 0) ? (pow2 ? (pos & slot_mask) : (pos % total_slots)) : pos;
+}
 
+__device__ __forceinline__ void load_bf16x4(const uint16_t* p, float& x0, float& x1, float& x2, float& x3) {
+    const ushort4 raw = *reinterpret_cast<const ushort4*>(p);
+    x0 = bf16_to_float(raw.x);
+    x1 = bf16_to_float(raw.y);
+    x2 = bf16_to_float(raw.z);
+    x3 = bf16_to_float(raw.w);
+}
+
+__device__ __forceinline__ void argmax_pick(float v, int i, bool& have, float& best_v, int& best_i) {
+    if (!have || argmaxBetter(v, i, best_v, best_i)) {
+        best_v = v;
+        best_i = i;
+        have = true;
+    }
+}
+
+__device__ __forceinline__ void block_argmax_reduce(
+    bool have, float best_v, int best_i, int vocab, float* sv, int* si, float& out_v, int& out_i) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        const float ov = __shfl_xor(best_v, mask, 32);
+        const int oi = __shfl_xor(best_i, mask, 32);
+        const int oh = __shfl_xor(static_cast<int>(have), mask, 32);
+        if (oh && (!have || argmaxBetter(ov, oi, best_v, best_i))) {
+            best_v = ov;
+            best_i = oi;
+            have = true;
+        }
+    }
+    if (lane == 0) {
+        sv[warp] = have ? best_v : -INFINITY;
+        si[warp] = have ? best_i : vocab;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const int nwarps = blockDim.x >> 5;
+        bool wh = (lane < nwarps) && (si[lane] < vocab);
+        float wv = wh ? sv[lane] : -INFINITY;
+        int wi = wh ? si[lane] : vocab;
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            const float ov = __shfl_xor(wv, mask, 32);
+            const int oi = __shfl_xor(wi, mask, 32);
+            const int oh = __shfl_xor(static_cast<int>(wh), mask, 32);
+            if (oh && (!wh || argmaxBetter(ov, oi, wv, wi))) {
+                wv = ov;
+                wi = oi;
+                wh = true;
+            }
+        }
+        out_v = wv;
+        out_i = wi;
+    } else {
+        out_v = -INFINITY;
+        out_i = vocab;
+    }
+}
+template <int Mode>
+__device__ __forceinline__ long long kv_row_off_d128(int kp, int total_slots, int slot_mask, int pos_base) {
+    const int s = (Mode == 0) ? (kp - pos_base) : (Mode == 1 ? (kp & slot_mask) : (kp % total_slots));
+    return static_cast<long long>(s) * 128;
+}
+
+template <int Mode>
+__device__ __forceinline__ void attn_accum_d128(
+    const uint16_t* k_base, const uint16_t* v_base, int lo, int hi,
+    int total_slots, int slot_mask, int pos_base, int lane4,
+    float q0, float q1, float q2, float q3,
+    float& m, float& l, float& acc0, float& acc1, float& acc2, float& acc3) {
+    int kp = lo;
+    for (; kp + 4 <= hi; kp += 4) {
+        const long long o0 = kv_row_off_d128<Mode>(kp, total_slots, slot_mask, pos_base) + lane4;
+        const long long o1 = kv_row_off_d128<Mode>(kp + 1, total_slots, slot_mask, pos_base) + lane4;
+        const long long o2 = kv_row_off_d128<Mode>(kp + 2, total_slots, slot_mask, pos_base) + lane4;
+        const long long o3 = kv_row_off_d128<Mode>(kp + 3, total_slots, slot_mask, pos_base) + lane4;
+
+        float k0, k1, k2, k3;
+        load_bf16x4(k_base + o0, k0, k1, k2, k3);
+        float s0 = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
+        load_bf16x4(k_base + o1, k0, k1, k2, k3);
+        float s1 = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
+        load_bf16x4(k_base + o2, k0, k1, k2, k3);
+        float s2 = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
+        load_bf16x4(k_base + o3, k0, k1, k2, k3);
+        float s3 = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
+
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            s0 += __shfl_xor(s0, mask, 32);
+            s1 += __shfl_xor(s1, mask, 32);
+            s2 += __shfl_xor(s2, mask, 32);
+            s3 += __shfl_xor(s3, mask, 32);
+        }
+
+        const float m_tile = fmaxf(fmaxf(s0, s1), fmaxf(s2, s3));
+        const float m_new = fmaxf(m, m_tile);
+        const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+        const float p0 = expf(s0 - m_new);
+        const float p1 = expf(s1 - m_new);
+        const float p2 = expf(s2 - m_new);
+        const float p3 = expf(s3 - m_new);
+        l = l * alpha + ((p0 + p1) + (p2 + p3));
+
+        float v0, v1, v2, v3;
+        load_bf16x4(v_base + o0, v0, v1, v2, v3);
+        float a0 = p0 * v0, a1 = p0 * v1, a2 = p0 * v2, a3 = p0 * v3;
+        load_bf16x4(v_base + o1, v0, v1, v2, v3);
+        a0 = fmaf(p1, v0, a0); a1 = fmaf(p1, v1, a1); a2 = fmaf(p1, v2, a2); a3 = fmaf(p1, v3, a3);
+        load_bf16x4(v_base + o2, v0, v1, v2, v3);
+        a0 = fmaf(p2, v0, a0); a1 = fmaf(p2, v1, a1); a2 = fmaf(p2, v2, a2); a3 = fmaf(p2, v3, a3);
+        load_bf16x4(v_base + o3, v0, v1, v2, v3);
+        a0 = fmaf(p3, v0, a0); a1 = fmaf(p3, v1, a1); a2 = fmaf(p3, v2, a2); a3 = fmaf(p3, v3, a3);
+
+        acc0 = fmaf(acc0, alpha, a0);
+        acc1 = fmaf(acc1, alpha, a1);
+        acc2 = fmaf(acc2, alpha, a2);
+        acc3 = fmaf(acc3, alpha, a3);
+        m = m_new;
+    }
+    for (; kp < hi; ++kp) {
+        const long long off = kv_row_off_d128<Mode>(kp, total_slots, slot_mask, pos_base) + lane4;
+        float k0, k1, k2, k3;
+        load_bf16x4(k_base + off, k0, k1, k2, k3);
+        float s = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
+        s = wave_reduce_sum(s);
+        const float m_new = fmaxf(m, s);
+        const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+        const float beta = expf(s - m_new);
+        l = l * alpha + beta;
+        float v0, v1, v2, v3;
+        load_bf16x4(v_base + off, v0, v1, v2, v3);
+        acc0 = fmaf(acc0, alpha, beta * v0);
+        acc1 = fmaf(acc1, alpha, beta * v1);
+        acc2 = fmaf(acc2, alpha, beta * v2);
+        acc3 = fmaf(acc3, alpha, beta * v3);
+        m = m_new;
+    }
+}
+
+__device__ __forceinline__ void attn_accum_gen(
+    const uint16_t* k_base, const uint16_t* v_base, int lo, int hi,
+    int d, int total_slots, int window, bool pow2, int slot_mask, int pos_base, int lane,
+    const float (&qreg)[8], float& m, float& l, float (&acc)[8]) {
+    for (int kp = lo; kp < hi; ++kp) {
+        const int slot = (pos_base >= 0) ? (kp - pos_base) : ring_slot(kp, total_slots, window, pow2, slot_mask);
+        const long long row = static_cast<long long>(slot) * d;
+        float dot = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int col = lane + j * 32;
+            if (col < d) dot = fmaf(qreg[j], bf16_to_float(k_base[row + col]), dot);
+        }
+        const float s = wave_reduce_sum(dot);
+        const float m_new = fmaxf(m, s);
+        const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+        const float beta = expf(s - m_new);
+        l = l * alpha + beta;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int col = lane + j * 32;
+            if (col < d) acc[j] = fmaf(acc[j], alpha, beta * bf16_to_float(v_base[row + col]));
+        }
+        m = m_new;
+    }
+}
+
+}  // namespace
 extern "C" __global__ void __launch_bounds__(kBlock) mg_embed_norm(
     const uint16_t* table, const int32_t* ids, float* out,
     int rows, int hidden, int vocab, float eps) {
@@ -104,11 +282,12 @@ extern "C" __global__ void __launch_bounds__(kBlock) mg_post_norm_add(
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128) mg_qk_norm_rope(
+extern "C" __global__ void __launch_bounds__(256) mg_qk_norm_rope(
     const float* q_in, const float* k_in, const float* v_in,
     float* q_out, uint16_t* k_cache, uint16_t* v_cache,
+    uint16_t* k_stage, uint16_t* v_stage,
     int rows, int n_q, int n_kv, int d, int pos0, int total_slots,
-    float eps, float theta) {
+    float eps, float theta, int window) {
     const int r = blockIdx.y;
     const int h = blockIdx.x;
     if (r >= rows) return;
@@ -124,9 +303,7 @@ extern "C" __global__ void __launch_bounds__(128) mg_qk_norm_rope(
     __shared__ float smem[256];
     __shared__ float rsum[8];
     const float v = src[tid];
-    float sq = v * v;
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) sq += __shfl_xor(sq, mask, 32);
+    const float sq = wave_reduce_sum(v * v);
     if ((tid & 31) == 0) rsum[tid >> 5] = sq;
     __syncthreads();
     const int nwarps = (d + 31) >> 5;
@@ -135,65 +312,244 @@ extern "C" __global__ void __launch_bounds__(128) mg_qk_norm_rope(
     const float inv = rsqrtf(tot / static_cast<float>(d) + eps);
     smem[tid] = v * inv;
     __syncthreads();
-    float out_v = smem[tid];
-    if (theta > 0.0f) {
-        const int pair = (tid < half) ? tid : (tid - half);
-        const float freq = powf(theta, -static_cast<float>(2 * pair) / static_cast<float>(d));
-        const float angle = static_cast<float>(pos0 + r) * freq;
-        const float c = cosf(angle);
-        const float s = sinf(angle);
-        const float x0 = smem[pair];
-        const float x1 = smem[pair + half];
-        out_v = (tid < half) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+
+    const bool use_stage = (!is_q && k_stage != nullptr);
+    const bool pow2 = (total_slots & (total_slots - 1)) == 0;
+    const long long k_row_off = use_stage
+        ? (static_cast<long long>(kh) * rows + r) * d
+        : (static_cast<long long>(kh) * total_slots + ring_slot(pos0 + r, total_slots, window, pow2, total_slots - 1)) * d;
+    const long long q_row_off = (static_cast<long long>(r) * n_q + h) * d;
+
+    if (tid < half) {
+        float o0 = smem[tid];
+        float o1 = smem[tid + half];
+        if (theta > 0.0f) {
+            const float inv_freq = exp2f(static_cast<float>(-2 * tid) / static_cast<float>(d) * log2f(theta));
+            const float angle = static_cast<float>(pos0 + r) * inv_freq;
+            float s, c;
+            sincosf(angle, &s, &c);
+            const float x0 = o0;
+            const float x1 = o1;
+            o0 = fmaf(x0, c, -x1 * s);
+            o1 = fmaf(x1, c, x0 * s);
+        }
+        if (is_q) {
+            q_out[q_row_off + tid] = o0;
+            q_out[q_row_off + tid + half] = o1;
+        } else {
+            uint16_t* kdst = use_stage ? k_stage : k_cache;
+            kdst[k_row_off + tid] = float_to_bf16(o0);
+            kdst[k_row_off + tid + half] = float_to_bf16(o1);
+        }
     }
-    if (is_q) {
-        q_out[(static_cast<long long>(r) * n_q + h) * d + tid] = out_v;
-    } else {
-        const long long ci = (static_cast<long long>(kh) * total_slots + (pos0 + r)) * d + tid;
-        k_cache[ci] = float_to_bf16(out_v);
-        v_cache[ci] = float_to_bf16(v_in[(static_cast<long long>(r) * n_kv + kh) * d + tid]);
+    if (!is_q) {
+        uint16_t* vdst = use_stage ? v_stage : v_cache;
+        vdst[k_row_off + tid] = float_to_bf16(v_in[(static_cast<long long>(r) * n_kv + kh) * d + tid]);
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128) mg_causal_attn(
-    const float* q_in, const uint16_t* k_cache, const uint16_t* v_cache, float* out,
-    int rows, int n_q, int n_kv, int d, int pos0, int total_slots,
-    float sm_scale, int window) {
-    const int h = blockIdx.x;
+extern "C" __global__ void __launch_bounds__(256) mg_kv_commit(
+    const uint16_t* k_stage, const uint16_t* v_stage,
+    uint16_t* k_cache, uint16_t* v_cache,
+    int rows, int n_kv, int d, int pos0, int total_slots, int window) {
+    const int kh = blockIdx.x;
     const int r = blockIdx.y;
     const int tid = threadIdx.x;
-    if (h >= n_q || r >= rows || tid >= d) return;
+    if (kh >= n_kv || r >= rows || tid >= d) return;
+    const bool pow2 = (total_slots & (total_slots - 1)) == 0;
+    const int slot = ring_slot(pos0 + r, total_slots, window, pow2, total_slots - 1);
+    const long long s_off = (static_cast<long long>(kh) * rows + r) * d + tid;
+    const long long c_off = (static_cast<long long>(kh) * total_slots + slot) * d + tid;
+    k_cache[c_off] = k_stage[s_off];
+    v_cache[c_off] = v_stage[s_off];
+}
+extern "C" __global__ void __launch_bounds__(kAttnThreads) mg_causal_attn(
+    const float* q_in, const uint16_t* k_cache, const uint16_t* v_cache,
+    const uint16_t* k_stage, const uint16_t* v_stage,
+    float* out, float* part_ml, float* part_acc,
+    int rows, int n_q, int n_kv, int d, int pos0, int total_slots,
+    float sm_scale, int window, int num_splits) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h = static_cast<int>(blockIdx.x) * kAttnWarps + warp;
+    const int r = static_cast<int>(blockIdx.y);
+    const int sp = static_cast<int>(blockIdx.z);
+    if (h >= n_q || r >= rows || sp >= num_splits) return;
+
     const int gqa = n_q / n_kv;
     const int kh = h / gqa;
     const int q_pos = pos0 + r;
     const int k_start = (window > 0 && q_pos > window) ? (q_pos - window) : 0;
     const int k_end = q_pos + 1;
-    const float qv = q_in[(static_cast<long long>(r) * n_q + h) * d + tid] * sm_scale;
+    const int total_k = k_end - k_start;
+    const int chunk = (total_k + num_splits - 1) / num_splits;
+    const int k_lo = k_start + sp * chunk;
+    const int k_hi = (k_lo + chunk < k_end) ? (k_lo + chunk) : k_end;
+
+    const float* q_row = q_in + (static_cast<long long>(r) * n_q + h) * d;
+    float* o_row = out + (static_cast<long long>(r) * n_q + h) * d;
+    const long long part_idx = (static_cast<long long>(sp) * rows + r) * n_q + h;
+
+    if (k_lo >= k_hi) {
+        if (num_splits > 1) {
+            if (lane == 0) {
+                part_ml[part_idx * 2] = -INFINITY;
+                part_ml[part_idx * 2 + 1] = 0.0f;
+            }
+            float* a_row = part_acc + part_idx * d;
+            for (int col = lane; col < d; col += 32) a_row[col] = 0.0f;
+        } else {
+            for (int col = lane; col < d; col += 32) o_row[col] = 0.0f;
+        }
+        return;
+    }
+
     const uint16_t* k_base = k_cache + static_cast<long long>(kh) * total_slots * d;
     const uint16_t* v_base = v_cache + static_cast<long long>(kh) * total_slots * d;
-    __shared__ float rsum[8];
-    const int nwarps = (d + 31) >> 5;
-    float m = -INFINITY;
-    float l = 0.0f;
-    float acc = 0.0f;
-    for (int kp = k_start; kp < k_end; ++kp) {
-        const long long off = static_cast<long long>(kp) * d + tid;
-        float dot = qv * bf16_to_float(k_base[off]);
-#pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1) dot += __shfl_xor(dot, mask, 32);
-        if ((tid & 31) == 0) rsum[tid >> 5] = dot;
-        __syncthreads();
-        float s = 0.0f;
-        for (int w = 0; w < nwarps; ++w) s += rsum[w];
-        const float m_new = fmaxf(m, s);
-        const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
-        const float beta = expf(s - m_new);
-        l = l * alpha + beta;
-        acc = acc * alpha + beta * bf16_to_float(v_base[off]);
-        m = m_new;
-        __syncthreads();
+    const uint16_t* ks_base = k_stage ? (k_stage + static_cast<long long>(kh) * rows * d) : nullptr;
+    const uint16_t* vs_base = v_stage ? (v_stage + static_cast<long long>(kh) * rows * d) : nullptr;
+    const bool pow2 = (total_slots & (total_slots - 1)) == 0;
+    const int slot_mask = total_slots - 1;
+    const int cache_hi = (ks_base != nullptr && pos0 < k_hi) ? pos0 : k_hi;
+    const int stage_lo = (ks_base != nullptr && pos0 > k_lo) ? pos0 : k_lo;
+
+    if (d == 128) {
+        const int lane4 = lane << 2;
+        const float4 qv = *reinterpret_cast<const float4*>(q_row + lane4);
+        const float q0 = qv.x * sm_scale;
+        const float q1 = qv.y * sm_scale;
+        const float q2 = qv.z * sm_scale;
+        const float q3 = qv.w * sm_scale;
+        float m = -INFINITY, l = 0.0f;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        if (k_lo < cache_hi) {
+            if (window == 0) {
+                attn_accum_d128<0>(k_base, v_base, k_lo, cache_hi, total_slots, slot_mask, 0, lane4,
+                                   q0, q1, q2, q3, m, l, acc0, acc1, acc2, acc3);
+            } else if (pow2) {
+                attn_accum_d128<1>(k_base, v_base, k_lo, cache_hi, total_slots, slot_mask, 0, lane4,
+                                   q0, q1, q2, q3, m, l, acc0, acc1, acc2, acc3);
+            } else {
+                attn_accum_d128<2>(k_base, v_base, k_lo, cache_hi, total_slots,
+                                   slot_mask, 0, lane4, q0, q1, q2, q3, m, l, acc0, acc1, acc2, acc3);
+            }
+        }
+        if (ks_base != nullptr && stage_lo < k_hi) {
+            attn_accum_d128<0>(ks_base, vs_base, stage_lo, k_hi, total_slots, slot_mask, pos0, lane4,
+                               q0, q1, q2, q3, m, l, acc0, acc1, acc2, acc3);
+        }
+        if (num_splits > 1) {
+            if (lane == 0) {
+                part_ml[part_idx * 2] = m;
+                part_ml[part_idx * 2 + 1] = l;
+            }
+            *reinterpret_cast<float4*>(part_acc + part_idx * 128 + lane4) = make_float4(acc0, acc1, acc2, acc3);
+        } else {
+            const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+            *reinterpret_cast<float4*>(o_row + lane4) = make_float4(acc0 * inv_l, acc1 * inv_l, acc2 * inv_l, acc3 * inv_l);
+        }
+        return;
     }
-    out[(static_cast<long long>(r) * n_q + h) * d + tid] = (l > 0.0f) ? (acc / l) : 0.0f;
+
+    float qreg[8] = {};
+    float acc[8] = {};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int col = lane + j * 32;
+        if (col < d) qreg[j] = q_row[col] * sm_scale;
+    }
+    float m = -INFINITY, l = 0.0f;
+    if (k_lo < cache_hi) {
+        attn_accum_gen(k_base, v_base, k_lo, cache_hi, d, total_slots, window, pow2, slot_mask, -1, lane,
+                       qreg, m, l, acc);
+    }
+    if (ks_base != nullptr && stage_lo < k_hi) {
+        attn_accum_gen(ks_base, vs_base, stage_lo, k_hi, d, total_slots, 0, false, 0, pos0, lane,
+                       qreg, m, l, acc);
+    }
+    if (num_splits > 1) {
+        if (lane == 0) {
+            part_ml[part_idx * 2] = m;
+            part_ml[part_idx * 2 + 1] = l;
+        }
+        float* a_row = part_acc + part_idx * d;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int col = lane + j * 32;
+            if (col < d) a_row[col] = acc[j];
+        }
+    } else {
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int col = lane + j * 32;
+            if (col < d) o_row[col] = acc[j] * inv_l;
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(kAttnThreads) mg_causal_attn_reduce(
+    const float* part_ml, const float* part_acc, float* out,
+    int rows, int n_q, int d, int num_splits) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h = static_cast<int>(blockIdx.x) * kAttnWarps + warp;
+    const int r = static_cast<int>(blockIdx.y);
+    if (h >= n_q || r >= rows) return;
+
+    const long long hr_stride = static_cast<long long>(rows) * n_q;
+    const long long base_hr = static_cast<long long>(r) * n_q + h;
+    float* o_row = out + base_hr * d;
+
+    if (d == 128) {
+        const int lane4 = lane << 2;
+        float m = -INFINITY, l = 0.0f;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        for (int sp = 0; sp < num_splits; ++sp) {
+            const long long p_idx = static_cast<long long>(sp) * hr_stride + base_hr;
+            const float ms = part_ml[p_idx * 2];
+            const float ls = part_ml[p_idx * 2 + 1];
+            if (ls <= 0.0f) continue;
+            const float m_new = fmaxf(m, ms);
+            const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+            const float beta = expf(ms - m_new);
+            l = l * alpha + ls * beta;
+            const float4 pv = *reinterpret_cast<const float4*>(part_acc + p_idx * 128 + lane4);
+            acc0 = fmaf(acc0, alpha, beta * pv.x);
+            acc1 = fmaf(acc1, alpha, beta * pv.y);
+            acc2 = fmaf(acc2, alpha, beta * pv.z);
+            acc3 = fmaf(acc3, alpha, beta * pv.w);
+            m = m_new;
+        }
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        *reinterpret_cast<float4*>(o_row + lane4) = make_float4(acc0 * inv_l, acc1 * inv_l, acc2 * inv_l, acc3 * inv_l);
+        return;
+    }
+
+    float acc[8] = {};
+    float m = -INFINITY, l = 0.0f;
+    for (int sp = 0; sp < num_splits; ++sp) {
+        const long long p_idx = static_cast<long long>(sp) * hr_stride + base_hr;
+        const float ms = part_ml[p_idx * 2];
+        const float ls = part_ml[p_idx * 2 + 1];
+        if (ls <= 0.0f) continue;
+        const float m_new = fmaxf(m, ms);
+        const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+        const float beta = expf(ms - m_new);
+        l = l * alpha + ls * beta;
+        const float* a_row = part_acc + p_idx * d;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int col = lane + j * 32;
+            if (col < d) acc[j] = fmaf(acc[j], alpha, beta * a_row[col]);
+        }
+        m = m_new;
+    }
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int col = lane + j * 32;
+        if (col < d) o_row[col] = acc[j] * inv_l;
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(kBlock) mg_mul_sigmoid(
@@ -213,6 +569,7 @@ extern "C" __global__ void __launch_bounds__(kBlock) mg_softcap_slice(
     float out_mult, float softcap) {
     const long long idx = gid();
     const long long total = static_cast<long long>(rows) * vocab;
+
     if (idx >= total) return;
     const int r = static_cast<int>(idx / vocab);
     const int c = static_cast<int>(idx - static_cast<long long>(r) * vocab);
@@ -230,28 +587,74 @@ extern "C" __global__ void __launch_bounds__(kBlock) mg_argmax(
     int best_i = 0;
     bool have = false;
     for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
-        const float v = row[i];
-        if (!have || argmaxBetter(v, i, best_v, best_i)) {
-            best_v = v;
-            best_i = i;
-            have = true;
+        argmax_pick(row[i], i, have, best_v, best_i);
+    }
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    float out_v;
+    int out_i;
+    block_argmax_reduce(have, best_v, best_i, vocab, sv, si, out_v, out_i);
+    if (threadIdx.x == 0) out[r] = out_i;
+}
+
+extern "C" __global__ void __launch_bounds__(kBlock) mg_argmax_part(
+    const float* logits, float* part_v, int32_t* part_i, int rows, int vocab, int per) {
+    const int r = blockIdx.y;
+    const int p = blockIdx.x;
+    if (r >= rows) return;
+    const float* row = logits + static_cast<long long>(r) * vocab;
+    const int from = p * per;
+    const int to = (from + per < vocab) ? (from + per) : vocab;
+    float best_v = -INFINITY;
+    int best_i = 0;
+    bool have = false;
+    if ((vocab & 3) == 0 && (from & 3) == 0 && (to & 3) == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        const int from4 = from >> 2;
+        const int to4 = to >> 2;
+        for (int i4 = from4 + threadIdx.x; i4 < to4; i4 += blockDim.x) {
+            const float4 v4 = row4[i4];
+            const int base = i4 << 2;
+            argmax_pick(v4.x, base, have, best_v, best_i);
+            argmax_pick(v4.y, base + 1, have, best_v, best_i);
+            argmax_pick(v4.z, base + 2, have, best_v, best_i);
+            argmax_pick(v4.w, base + 3, have, best_v, best_i);
+        }
+    } else {
+        for (int i = from + threadIdx.x; i < to; i += blockDim.x) {
+            argmax_pick(row[i], i, have, best_v, best_i);
         }
     }
-    __shared__ float sv[kBlock];
-    __shared__ int si[kBlock];
-    sv[threadIdx.x] = have ? best_v : -INFINITY;
-    si[threadIdx.x] = have ? best_i : vocab;
-    __syncthreads();
-    for (int s = kBlock >> 1; s > 0; s >>= 1) {
-        if (threadIdx.x < s) {
-            const float ov = sv[threadIdx.x + s];
-            const int oi = si[threadIdx.x + s];
-            if (oi < vocab && (si[threadIdx.x] >= vocab || argmaxBetter(ov, oi, sv[threadIdx.x], si[threadIdx.x]))) {
-                sv[threadIdx.x] = ov;
-                si[threadIdx.x] = oi;
-            }
-        }
-        __syncthreads();
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    float out_v;
+    int out_i;
+    block_argmax_reduce(have, best_v, best_i, vocab, sv, si, out_v, out_i);
+    if (threadIdx.x == 0) {
+        const long long o = static_cast<long long>(r) * gridDim.x + p;
+        part_v[o] = out_v;
+        part_i[o] = out_i;
     }
-    if (threadIdx.x == 0) out[r] = si[0];
+}
+
+extern "C" __global__ void __launch_bounds__(kBlock) mg_argmax_join(
+    const float* part_v, const int32_t* part_i, int32_t* out, int rows, int parts, int vocab) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const long long base = static_cast<long long>(r) * parts;
+    float best_v = -INFINITY;
+    int best_i = 0;
+    bool have = false;
+    for (int p = threadIdx.x; p < parts; p += blockDim.x) {
+        const int idx = part_i[base + p];
+        if (idx < vocab) {
+            argmax_pick(part_v[base + p], idx, have, best_v, best_i);
+        }
+    }
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    float out_v;
+    int out_i;
+    block_argmax_reduce(have, best_v, best_i, vocab, sv, si, out_v, out_i);
+    if (threadIdx.x == 0) out[r] = out_i;
 }
