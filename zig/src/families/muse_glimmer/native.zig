@@ -151,6 +151,7 @@ const Engine = struct {
     logits_buf: hip.DeviceBuffer,
     tok_buf: hip.DeviceBuffer,
     logits_rows_cap: usize = 1,
+    logits_host: []f32 = &.{},
     context: usize,
     device_index: i32 = 0,
     tap_ring: ?taps_mod.TapRing = null,
@@ -183,6 +184,7 @@ const Engine = struct {
         if (e.tok_host) |*hb| hb.free();
         if (e.ids_host) |*hb| hb.free();
         e.tok_buf.free();
+        if (e.logits_host.len > 0) e.gpa.free(e.logits_host);
         e.logits_buf.free();
         e.ids_buf.free();
         e.arena.deinit();
@@ -334,6 +336,16 @@ const Engine = struct {
         return @intCast(out_id[0]);
     }
 
+    fn ensureLogitsHost(e: *Engine, count: usize) ![]f32 {
+        if (e.logits_host.len < count) {
+            const cap = @max(count, e.logits_rows_cap * e.weights.cfg.vocab);
+            const buf = try e.gpa.alloc(f32, cap);
+            if (e.logits_host.len > 0) e.gpa.free(e.logits_host);
+            e.logits_host = buf;
+        }
+        return e.logits_host[0..count];
+    }
+
     fn runVerifyTileMasked(e: *Engine, slot: usize, ids: []const u32, pos0: usize, masks: []const u32, sampled: []u32) !void {
         try taps_mod.checkSlot(e.slots.cap, slot);
         if (ids.len == 0 or pos0 + ids.len > e.context) return error.ContextOverflow;
@@ -357,8 +369,7 @@ const Engine = struct {
         e.logits_owner = null;
         if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, pos0, ids.len);
         try e.stream.synchronize();
-        const rows_buf = try e.gpa.alloc(f32, ids.len * vocab);
-        defer e.gpa.free(rows_buf);
+        const rows_buf = try e.ensureLogitsHost(ids.len * vocab);
         try e.logits_buf.download(0, std.mem.sliceAsBytes(rows_buf));
         if (e.target_graph) |*tg| tg.afterRead();
         for (0..ids.len) |r| {
@@ -381,8 +392,7 @@ const Engine = struct {
         try fwd.forwardOpts(e.makeOps(false), &e.weights, &e.kv, e.ids_buf.base(), pos, 1, e.logits_buf.base(), true, .{ .taps = tap_ptr, .stream_slot = slot });
         e.logits_owner = slot;
         try e.stream.synchronize();
-        const row = try e.gpa.alloc(f32, vocab);
-        defer e.gpa.free(row);
+        const row = try e.ensureLogitsHost(vocab);
         try e.logits_buf.download(0, std.mem.sliceAsBytes(row));
         if (e.target_graph) |*tg| tg.afterRead();
         return pickAllowedF32(row, mask);
@@ -631,8 +641,7 @@ const Engine = struct {
         if (mask.len != words) return error.InvalidGrammarMasks;
         if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
         try e.stream.synchronize();
-        const row = try e.gpa.alloc(f32, vocab);
-        defer e.gpa.free(row);
+        const row = try e.ensureLogitsHost(vocab);
         try e.logits_buf.download(0, std.mem.sliceAsBytes(row));
         const tok = try pickAllowedF32(row, mask);
         e.slots.items[slot].last_tok = tok;
