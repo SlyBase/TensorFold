@@ -159,6 +159,7 @@ const Engine = struct {
     logits_buf: hip.DeviceBuffer,
     tok_buf: hip.DeviceBuffer,
     logits_rows_cap: usize = 1,
+    max_batch_rows: usize = 1,
     logits_host: []f32 = &.{},
     context: usize,
     device_index: i32 = 0,
@@ -691,10 +692,90 @@ const Engine = struct {
         return e.tokens_by_handle.get(handle) orelse error.InvalidHandle;
     }
 
+    fn runVerifyBatch(e: *Engine, windows: []const Window, out: []Verified) !bool {
+        const vocab = e.weights.cfg.vocab;
+        const words = (vocab + 31) / 32;
+        var slots: [max_streams]usize = undefined;
+        var pos0s: [max_streams]usize = undefined;
+        var row_counts: [max_streams]usize = undefined;
+        var any_masked = false;
+        var total_rows: usize = 0;
+        for (windows, 0..) |w, wi| {
+            const slot = e.slots.find(w.stream) orelse return error.UnknownStream;
+            const n = w.rows();
+            if (n == 0 or w.positions.len != n or out[wi].sampled.len < n or out[wi].drafts.len < w.tokens.len) return error.BadWindow;
+            if (w.held > 0) return error.HeldDraftsOnTarget;
+            if (w.positions[0] == 0) return error.InvalidPosition;
+            if (w.masks.len != 0 and w.masks.len != n * words) return error.InvalidGrammarMasks;
+            if (!positionsContiguous(w.positions)) return false;
+            if (n > e.logits_rows_cap) return false;
+            const p0: usize = @intCast(w.positions[0] - 1);
+            if (p0 + n > e.context) return error.ContextOverflow;
+            if (w.masks.len > 0) any_masked = true;
+            slots[wi] = slot;
+            pos0s[wi] = p0;
+            row_counts[wi] = n;
+            total_rows += n;
+        }
+        if (total_rows == 0 or total_rows > e.max_batch_rows or total_rows > max_chunk) return false;
+        var segs: [max_streams]fwd.BatchSeg = undefined;
+        const packed_rows = try fwd.packBatchSegs(e.slots.cap, e.context, slots[0..windows.len], pos0s[0..windows.len], row_counts[0..windows.len], segs[0..windows.len]);
+        std.debug.assert(packed_rows == total_rows);
+        var i32_buf: [max_streams * verify_tile_rows]i32 = undefined;
+        for (windows, segs[0..windows.len]) |w, seg| {
+            for (0..seg.rows) |r| {
+                i32_buf[seg.row_off + r] = @intCast(if (r == 0) w.pending else w.tokens[r - 1]);
+            }
+        }
+        if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
+        try e.ids_buf.upload(0, std.mem.sliceAsBytes(i32_buf[0..total_rows]));
+        e.arena.reset();
+        const tap_ptr: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
+        try fwd.forwardBatch(e.makeOps(false), &e.weights, &e.kv, e.ids_buf.base(), segs[0..windows.len], total_rows, e.logits_buf.base(), .{ .taps = tap_ptr, .emit_logits = true });
+        e.logits_owner = null;
+        if (e.draft_active) {
+            if (e.tap_ring) |*tr| {
+                for (segs[0..windows.len]) |seg| try tr.noteWrite(seg.slot, seg.pos0, seg.rows);
+            }
+        }
+        if (any_masked) {
+            try e.stream.synchronize();
+            const rows_buf = try e.ensureLogitsHost(total_rows * vocab);
+            try e.logits_buf.download(0, std.mem.sliceAsBytes(rows_buf));
+            if (e.target_graph) |*tg| tg.afterRead();
+            for (windows, segs[0..windows.len], 0..) |w, seg, wi| {
+                for (0..seg.rows) |r| {
+                    const row = rows_buf[(seg.row_off + r) * vocab .. (seg.row_off + r + 1) * vocab];
+                    out[wi].sampled[r] = if (w.masks.len > 0)
+                        try pickAllowedF32(row, w.masks[r * words .. (r + 1) * words])
+                    else
+                        try pickArgmaxF32(row);
+                }
+            }
+        } else {
+            const parts = hip.launches.muse_glimmer.argmaxPartCount(vocab);
+            const part_v: u64 = if (parts > 1) try e.arena.of(f32, total_rows * parts) else 0;
+            const part_i: u64 = if (parts > 1) try e.arena.of(i32, total_rows * parts) else 0;
+            try hip.launches.muse_glimmer.argmaxParts(&e.lib, e.logits_buf.base(), part_v, part_i, e.tok_buf.base(), total_rows, vocab, parts, e.stream.handle);
+            try e.stream.synchronizeSpin();
+            var out_ids: [max_streams * verify_tile_rows]i32 = undefined;
+            try e.tok_buf.download(0, std.mem.sliceAsBytes(out_ids[0..total_rows]));
+            if (e.target_graph) |*tg| tg.afterRead();
+            for (segs[0..windows.len], 0..) |seg, wi| {
+                for (0..seg.rows) |r| out[wi].sampled[r] = @intCast(out_ids[seg.row_off + r]);
+            }
+        }
+        for (windows, segs[0..windows.len], 0..) |w, seg, wi| {
+            if (w.tokens.len > 0) @memcpy(out[wi].drafts[0..w.tokens.len], w.tokens);
+            e.slots.items[seg.slot].active_pos = seg.pos0 + seg.rows;
+        }
+        return true;
+    }
+
     fn bVerify(ptr: *anyopaque, windows: []const Window, out: []Verified) anyerror!void {
         const e = of(ptr);
         if (windows.len > e.slots.cap or out.len < windows.len) return error.BadWindow;
-        // ponytail: sequential per-stream attention/verify across c<=4 slots; add batched multi-stream forward if c=4 verify latency becomes the bottleneck.
+        if (windows.len > 1 and try e.runVerifyBatch(windows, out)) return;
         for (windows, 0..) |w, wi| {
             const slot = e.slots.find(w.stream) orelse return error.UnknownStream;
             const n = w.rows();
@@ -838,6 +919,7 @@ pub fn open(
     }
 
     const logits_rows_cap: usize = if (draft_cfg != null) verify_tile_rows else 1;
+    const max_batch_rows: usize = n_streams * logits_rows_cap;
     var counter = hip.Arena.counting();
     const count_ops: hip.ops.Ops = .{ .l = &lib, .bf16 = true, .stream = @ptrFromInt(0x1), .arena = &counter, .prefill = true, .window = false };
     try fwd.forward(count_ops, &weights, &kv, 1 << 40, 0, max_chunk, 1 << 40, true);
@@ -846,14 +928,14 @@ pub fn open(
     errdefer if (!owned_by_e) arena.deinit();
     var ids_buf = try hip.DeviceBuffer.alloc(&driver, max_chunk * 4);
     errdefer if (!owned_by_e) ids_buf.free();
-    var logits_buf = try hip.DeviceBuffer.alloc(&driver, logits_rows_cap * cfg.vocab * 4);
+    var logits_buf = try hip.DeviceBuffer.alloc(&driver, max_batch_rows * cfg.vocab * 4);
     errdefer if (!owned_by_e) logits_buf.free();
-    var tok_buf = try hip.DeviceBuffer.alloc(&driver, logits_rows_cap * 4);
+    var tok_buf = try hip.DeviceBuffer.alloc(&driver, max_batch_rows * 4);
     errdefer if (!owned_by_e) tok_buf.free();
     const use_graphs = target_graph_mod.TargetGraph.enabled(dev.policy.graphsOn(), o.world, n_streams, false);
-    var ids_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, verify_tile_rows * 4) else null;
+    var ids_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, max_batch_rows * 4) else null;
     errdefer if (!owned_by_e) if (ids_host) |*hb| hb.free();
-    var tok_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, verify_tile_rows * 4) else null;
+    var tok_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, max_batch_rows * 4) else null;
     errdefer if (!owned_by_e) if (tok_host) |*hb| hb.free();
     var pos_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, 4) else null;
     errdefer if (!owned_by_e) if (pos_host) |*hb| hb.free();
@@ -880,6 +962,7 @@ pub fn open(
         .pos_host = pos_host,
         .pos_buf = pos_buf,
         .logits_rows_cap = logits_rows_cap,
+        .max_batch_rows = max_batch_rows,
         .context = ctx_len,
         .device_index = dev.index,
         .tap_ring = tap_ring,
@@ -959,6 +1042,22 @@ pub fn open(
         .startup = startup,
         .offer = .{ .window = ctx_len },
     };
+}
+
+/// Greedy argmax over a finite f32 logit row (first largest; non-finite is an error).
+pub fn pickArgmaxF32(row: []const f32) !u32 {
+    if (row.len == 0) return error.InvalidLogits;
+    var best: f32 = row[0];
+    if (!std.math.isFinite(best)) return error.NonFiniteLogits;
+    var id: u32 = 0;
+    for (row[1..], 1..) |v, t| {
+        if (!std.math.isFinite(v)) return error.NonFiniteLogits;
+        if (v > best) {
+            best = v;
+            id = @intCast(t);
+        }
+    }
+    return id;
 }
 
 /// Greedy pick among `mask`'s allowed f32 logits (first largest; non-finite is an error).
@@ -1058,4 +1157,10 @@ test "drafterBitsFromOpen preserves serve.Options.drafter_bits=0 and logs bf16 m
     try std.testing.expectEqual(@as(u8, 4), drafterBitsFromOpen(q4_opts));
     try std.testing.expectEqualStrings("bf16", drafterBitsMode(0));
     try std.testing.expectEqualStrings("4", drafterBitsMode(4));
+}
+
+test "pickArgmaxF32 returns first largest finite index and rejects non-finite" {
+    try std.testing.expectEqual(@as(u32, 2), try pickArgmaxF32(&.{ 1.0, 2.0, 5.0, 5.0, -1.0 }));
+    try std.testing.expectError(error.NonFiniteLogits, pickArgmaxF32(&.{ 1.0, std.math.nan(f32) }));
+    try std.testing.expectError(error.InvalidLogits, pickArgmaxF32(&.{}));
 }

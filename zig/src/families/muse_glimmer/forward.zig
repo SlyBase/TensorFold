@@ -272,6 +272,159 @@ pub fn forwardOpts(
     try mgl.softcapSlice(o.l, raw_logits.ptr, @backingInt(raw_logits.kind), logits_out, head_rows, w.lm_head.n, cfg.vocab, @floatCast(cfg.out_mult), @floatCast(cfg.softcap), o.stream);
 }
 
+/// One contiguous token segment for one stream inside a batched multi-stream forward pass.
+pub const BatchSeg = struct {
+    slot: usize,
+    pos0: usize,
+    rows: usize,
+    row_off: usize,
+    tap_skip_rows: usize = 0,
+};
+
+/// Pack per-stream segments into `out` and return total batched rows (checks bounds and slot validity).
+pub fn packBatchSegs(
+    streams: usize,
+    context: usize,
+    slots: []const usize,
+    pos0s: []const usize,
+    row_counts: []const usize,
+    out: []BatchSeg,
+) !usize {
+    if (slots.len == 0 or slots.len != pos0s.len or slots.len != row_counts.len or out.len < slots.len)
+        return error.BadWindow;
+    var off: usize = 0;
+    for (slots, pos0s, row_counts, out[0..slots.len]) |slot, pos0, rows, *dst| {
+        try taps_mod.checkSlot(streams, slot);
+        if (rows == 0) return error.BadWindow;
+        if (pos0 + rows > context) return error.ContextOverflow;
+        dst.* = .{ .slot = slot, .pos0 = pos0, .rows = rows, .row_off = off };
+        off = try std.math.add(usize, off, rows);
+    }
+    return off;
+}
+
+/// Batched multi-stream forward pass: runs all norms, EXL3 projections (QKVg, O, MLP, lm_head),
+/// activations, and softcap ONCE over `total_rows` (1x weight read), iterating per-segment only
+/// for qkNormRope, causalAttn (+ optional kvCommit), and tapRingRow.
+pub fn forwardBatch(
+    o: Ops,
+    w: *const Weights,
+    kv: *const KvCache,
+    ids_dev: u64,
+    segs: []const BatchSeg,
+    total_rows: usize,
+    logits_out: u64,
+    opts: Options,
+) !void {
+    if (segs.len == 0 or total_rows == 0) return error.BadWindow;
+    var check_rows: usize = 0;
+    for (segs) |seg| {
+        try taps_mod.checkSlot(kv.streams, seg.slot);
+        if (seg.rows == 0 or seg.row_off != check_rows) return error.BadWindow;
+        check_rows = try std.math.add(usize, check_rows, seg.rows);
+    }
+    if (check_rows != total_rows) return error.BadWindow;
+
+    const cfg = w.cfg;
+    const h = cfg.hidden;
+    const inter = cfg.intermediate;
+    const q_dim = cfg.heads * cfg.head_dim;
+    const kv_dim = cfg.kv_heads * cfg.head_dim;
+    const eps: f32 = @floatCast(cfg.eps);
+    const post_eps: f32 = @floatCast(cfg.post_eps);
+    const sm_scale = cfg.smScale();
+
+    const res = try o.arena.of(f32, total_rows * h);
+    const norm_bf16 = try o.arena.take(total_rows * h * 2);
+    const att_f32 = try o.arena.of(f32, total_rows * q_dim);
+    const gate_bf16 = try o.arena.take(total_rows * q_dim * 2);
+    const q_rot = try o.arena.of(f32, total_rows * q_dim);
+    const mlp_bf16 = try o.arena.take(total_rows * inter * 2);
+
+    try mgl.embedNorm(o.l, w.embed_tokens, ids_dev, res, total_rows, h, cfg.vocab, eps, o.stream);
+
+    for (w.layers, 0..) |L, i| {
+        const mark = o.arena.mark();
+        defer o.arena.release(mark);
+
+        try mgl.rmsBias1(o.l, res, L.input_norm, norm_bf16, total_rows, h, eps, o.stream);
+        const x_norm: Tensor = .{ .ptr = norm_bf16, .kind = .bf16 };
+        var qkvg: [4]Tensor = undefined;
+        const qkvg_ps = [_]hip.ops.Projection{ L.q, L.k, L.v, L.g };
+        if (!try hip.ops.exl3.projectGroup(o, x_norm, &qkvg_ps, total_rows, &qkvg)) {
+            qkvg[0] = try hip.ops.exl3.project(o, x_norm, L.q, L.q.exl3.?, total_rows, false);
+            qkvg[1] = try hip.ops.exl3.project(o, x_norm, L.k, L.k.exl3.?, total_rows, false);
+            qkvg[2] = try hip.ops.exl3.project(o, x_norm, L.v, L.v.exl3.?, total_rows, false);
+            qkvg[3] = try hip.ops.exl3.project(o, x_norm, L.g, L.g.exl3.?, total_rows, false);
+        }
+        const q = qkvg[0];
+        const k = qkvg[1];
+        const v = qkvg[2];
+        const g = qkvg[3];
+
+        const lslots = kv.layerSlotCount(i);
+        const win = cfg.windowPast(i);
+        for (segs) |seg| {
+            const seg_mark = o.arena.mark();
+            defer o.arena.release(seg_mark);
+            const q_seg = q.ptr + seg.row_off * q_dim * q.kind.size();
+            const k_seg = k.ptr + seg.row_off * kv_dim * k.kind.size();
+            const v_seg = v.ptr + seg.row_off * kv_dim * v.kind.size();
+            const q_rot_seg = q_rot + seg.row_off * q_dim * 4;
+            const att_seg = att_f32 + seg.row_off * q_dim * 4;
+            const kc = try kv.layerPtrSlot(kv.k, seg.slot, i);
+            const vc = try kv.layerPtrSlot(kv.v, seg.slot, i);
+            const needs_stage = needsSlidingStage(win, seg.rows, seg.pos0, lslots);
+            const k_stage: u64 = if (needs_stage) try o.arena.take(seg.rows * kv_dim * 2) else 0;
+            const v_stage: u64 = if (needs_stage) try o.arena.take(seg.rows * kv_dim * 2) else 0;
+            try mgl.qkNormRopePos(o.l, q_seg, @backingInt(q.kind), k_seg, @backingInt(k.kind), v_seg, @backingInt(v.kind), q_rot_seg, kc, vc, k_stage, v_stage, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, eps, cfg.ropeTheta(i), win, 0, o.stream);
+            const max_klen = if (win > 0) @min(seg.pos0 + seg.rows, win + 1) else (seg.pos0 + seg.rows);
+            const splits = if (win > 0) 1 else mgl.attnSplits(seg.rows, cfg.heads, max_klen);
+            const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * 2) else 0;
+            const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * cfg.head_dim) else 0;
+            try mgl.causalAttnPos(o.l, q_rot_seg, kc, vc, k_stage, v_stage, att_seg, part_ml, part_acc, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, sm_scale, win, splits, 0, o.stream);
+            if (needs_stage) {
+                try mgl.kvCommitPos(o.l, k_stage, v_stage, kc, vc, seg.rows, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, win, 0, o.stream);
+            }
+        }
+        try mgl.mulSigmoid(o.l, att_f32, g.ptr, @backingInt(g.kind), gate_bf16, total_rows * q_dim, o.stream);
+
+        const o_in: Tensor = .{ .ptr = gate_bf16, .kind = .bf16 };
+        const attn_out = try hip.ops.exl3.project(o, o_in, L.o, L.o.exl3.?, total_rows, false);
+        try mgl.postNormAdd(o.l, res, attn_out.ptr, @backingInt(attn_out.kind), L.post_attn_norm, total_rows, h, post_eps, o.stream);
+
+        try mgl.rmsBias1(o.l, res, L.pre_ffn_norm, norm_bf16, total_rows, h, eps, o.stream);
+        const ffn_in: Tensor = .{ .ptr = norm_bf16, .kind = .bf16 };
+        var gu: [2]Tensor = undefined;
+        const gu_ps = [_]hip.ops.Projection{ L.mlp_gate, L.mlp_up };
+        if (!try hip.ops.exl3.projectGroup(o, ffn_in, &gu_ps, total_rows, &gu)) {
+            gu[0] = try hip.ops.exl3.project(o, ffn_in, L.mlp_gate, L.mlp_gate.exl3.?, total_rows, false);
+            gu[1] = try hip.ops.exl3.project(o, ffn_in, L.mlp_up, L.mlp_up.exl3.?, total_rows, false);
+        }
+        const mg = gu[0];
+        const mu = gu[1];
+        try mgl.swiglu(o.l, mg.ptr, @backingInt(mg.kind), mu.ptr, @backingInt(mu.kind), mlp_bf16, total_rows * inter, o.stream);
+        const md = try hip.ops.exl3.project(o, .{ .ptr = mlp_bf16, .kind = .bf16 }, L.mlp_down, L.mlp_down.exl3.?, total_rows, false);
+        try mgl.postNormAdd(o.l, res, md.ptr, @backingInt(md.kind), L.post_ffn_norm, total_rows, h, post_eps, o.stream);
+        if (opts.taps) |tr| {
+            if (tr.slotOf(i)) |tap_slot| {
+                for (segs) |seg| {
+                    if (seg.tap_skip_rows < seg.rows) {
+                        const keep_rows = seg.rows - seg.tap_skip_rows;
+                        const res_src = res + (seg.row_off + seg.tap_skip_rows) * h * 4;
+                        const tap_base = try tr.slotBase(seg.slot);
+                        try mgl.tapRingRowPos(o.l, res_src, tap_base, keep_rows, h, tr.n_taps, tap_slot, seg.pos0 + seg.tap_skip_rows, tr.rows, 0, o.stream);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!opts.emit_logits) return;
+    try mgl.rmsPlain(o.l, res, w.final_norm, norm_bf16, total_rows, h, eps, o.stream);
+    const raw_logits = try hip.ops.exl3.project(o, .{ .ptr = norm_bf16, .kind = .bf16 }, w.lm_head, w.lm_head.exl3.?, total_rows, false);
+    try mgl.softcapSlice(o.l, raw_logits.ptr, @backingInt(raw_logits.kind), logits_out, total_rows, w.lm_head.n, cfg.vocab, @floatCast(cfg.out_mult), @floatCast(cfg.softcap), o.stream);
+}
 test "kvBytes matches Muse-Glimmer-1.5-30B 39xsliding(2048)+13xfull math" {
     var c: Config = .{
         .layers = 52,
@@ -344,4 +497,19 @@ test "resolveSlidingStage keeps pre-wrap decode unstaged to match single-pass so
     try std.testing.expect(resolveSlidingStage(2047, 7, 165, 2048, 0x1000, null));
     try std.testing.expect(!resolveSlidingStage(2047, 1, 2048, 2048, 0x1000, true));
     try std.testing.expect(!resolveSlidingStage(0, 16, 165, 2048, 0x1000, true));
+}
+
+test "packBatchSegs computes contiguous row offsets across active streams and checks bounds" {
+    var segs: [4]BatchSeg = undefined;
+    const total = try packBatchSegs(4, 204800, &.{ 0, 2, 1, 3 }, &.{ 100, 2050, 500, 0 }, &.{ 8, 16, 1, 4 }, &segs);
+    try std.testing.expectEqual(@as(usize, 29), total);
+    try std.testing.expectEqual(@as(usize, 0), segs[0].row_off);
+    try std.testing.expectEqual(@as(usize, 8), segs[1].row_off);
+    try std.testing.expectEqual(@as(usize, 24), segs[2].row_off);
+    try std.testing.expectEqual(@as(usize, 25), segs[3].row_off);
+    try std.testing.expectEqual(@as(usize, 2), segs[1].slot);
+    try std.testing.expectEqual(@as(usize, 2050), segs[1].pos0);
+    try std.testing.expectError(error.BadWindow, packBatchSegs(4, 204800, &.{0}, &.{0}, &.{0}, &segs));
+    try std.testing.expectError(error.InvalidStreamSlot, packBatchSegs(4, 204800, &.{4}, &.{0}, &.{1}, &segs));
+    try std.testing.expectError(error.ContextOverflow, packBatchSegs(4, 100, &.{0}, &.{98}, &.{3}, &segs));
 }
