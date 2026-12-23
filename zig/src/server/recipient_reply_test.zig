@@ -397,7 +397,7 @@ test "recipient replies: thinking off appends to=user<|message|> and keeps self 
 }
 
 test "recipient replies: thinking off with tools omits to=user<|message|> so ATEM tool calls parse" {
-    const tool_reply = " to=get_weather<|message|>" ++ atem("Paris", "3") ++ "<|eot|>";
+    const tool_reply = comptime " to=get_weather<|message|>" ++ atem("Paris", "3") ++ "<|eot|>";
     const choices = [_][]const u8{ "", ",\"tool_choice\":\"required\"", ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}" };
     for (choices) |tc| {
         const body = try std.mem.concat(std.testing.allocator, u8, &.{ ask, no_thinking, weather, tc, "}" });
