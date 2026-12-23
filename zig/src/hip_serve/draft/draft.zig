@@ -117,7 +117,8 @@ pub const Draft = struct {
             .projected = &.{},
         };
         var probe_arena = hip.Arena.counting();
-        const pack_w12 = e.act == .bf16 and streams * c.block <= 64 and e.ops(&probe_arena).l.affine.wmma12 != null;
+        const probe_ops = e.ops(&probe_arena);
+        const pack_w12 = e.act == .bf16 and streams * c.block <= 64 and !probe_ops.window and !probe_ops.prefill and probe_ops.fused() and probe_ops.l.affine.wmma12 != null;
         d.w = try weights.loadWith(gpa, io, e.driver, dir, weights.Shape.of(c), pack_w12);
         errdefer d.w.deinit();
         const drafts = streams * (c.block - 1);

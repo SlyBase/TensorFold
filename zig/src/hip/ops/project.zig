@@ -324,6 +324,7 @@ pub fn affine(o: Ops, x: Tensor, w: Affine, m: usize, f32_out: bool) Error!Tenso
         }, .{}, o.stream);
         return .{ .ptr = out, .kind = if (f32_out) .f32 else x.kind };
     }
+    if (w.packed_w12) return error.BadShape;
     const tile = z.affine.choose(.project, if (o.prefill) .prefill else .decode, shape) orelse return error.BadShape;
     half = !f32_out and tile.roundsAct(shape);
     const out = try o.arena.take(m * n * @as(usize, if (half) 2 else 4));
@@ -366,7 +367,10 @@ pub fn affineGroup(o: Ops, x: Tensor, ws: []const Affine, m: usize, outs: []Tens
     var widest_w = ws[0];
     widest_w.n = widest;
     const fast = wmma12(o, x, ws, m);
-    if (fast == null and z.affine.choose(.group, .decode, shapeOf(o, x, widest_w, m)) == null) return false;
+    if (fast == null) {
+        for (ws) |w| if (w.packed_w12) return false;
+        if (z.affine.choose(.group, .decode, shapeOf(o, x, widest_w, m)) == null) return false;
+    }
     var sides: [4]affine_launch.Side = undefined;
     for (ws, outs[0..ws.len], sides[0..ws.len]) |w, *out, *side| {
         out.* = .{ .ptr = try o.arena.take(m * w.n * 2), .kind = x.kind };
