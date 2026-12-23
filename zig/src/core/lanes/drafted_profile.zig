@@ -259,8 +259,8 @@ pub fn noteKeep(windows: []const be.Window, paths: []const []const u32) void {
             _ = draft_stats.offered.fetchAdd(offered_sum, .monotonic);
             _ = draft_stats.kept.fetchAdd(kept_sum, .monotonic);
             if (held_max > 0) {
-                _ = draft_stats.held_max.store(held_max, .monotonic);
-                _ = draft_stats.kept_max.store(kept_max, .monotonic);
+                _ = draft_stats.held_max.fetchMax(held_max, .monotonic);
+                _ = draft_stats.kept_max.fetchMax(kept_max, .monotonic);
             }
 
             // Print stats every 64 rounds
