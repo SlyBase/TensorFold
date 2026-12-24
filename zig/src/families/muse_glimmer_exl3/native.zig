@@ -1196,15 +1196,15 @@ test "StreamSlots enforces capacity, isolates per-stream state, and preserves c=
     try std.testing.expect(!f1.hidden_rows and !f1.plain_share);
     try std.testing.expectEqual(@as(u32, 0), f1.batch_rows);
 
-    const f4_df = backendFacts(16, 4);
-    try std.testing.expectEqual(@as(u32, 4), f4_df.max_streams);
-    try std.testing.expect(f4_df.hidden_rows and !f4_df.plain_share);
-    try std.testing.expectEqual(@as(u32, 64), f4_df.batch_rows);
+    const f16_df = backendFacts(16, 16);
+    try std.testing.expectEqual(@as(u32, 16), f16_df.max_streams);
+    try std.testing.expect(f16_df.hidden_rows and !f16_df.plain_share);
+    try std.testing.expectEqual(@as(u32, 256), f16_df.batch_rows);
 
-    const f4_plain = backendFacts(1, 4);
-    try std.testing.expectEqual(@as(u32, 4), f4_plain.max_streams);
-    try std.testing.expect(f4_plain.hidden_rows and f4_plain.plain_share);
-    try std.testing.expectEqual(@as(u32, 4), f4_plain.batch_rows);
+    const f16_plain = backendFacts(1, 16);
+    try std.testing.expectEqual(@as(u32, 16), f16_plain.max_streams);
+    try std.testing.expect(f16_plain.hidden_rows and f16_plain.plain_share);
+    try std.testing.expectEqual(@as(u32, 16), f16_plain.batch_rows);
 }
 
 test "drafterBitsFromOpen preserves serve.Options.drafter_bits=0 and logs bf16 mode" {
