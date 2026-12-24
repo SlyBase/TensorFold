@@ -3,6 +3,8 @@
 const std = @import("std");
 const Launcher = @import("launches.zig").Launcher;
 const affine = @import("launches/affine.zig");
+const exl3_w4a8 = @import("launches/exl3_w4a8.zig");
+const exl3_fp8 = @import("launches/exl3_fp8.zig");
 const Caps = @import("caps.zig").Caps;
 
 pub const Choice = enum { auto, on, off };
@@ -30,8 +32,11 @@ pub const Path = struct {
     }
 };
 
-/// EXL3 head-screen gating (ported from the EXL3 branch; policy-string parsing not wired yet, default off).
+/// EXL3 head-screen gating (ported from the EXL3 branch).
 pub const HeadScreen = enum { off, on };
+/// EXL3 int8 (w4a8) and fp8 launch modes, parsed from the policy string.
+pub const Exl3Int8 = exl3_w4a8.Mode;
+pub const Exl3Fp8 = exl3_fp8.Mode;
 
 pub const Policy = struct {
     /// Device KV on pages of one shared pool (HIP virtual memory): `auto` when the asked streams' windows do not fit.
@@ -40,8 +45,12 @@ pub const Policy = struct {
     pub const Kv = enum { device, host };
 
     matrix: Choice = .auto,
-    /// EXL3 head-screen gating: `off` by default until the policy flag parsing is ported.
+    /// EXL3 head-screen gating: `off` by default.
     head_screen: HeadScreen = .off,
+    /// EXL3 int8 (w4a8) launch mode: `off` by default.
+    exl3_int8: Exl3Int8 = .off,
+    /// EXL3 fp8 launch mode: `off` by default.
+    exl3_fp8: Exl3Fp8 = .off,
     attention: Attention = .auto,
     kernels: Pick = .auto,
     graphs: Choice = .auto,
@@ -100,7 +109,7 @@ pub const Policy = struct {
             .on => .on,
             .off => .off,
         };
-        return .{ .fuse = p.fused(), .wide = p.wideAttention(), .idx_wmma = p.idx_wmma, .products = .{ .matrix = matrix, .stream = p.streamOn(), .gemm = p.gemmOn(), .gfx12 = p.gfx12_wmma } };
+        return .{ .fuse = p.fused(), .wide = p.wideAttention(), .idx_wmma = p.idx_wmma, .exl3_int8 = if (p.kernels == .reference) .off else p.exl3_int8, .exl3_fp8 = if (p.kernels == .reference) .off else p.exl3_fp8, .products = .{ .matrix = matrix, .stream = p.streamOn(), .gemm = p.gemmOn(), .gfx12 = p.gfx12_wmma } };
     }
 
     /// Whether the 64-row prefill attention tile is on.
@@ -146,6 +155,12 @@ pub const Policy = struct {
             p.kv_pages = try parseEnum(KvPages, value);
         } else if (eql(u8, key, "kv")) {
             p.kv = try parseEnum(Kv, value);
+        } else if (eql(u8, key, "exl3_int8")) {
+            p.exl3_int8 = try parseEnum(Exl3Int8, value);
+        } else if (eql(u8, key, "exl3_fp8")) {
+            p.exl3_fp8 = try parseEnum(Exl3Fp8, value);
+        } else if (eql(u8, key, "head_screen")) {
+            p.head_screen = try parseEnum(HeadScreen, value);
         } else return error.UnknownKey;
     }
 
@@ -165,6 +180,9 @@ pub const Policy = struct {
         if (p.kv != .device) try w.print(",kv={t}", .{p.kv});
         if (p.graph_fail >= 0) try w.print(",graph_fail={d}", .{p.graph_fail});
         if (p.rccl_lib.slice()) |path| try w.print(",rccl_lib={s}", .{path});
+        if (p.exl3_int8 != .off) try w.print(",exl3_int8={t}", .{p.exl3_int8});
+        if (p.exl3_fp8 != .off) try w.print(",exl3_fp8={t}", .{p.exl3_fp8});
+        if (p.head_screen != .off) try w.print(",head_screen={t}", .{p.head_screen});
         try w.print("; mtp drafts {d} under {d}, {d} snapshots", .{ p.mtp.drafts, p.mtp.confidence, p.slots });
     }
 

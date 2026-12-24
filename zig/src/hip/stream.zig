@@ -18,6 +18,11 @@ pub const Stream = struct {
         try runtime.check(self.r.api.hipStreamSynchronize(self.handle));
     }
 
+    /// Busy-wait until the stream drains (lower latency than synchronize for graph-read paths).
+    pub fn synchronizeSpin(self: Stream) runtime.Error!void {
+        while (!try self.done()) std.atomic.spinLoopHint();
+    }
+
     /// True once every queued item has finished.
     pub fn done(self: Stream) runtime.Error!bool {
         return finished(self.r.api.hipStreamQuery(self.handle));

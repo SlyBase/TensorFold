@@ -12,6 +12,27 @@ pub fn reads(comptime F: type, model_type: []const u8) bool {
     return false;
 }
 
+/// Whether the checkpoint at `dir` is EXL3-quantized (quantization_config.quant_method == "exl3").
+/// The muse_glimmer model_type is shared by the NVFP4 and the EXL3 family; this splits them.
+pub fn exl3Checkpoint(dir: []const u8, a: std.mem.Allocator, io: std.Io) !bool {
+    const path = try std.fs.path.join(a, &.{ dir, "config.json" });
+    defer a.free(path);
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer a.free(text);
+    const parsed = std.json.parseFromSlice(std.json.Value, a, text, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const top = parsed.value.object;
+    const qv = top.get("quantization_config") orelse return false;
+    if (qv != .object) return false;
+    const method = qv.object.get("quant_method") orelse return false;
+    if (method != .string) return false;
+    return std.mem.eql(u8, method.string, "exl3");
+}
+
 /// One capability entry per model_type a family reads, aliases after its own, with `raw_text` and `decision_formats`.
 pub fn list(comptime registry: anytype) []const api.Family {
     comptime {

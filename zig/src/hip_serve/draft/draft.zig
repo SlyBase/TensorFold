@@ -100,6 +100,8 @@ pub const Draft = struct {
     pool: std.ArrayList(*Owned) = .empty,
     /// One more draft's cost: the quickest block hold past the quickest one-draft hold, over the drafts between.
     step_ms: f64 = 1.0,
+    /// The quickest one-draft and whole-block holds timed at load (EXL3 family startup log).
+    hold_ms: [2]f64 = .{ 0, 0 },
     /// Best-first tree nodes grown per hold (0: linear chain mode or TF_NO_TREES=1).
     tree_nodes: usize = 0,
     /// Empirical landing calibration for grown tree nodes.
@@ -186,6 +188,7 @@ pub const Draft = struct {
             try d.warm(&owned.ctx, depth);
             q.* = @min(q.*, ms(io, t0));
         };
+        d.hold_ms = quickest;
         d.step_ms = if (d.tree_nodes > 0) fixedStepMs(quickest[1], d.tree_nodes) else if (t.full_block) fixedStepMs(quickest[1], c.block - 1) else stepMs(quickest[0], quickest[1], c.block);
         std.log.info("dflash2 hip: hold of 1 draft {d:.2} ms, {d} drafts {d:.2} ms; step {d:.3} ms", .{ quickest[0], c.block - 1, quickest[1], d.step_ms });
         // Time a small absorb pass so lazy_rows pricing accounts for deferred absorb cost.

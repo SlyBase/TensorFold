@@ -275,6 +275,12 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         problem.* = why;
         return null;
     }
+    // The muse_glimmer model_type is shared by the NVFP4 and EXL3 families; split by checkpoint quantization.
+    if (std.mem.eql(u8, o.model_type, "muse_glimmer")) {
+        const is_exl3 = try fam.exl3Checkpoint(o.dir, a, io);
+        if (is_exl3) return openWith(muse_glimmer_exl3.native, a, gpa, io, o, problem);
+        return openWith(@import("muse_glimmer").native, a, gpa, io, o, problem);
+    }
     inline for (registry) |F| {
         if (fam.reads(F, o.model_type)) return openWith(F, a, gpa, io, o, problem);
     }
@@ -351,6 +357,24 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
     return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h };
 }
 
+/// `follow` for one comptime family: refusals, readiness, then the rank's follow call.
+fn followWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !bool {
+    if (flagRefused(F, o)) |why| {
+        problem.* = why;
+        return false;
+    }
+    const r = ready(F, a, gpa, io, o, problem) catch |err| switch (err) {
+        error.Refused => return false,
+        else => |x| return x,
+    };
+    defer r.deinit(gpa);
+    F.follow(a, gpa, io, r.dev, o.dir, r.options, problem) catch |err| switch (err) {
+        error.Refused => return false,
+        else => |x| return x,
+    };
+    return true;
+}
+
 /// A rank above 0: holds its share and runs rank 0's steps until rank 0 stops; false with `problem` if it cannot start.
 pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !bool {
     const report = @import("sys").optional_libraries.atBoundary();
@@ -358,6 +382,12 @@ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[
     if (try o.slideRefusal(a, "HIP")) |why| {
         problem.* = why;
         return false;
+    }
+    // The muse_glimmer model_type is shared by the NVFP4 and EXL3 families; split by checkpoint quantization.
+    if (std.mem.eql(u8, o.model_type, "muse_glimmer")) {
+        const is_exl3 = try fam.exl3Checkpoint(o.dir, a, io);
+        if (is_exl3) return followWith(muse_glimmer_exl3.native, a, gpa, io, o, problem);
+        return followWith(@import("muse_glimmer").native, a, gpa, io, o, problem);
     }
     inline for (registry) |F| {
         if (fam.reads(F, o.model_type)) {

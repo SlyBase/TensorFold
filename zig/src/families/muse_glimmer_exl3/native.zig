@@ -165,6 +165,7 @@ const Engine = struct {
     device_index: i32 = 0,
     tap_ring: ?taps_mod.TapRing = null,
     tap_rows: usize = 0,
+    draft_taps: serve.draft_config.Taps = .{},
     draft2b: ?head_screen_mod.Draft2b = null,
     draft: ?*serve.draft.Draft = null,
     target_graph: ?target_graph_mod.TargetGraph = null,
@@ -1015,26 +1016,24 @@ pub fn open(
             .k = @intCast(cfg.hidden),
             .handle = .{ .bf16 = .{ .weight = e.weights.embed_tokens } },
         };
+        @memcpy(e.draft_taps.layers[0..default_taps.len], &default_taps);
+        e.draft_taps.n = default_taps.len;
+        e.draft_taps.rows = e.tap_rows;
         const target: serve.draft.Target = .{
-            .ctx = e,
-            .ops_fn = Engine.opsForDraft,
             .driver = &e.driver,
+            .lib = &e.lib,
             .stream = e.stream,
+            .blas = null,
+            .act = .bf16,
+            .spec = .{ .hidden = cfg.hidden, .layers = cfg.layers, .vocab = cfg.vocab },
             .embed = embed_proj,
             .head = e.weights.lm_head,
-            .screened_head = if (e.draft2b != null) Engine.screenedHeadForDraft else null,
-            .screened_topk = if (e.draft2b != null) Engine.screenedTopkForDraft else null,
-            .act = .bf16,
-            .shape = .{ .hidden = cfg.hidden, .layers = cfg.layers, .vocab = cfg.vocab },
-            .taps = &default_taps,
-            .tap_rows = &e.tap_rows,
-            .prompt_ring = 0,
-            .prompt_tap_rows = 0,
-            .split = false,
+            .taps = &e.draft_taps,
+            .graphs = dev.policy.graphsOn(),
             .prior = &draft_prior,
-            .causal = false,
+            .full_block = true,
         };
-        const d = try serve.draft.Draft.initWithBits(gpa, io, target, ddir, n_streams, drafter_bits);
+        const d = try serve.draft.Draft.init(gpa, io, target, ddir, n_streams);
         e.draft = d;
         e.draft_active = true;
         try e.priceVerifyWindows(io, d);
