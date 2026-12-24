@@ -13,6 +13,7 @@ const prefill_plan = @import("prefill_plan.zig");
 const taps_mod = @import("taps.zig");
 const head_screen_mod = @import("head_screen.zig");
 const target_graph_mod = @import("target_graph.zig");
+const sys = @import("sys");
 
 const Allocator = std.mem.Allocator;
 const Config = config.Config;
@@ -932,11 +933,17 @@ pub fn open(
     var stream = try hip.Stream.init(&driver);
     errdefer if (!owned_by_e) stream.deinit();
 
+    const kv_fmt: fwd.CacheFmt = if (std.mem.eql(u8, sys.getenv("TF_EXL3_KV") orelse "", "i8_wht"))
+        .i8_wht
+    else
+        .bf16;
+    if (kv_fmt == .i8_wht) std.log.info("muse_glimmer EXL3: full-attention KV in i8_wht (sliding layers stay bf16)", .{});
+
     var ck = try core.checkpoint.Checkpoint.openModel(a, io, dir);
     defer ck.close();
     var weights = try load.loadWeights(a, gpa, &driver, &ck, cfg);
     errdefer if (!owned_by_e) weights.deinit();
-    var kv = try fwd.KvCache.init(&driver, cfg, ctx_len, n_streams);
+    var kv = try fwd.KvCache.init(&driver, cfg, ctx_len, n_streams, kv_fmt);
     errdefer if (!owned_by_e) kv.deinit();
 
     var tap_ring: ?taps_mod.TapRing = null;
@@ -1049,7 +1056,7 @@ pub fn open(
         });
     }
 
-    const kv_total = fwd.kvBytesFor(cfg, ctx_len, n_streams);
+    const kv_total = fwd.kvBytesFor(cfg, ctx_len, n_streams, kv_fmt);
     const taps_total = n_streams * e.tap_rows * default_taps.len * cfg.hidden * 2;
     const startup = if (e.draft) |d|
         try std.fmt.allocPrint(gpa, "muse_glimmer EXL3+DFlash2 ready: {d}L hidden={d} ctx={d} streams={d} drafter={s} arena={d}MiB kv={d}MiB taps={d}MiB block={d} flags=0x{x}", .{ cfg.layers, cfg.hidden, ctx_len, n_streams, drafterBitsMode(drafter_bits), arena_bytes >> 20, kv_total >> 20, taps_total >> 20, d.c.block, e.lib.exl3.flags })

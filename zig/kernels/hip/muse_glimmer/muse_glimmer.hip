@@ -869,3 +869,365 @@ extern "C" __global__ void __launch_bounds__(kBlock) mg_tap_ring_row(
         dst[i] = float_to_bf16(src[i]);
     }
 }
+
+// ---- 8-bit KV (i8_wht) ----
+// Same format as the NVFP4 family (tf_mg_qk_kv_i8_wht / attention.hpp): Q/K/V go through an
+// orthonormal WHT-128 (butterfly x 1/sqrt(128), H^T = H, H^2 = I), then each key position is
+// quantized to symmetric INT8 with a per-position f32 scale (amax/127). Because WHT is
+// orthonormal, dot products in WHT space equal the originals; the attention output is
+// inverse-WHT'd once before the sigmoid gate. Full-attention layers only (window == 0,
+// d == 128); sliding layers keep the bf16 ring.
+
+namespace {
+
+__device__ __forceinline__ float wave_reduce_max(float v) {
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) v = fmaxf(v, __shfl_xor(v, mask, 32));
+    return v;
+}
+
+// In-place orthonormal WHT-128: smem[0..127] is one row, 128 threads each hold one entry.
+__device__ __forceinline__ void smem_wht128(float* smem, int tid) {
+#pragma unroll
+    for (int len = 1; len < 128; len <<= 1) {
+        const int k = __builtin_ctz(len);
+        if (tid < 64) {
+            const int j = ((tid >> k) << (k + 1)) | (tid & ((1 << k) - 1));
+            const int o = j | (1 << k);
+            const float a = smem[j], b = smem[o];
+            smem[j] = a + b;
+            smem[o] = a - b;
+        }
+        __syncthreads();
+    }
+    smem[tid] *= 0.08838834764831844f;  // 1/sqrt(128)
+}
+
+// Orthonormal WHT-128 on a row held as float4 per lane (lane l holds dims 4l..4l+3).
+// Same butterfly as smem_wht128; used to inverse-WHT the attention output (H is self-inverse).
+__device__ __forceinline__ void wht128_f4(float4& v, int lane) {
+    float t;
+    t = v.x + v.y; v.y = v.x - v.y; v.x = t;  // len=1, pairs (0,1)(2,3)
+    t = v.z + v.w; v.w = v.z - v.w; v.z = t;
+    t = v.x + v.z; v.z = v.x - v.z; v.x = t;  // len=2, pairs (0,2)(1,3)
+    t = v.y + v.w; v.w = v.y - v.w; v.y = t;
+#pragma unroll
+    for (int len = 4; len < 128; len <<= 1) {  // cross-lane stages via shfl_xor
+        const int mask = len >> 2;
+        const float4 b = make_float4(__shfl_xor(v.x, mask, 32), __shfl_xor(v.y, mask, 32),
+                                     __shfl_xor(v.z, mask, 32), __shfl_xor(v.w, mask, 32));
+        if ((lane & mask) == 0) {  // leader lane keeps the sum
+            v.x += b.x; v.y += b.y; v.z += b.z; v.w += b.w;
+        } else {  // partner lane computes the difference (b - v)
+            v.x = b.x - v.x; v.y = b.y - v.y; v.z = b.z - v.z; v.w = b.w - v.w;
+        }
+    }
+    v *= 0.08838834764831844f;  // 1/sqrt(128)
+}
+
+__device__ __forceinline__ void load_i8x4(const uint8_t* p, float scale, float& x0, float& x1, float& x2, float& x3) {
+    const int8_t* pi = reinterpret_cast<const int8_t*>(p);
+    x0 = static_cast<float>(pi[0]) * scale;
+    x1 = static_cast<float>(pi[1]) * scale;
+    x2 = static_cast<float>(pi[2]) * scale;
+    x3 = static_cast<float>(pi[3]) * scale;
+}
+
+// Symmetric INT8 code for the WHT'd row smem[0..127] holds; tid holds one entry.
+// Codes: codes[(kh*total_slots + slot)*d + tid]; scale: scales[kh*total_slots + slot] (f32).
+__device__ __forceinline__ void store_row_i8(
+    const float* smem, uint8_t* codes, float* scales, int tid, int kh,
+    int total_slots, int slot, int d, float* rmax) {
+    float amax = wave_reduce_max(fabsf(smem[tid]));
+    if ((tid & 31) == 0) rmax[tid >> 5] = amax;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int w = 0; w < (blockDim.x >> 5); ++w) tot = fmaxf(tot, rmax[w]);
+    __syncthreads();  // rmax is reused for the next row (V)
+    const float scale = tot > 0.0f ? tot / 127.0f : 0.0f;
+    const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+    float c = rintf(smem[tid] * inv);
+    c = fminf(fmaxf(c, -127.0f), 127.0f);
+    const long long off = (static_cast<long long>(kh) * total_slots + slot) * d + tid;
+    codes[off] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(c)));
+    if (tid == 0) scales[kh * total_slots + slot] = scale;
+}
+
+// Accumulate one split of the attention for d == 128, full layers: direct slot == position,
+// keys/values dequantized on read, PV kept in WHT space (inverse WHT happens at the end).
+__device__ __forceinline__ void attn_accum_d128_i8(
+    const uint8_t* k_base, const uint8_t* v_base, const float* ks_base, const float* vs_base,
+    int lo, int hi, int lane4,
+    float q0, float q1, float q2, float q3,
+    float& m, float& l, float& acc0, float& acc1, float& acc2, float& acc3) {
+    int kp = lo;
+    for (; kp + 4 <= hi; kp += 4) {
+        const float sk0 = ks_base[kp], sk1 = ks_base[kp + 1], sk2 = ks_base[kp + 2], sk3 = ks_base[kp + 3];
+        const float sv0 = vs_base[kp], sv1 = vs_base[kp + 1], sv2 = vs_base[kp + 2], sv3 = vs_base[kp + 3];
+        const long long o0 = static_cast<long long>(kp) * 128 + lane4;
+        const long long o1 = static_cast<long long>(kp + 1) * 128 + lane4;
+        const long long o2 = static_cast<long long>(kp + 2) * 128 + lane4;
+        const long long o3 = static_cast<long long>(kp + 3) * 128 + lane4;
+        float k0, k1, k2, k3;
+        load_i8x4(k_base + o0, sk0, k0, k1, k2, k3);
+        float s0 = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
+        load_i8x4(k_base + o1, sk1, k0, k1, k2, k3);
+        float s1 = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
+        load_i8x4(k_base + o2, sk2, k0, k1, k2, k3);
+        float s2 = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
+        load_i8x4(k_base + o3, sk3, k0, k1, k2, k3);
+        float s3 = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            s0 += __shfl_xor(s0, mask, 32);
+            s1 += __shfl_xor(s1, mask, 32);
+            s2 += __shfl_xor(s2, mask, 32);
+            s3 += __shfl_xor(s3, mask, 32);
+        }
+        const float m_tile = fmaxf(fmaxf(s0, s1), fmaxf(s2, s3));
+        const float m_new = fmaxf(m, m_tile);
+        const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+        const float p0 = expf(s0 - m_new);
+        const float p1 = expf(s1 - m_new);
+        const float p2 = expf(s2 - m_new);
+        const float p3 = expf(s3 - m_new);
+        l = l * alpha + ((p0 + p1) + (p2 + p3));
+        float v0, v1, v2, v3;
+        load_i8x4(v_base + o0, sv0, v0, v1, v2, v3);
+        float a0 = p0 * v0, a1 = p0 * v1, a2 = p0 * v2, a3 = p0 * v3;
+        load_i8x4(v_base + o1, sv1, v0, v1, v2, v3);
+        a0 = fmaf(p1, v0, a0); a1 = fmaf(p1, v1, a1); a2 = fmaf(p1, v2, a2); a3 = fmaf(p1, v3, a3);
+        load_i8x4(v_base + o2, sv2, v0, v1, v2, v3);
+        a0 = fmaf(p2, v0, a0); a1 = fmaf(p2, v1, a1); a2 = fmaf(p2, v2, a2); a3 = fmaf(p2, v3, a3);
+        load_i8x4(v_base + o3, sv3, v0, v1, v2, v3);
+        a0 = fmaf(p3, v0, a0); a1 = fmaf(p3, v1, a1); a2 = fmaf(p3, v2, a2); a3 = fmaf(p3, v3, a3);
+        acc0 = fmaf(acc0, alpha, a0);
+        acc1 = fmaf(acc1, alpha, a1);
+        acc2 = fmaf(acc2, alpha, a2);
+        acc3 = fmaf(acc3, alpha, a3);
+        m = m_new;
+    }
+    for (; kp < hi; ++kp) {
+        const float sk = ks_base[kp], sv = vs_base[kp];
+        const long long off = static_cast<long long>(kp) * 128 + lane4;
+        float k0, k1, k2, k3;
+        load_i8x4(k_base + off, sk, k0, k1, k2, k3);
+        float s = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
+        s = wave_reduce_sum(s);
+        const float m_new = fmaxf(m, s);
+        const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+        const float beta = expf(s - m_new);
+        l = l * alpha + beta;
+        float v0, v1, v2, v3;
+        load_i8x4(v_base + off, sv, v0, v1, v2, v3);
+        acc0 = fmaf(acc0, alpha, beta * v0);
+        acc1 = fmaf(acc1, alpha, beta * v1);
+        acc2 = fmaf(acc2, alpha, beta * v2);
+        acc3 = fmaf(acc3, alpha, beta * v3);
+        m = m_new;
+    }
+}
+
+}  // namespace
+
+// Fused QKV norm+rope with i8_wht cache write (full-attention layers).
+// q_out is the WHT-rotated Q in f32; K/V are WHT'd, quantized to INT8 with per-position f32 scales.
+extern "C" __global__ void __launch_bounds__(kBlock) mg_qk_norm_rope_i8(
+    const void* q_in, const void* k_in, const void* v_in,
+    float* q_out, uint8_t* k_cache, uint8_t* v_cache,
+    float* kscale, float* vscale,
+    int rows, int n_q, int n_kv, int d, int pos0_arg, int total_slots,
+    float eps, float theta, int window, int q_kind, int k_kind, int v_kind,
+    const int32_t* pos0_ptr) {
+    if (d != 128) return;  // WHT-128 only; the Zig side guards this
+    if (window != 0) return;  // full-attention layers only; sliding stays bf16
+    const int pos0 = pos0_ptr ? *pos0_ptr : pos0_arg;
+    const int r = blockIdx.y;
+    const int h = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int half = d >> 1;
+    const bool is_q = (h < n_q);
+    const int kh = is_q ? h : h - n_q;
+    if (!is_q && kh >= n_kv) return;
+    const int slot = pos0 + r;  // direct: window 0
+    __shared__ float smem[256];
+    __shared__ float rsum[8];
+    __shared__ float rmax[8];
+
+    if (is_q) {
+        const float v = load(q_in, q_kind, (static_cast<long long>(r) * n_q + h) * d + tid);
+        const float sq = wave_reduce_sum(v * v);
+        if ((tid & 31) == 0) rsum[tid >> 5] = sq;
+        __syncthreads();
+        float tot = 0.0f;
+        for (int w = 0; w < (d + 31) >> 5; ++w) tot += rsum[w];
+        const float inv = rsqrtf(tot / static_cast<float>(d) + eps);
+        smem[tid] = v * inv;
+        __syncthreads();
+        if (tid < half) {
+            float o0 = smem[tid], o1 = smem[tid + half];
+            if (theta > 0.0f) {
+                const float inv_freq = exp2f(static_cast<float>(-2 * tid) / static_cast<float>(d) * log2f(theta));
+                const float angle = static_cast<float>(pos0 + r) * inv_freq;
+                float s, c;
+                sincosf(angle, &s, &c);
+                const float x0 = o0, x1 = o1;
+                o0 = fmaf(x0, c, -x1 * s);
+                o1 = fmaf(x1, c, x0 * s);
+            }
+            smem[tid] = o0;
+            smem[tid + half] = o1;
+        }
+        __syncthreads();
+        smem_wht128(smem, tid);
+        q_out[(static_cast<long long>(r) * n_q + h) * d + tid] = smem[tid];
+        return;
+    }
+
+    // K: norm + rope + WHT + quantize
+    {
+        const float v = load(k_in, k_kind, (static_cast<long long>(r) * n_kv + kh) * d + tid);
+        const float sq = wave_reduce_sum(v * v);
+        if ((tid & 31) == 0) rsum[tid >> 5] = sq;
+        __syncthreads();
+        float tot = 0.0f;
+        for (int w = 0; w < (d + 31) >> 5; ++w) tot += rsum[w];
+        const float inv = rsqrtf(tot / static_cast<float>(d) + eps);
+        smem[tid] = v * inv;
+        __syncthreads();
+        if (tid < half) {
+            float o0 = smem[tid], o1 = smem[tid + half];
+            if (theta > 0.0f) {
+                const float inv_freq = exp2f(static_cast<float>(-2 * tid) / static_cast<float>(d) * log2f(theta));
+                const float angle = static_cast<float>(pos0 + r) * inv_freq;
+                float s, c;
+                sincosf(angle, &s, &c);
+                const float x0 = o0, x1 = o1;
+                o0 = fmaf(x0, c, -x1 * s);
+                o1 = fmaf(x1, c, x0 * s);
+            }
+            smem[tid] = o0;
+            smem[tid + half] = o1;
+        }
+        __syncthreads();
+        smem_wht128(smem, tid);
+        store_row_i8(smem, k_cache, kscale, tid, kh, total_slots, slot, d, rmax);
+    }
+    // V: raw (no norm, no rope — mirrors the bf16 kernel) + WHT + quantize
+    smem[tid] = load(v_in, v_kind, (static_cast<long long>(r) * n_kv + kh) * d + tid);
+    __syncthreads();
+    smem_wht128(smem, tid);
+    store_row_i8(smem, v_cache, vscale, tid, kh, total_slots, slot, d, rmax);
+}
+
+// i8_wht causal attention for full-attention layers: dequantized K/V, online softmax,
+// PV in WHT space, inverse WHT on the output row (or via the reduce kernel when split).
+extern "C" __global__ void __launch_bounds__(kAttnThreads) mg_causal_attn_i8(
+    const float* q_in, const uint8_t* k_cache, const uint8_t* v_cache,
+    const float* kscale, const float* vscale,
+    float* out, float* part_ml, float* part_acc,
+    int rows, int n_q, int n_kv, int d, int pos0_arg, int total_slots,
+    float sm_scale, int num_splits, const int32_t* pos0_ptr) {
+    if (d != 128) return;  // WHT-128 only; the Zig side guards this
+    const int pos0 = pos0_ptr ? *pos0_ptr : pos0_arg;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h = static_cast<int>(blockIdx.x) * kAttnWarps + warp;
+    const int r = static_cast<int>(blockIdx.y);
+    const int sp = static_cast<int>(blockIdx.z);
+    if (h >= n_q || r >= rows || sp >= num_splits) return;
+
+    const int gqa = n_q / n_kv;
+    const int kh = h / gqa;
+    const int q_pos = pos0 + r;
+    const int k_end = q_pos + 1;  // full attention: everything before q_pos
+    const int chunk = (k_end + num_splits - 1) / num_splits;
+    const int k_lo = sp * chunk;
+    const int k_hi = (k_lo + chunk < k_end) ? (k_lo + chunk) : k_end;
+
+    const float* q_row = q_in + (static_cast<long long>(r) * n_q + h) * d;
+    float* o_row = out + (static_cast<long long>(r) * n_q + h) * d;
+    const long long part_idx = (static_cast<long long>(sp) * rows + r) * n_q + h;
+
+    const uint8_t* k_base = k_cache + static_cast<long long>(kh) * total_slots * d;
+    const uint8_t* v_base = v_cache + static_cast<long long>(kh) * total_slots * d;
+    const float* ks_base = kscale + static_cast<long long>(kh) * total_slots;
+    const float* vs_base = vscale + static_cast<long long>(kh) * total_slots;
+
+    if (k_lo >= k_hi) {
+        if (num_splits > 1) {
+            if (lane == 0) {
+                part_ml[part_idx * 2] = -INFINITY;
+                part_ml[part_idx * 2 + 1] = 0.0f;
+            }
+            float* a_row = part_acc + part_idx * d;
+            for (int col = lane; col < d; col += 32) a_row[col] = 0.0f;
+        } else {
+            for (int col = lane; col < d; col += 32) o_row[col] = 0.0f;
+        }
+        return;
+    }
+
+    const int lane4 = lane << 2;
+    const float4 qv = *reinterpret_cast<const float4*>(q_row + lane4);
+    const float q0 = qv.x * sm_scale;
+    const float q1 = qv.y * sm_scale;
+    const float q2 = qv.z * sm_scale;
+    const float q3 = qv.w * sm_scale;
+    float m = -INFINITY, l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    attn_accum_d128_i8(k_base, v_base, ks_base, vs_base, k_lo, k_hi, lane4,
+                       q0, q1, q2, q3, m, l, acc0, acc1, acc2, acc3);
+    if (num_splits > 1) {
+        if (lane == 0) {
+            part_ml[part_idx * 2] = m;
+            part_ml[part_idx * 2 + 1] = l;
+        }
+        *reinterpret_cast<float4*>(part_acc + part_idx * 128 + lane4) = make_float4(acc0, acc1, acc2, acc3);
+    } else {
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        float4 res = make_float4(acc0 * inv_l, acc1 * inv_l, acc2 * inv_l, acc3 * inv_l);
+        wht128_f4(res, lane);  // inverse WHT back to the original basis
+        *reinterpret_cast<float4*>(o_row + lane4) = res;
+    }
+}
+
+// Merge split partials (WHT space) and inverse-WHT the output row. d == 128 only.
+extern "C" __global__ void __launch_bounds__(kAttnThreads) mg_causal_attn_reduce_i8(
+    const float* part_ml, const float* part_acc, float* out,
+    int rows, int n_q, int d, int num_splits) {
+    if (d != 128) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h = static_cast<int>(blockIdx.x) * kAttnWarps + warp;
+    const int r = static_cast<int>(blockIdx.y);
+    if (h >= n_q || r >= rows) return;
+
+    const long long hr_stride = static_cast<long long>(rows) * n_q;
+    const long long base_hr = static_cast<long long>(r) * n_q + h;
+    float* o_row = out + base_hr * d;
+    const int lane4 = lane << 2;
+    float m = -INFINITY, l = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int sp = 0; sp < num_splits; ++sp) {
+        const long long p_idx = static_cast<long long>(sp) * hr_stride + base_hr;
+        const float ms = part_ml[p_idx * 2];
+        const float ls = part_ml[p_idx * 2 + 1];
+        if (ls <= 0.0f) continue;
+        const float m_new = fmaxf(m, ms);
+        const float alpha = (m == -INFINITY) ? 0.0f : expf(m - m_new);
+        const float beta = expf(ms - m_new);
+        l = l * alpha + ls * beta;
+        const float4 pv = *reinterpret_cast<const float4*>(part_acc + p_idx * 128 + lane4);
+        acc0 = fmaf(acc0, alpha, beta * pv.x);
+        acc1 = fmaf(acc1, alpha, beta * pv.y);
+        acc2 = fmaf(acc2, alpha, beta * pv.z);
+        acc3 = fmaf(acc3, alpha, beta * pv.w);
+        m = m_new;
+    }
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float4 res = make_float4(acc0 * inv_l, acc1 * inv_l, acc2 * inv_l, acc3 * inv_l);
+    wht128_f4(res, lane);
+    *reinterpret_cast<float4*>(o_row + lane4) = res;
+}
