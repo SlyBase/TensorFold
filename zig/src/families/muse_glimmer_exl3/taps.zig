@@ -5,9 +5,10 @@ const lanes = @import("lanes");
 const serve = @import("hip_serve");
 
 pub const max_taps = serve.draft_config.max_layers;
-pub const max_streams: usize = 4;
+pub const max_streams: usize = 16;
 pub const tap_window = serve.draft_config.tap_window;
 /// Ring rows >= tap_window + max block (2048 + 16 = 2064); 2304 -> 153.3 MiB/stream for 5*6656*2 B/row.
+/// x16 streams therefore keep about 2.3 GiB of tap rings (only allocated when a drafter is loaded).
 pub const default_ring_rows: usize = tap_window + 256;
 
 /// Validate active stream slot against allocated stream count (1..max_streams).
@@ -175,26 +176,26 @@ test "TapRing bounds match Muse 5x6656 bf16 geometry and reject overwritten or m
     try checkFeatures(&muse_taps, &muse_taps, 0, 5000, default_ring_rows, 5000 - default_ring_rows, 16);
 }
 
-test "TapRing per-stream slot bounds, offsets, and isolated state for c=1..4" {
+test "TapRing per-stream slot bounds, offsets, and isolated state for c=1..16" {
     const per_slot = default_ring_rows * 5 * 6656 * 2;
-    try std.testing.expectEqual(@as(usize, 4), max_streams);
+    try std.testing.expectEqual(@as(usize, 16), max_streams);
     try std.testing.expectError(error.InvalidStreamCount, checkSlot(0, 0));
     try std.testing.expectError(error.InvalidStreamCount, checkSlot(max_streams + 1, 0));
     try std.testing.expectError(error.InvalidStreamSlot, checkSlot(1, 1));
-    try std.testing.expectError(error.InvalidStreamSlot, checkSlot(4, 4));
-    for (0..4) |s| {
-        const off = try slotByteOffset(4, s, default_ring_rows, 5, 6656);
+    try std.testing.expectError(error.InvalidStreamSlot, checkSlot(16, 16));
+    for (0..16) |s| {
+        const off = try slotByteOffset(16, s, default_ring_rows, 5, 6656);
         try std.testing.expectEqual(s * per_slot, off);
     }
-    try std.testing.expectEqual(@as(usize, 613416960), 4 * per_slot);
-    try std.testing.expectError(error.InvalidStreamSlot, slotByteOffset(4, 4, default_ring_rows, 5, 6656));
+    try std.testing.expectEqual(@as(usize, 2453667840), 16 * per_slot);
+    try std.testing.expectError(error.InvalidStreamSlot, slotByteOffset(16, 16, default_ring_rows, 5, 6656));
 
     var tr: TapRing = .{
         .buf = undefined,
         .rows = default_ring_rows,
         .n_taps = 5,
         .hidden = 6656,
-        .streams = 4,
+        .streams = 16,
         .layers = .{ 1, 13, 25, 37, 49, 0, 0, 0 },
     };
     try tr.noteWrite(0, 100, 8);
