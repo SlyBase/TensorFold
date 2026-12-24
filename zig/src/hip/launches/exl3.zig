@@ -541,8 +541,7 @@ pub fn denseWide(
     n: usize,
     s: S,
 ) Error!void {
-    const wi = groupWidthIndex(t.halves) orelse return invalid("exl3 dense_wide width");
-    const rb = rowBucketIndex(rows) orelse return invalid("exl3 dense_wide rows");
+    const wi = widthIndex(t.halves) orelse return invalid("exl3 dense_wide width");
     if (!fits(rows, k, n) or (y_kind != 0 and y_kind != 2)) return invalid("exl3 dense_wide");
     const most: u64 = std.math.maxInt(c_longlong);
     if (t.stride_k > most or t.stride_nb > most) return invalid("exl3 dense_wide strides");
@@ -557,7 +556,9 @@ pub fn denseWide(
     try a.add(@as(c_int, @intCast(rows)));
     try a.add(@as(c_int, @intCast(k)));
     try a.add(@as(c_int, @intCast(n)));
-    try l.go(l.exl3.dense_wide[wi][rb], dim(n / 128, 1, 1), dim(512, 1, 1), 0, s, &a);
+    // The dense_wide_k{d}_m{d} symbols are not in the HIP build; the WK=8 linear
+    // kernel carries the same 2x8 wide math with the identical argument layout.
+    try l.go(l.exl3.linear[wi][1], dim(n / 128, 1, 1), dim(256, 1, 1), sharedBytes(8, rows), s, &a);
 }
 
 test {

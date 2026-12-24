@@ -1,4 +1,5 @@
 //! Build-time HIP code objects, not runtime compilation or CUDA image aliases.
+const std = @import("std");
 const abi = @import("abi.zig");
 const runtime = @import("runtime.zig");
 const code_object = @import("code_object.zig");
@@ -29,11 +30,11 @@ pub const Module = struct {
     /// silently returning zeros. Used only for EXL3 paths that a dense mul24 checkpoint does not take.
     pub fn optionalFunction(self: Module, name: [:0]const u8) runtime.Error!Function {
         var handle: abi.Function = null;
-        if (self.r.api.hipModuleGetFunction(&handle, self.handle, name.ptr) != 0) {
-            return .{ .r = self.r, .handle = null };
+        if (self.r.api.hipModuleGetFunction(&handle, self.handle, name.ptr) != 0 or handle == null) {
+            std.debug.print("[tf] optional kernel missing: {s}\n", .{name});
+            return .{ .r = self.r, .handle = null, .name = name };
         }
-        if (handle == null) return .{ .r = self.r, .handle = null };
-        return .{ .r = self.r, .handle = handle };
+        return .{ .r = self.r, .handle = handle, .name = name };
     }
 
     pub fn global(self: Module, name: [:0]const u8) runtime.Error!Global {
@@ -46,17 +47,19 @@ pub const Module = struct {
 
     pub fn function(self: Module, name: [:0]const u8) runtime.Error!Function {
         var handle: abi.Function = null;
-        if (self.r.api.hipModuleGetFunction(&handle, self.handle, name.ptr) != 0) {
-            return .{ .r = self.r, .handle = null };
+        if (self.r.api.hipModuleGetFunction(&handle, self.handle, name.ptr) != 0 or handle == null) {
+            std.debug.print("[tf] kernel missing: {s}\n", .{name});
+            return .{ .r = self.r, .handle = null, .name = name };
         }
-        if (handle == null) return error.Invalid;
-        return .{ .r = self.r, .handle = handle };
+        return .{ .r = self.r, .handle = handle, .name = name };
     }
 };
 
 pub const Function = struct {
     r: *const runtime.Runtime,
     handle: abi.Function,
+    /// Symbol name, only for diagnostics when a handle is null or a launch fails.
+    name: [:0]const u8 = "",
 
     pub fn attribute(self: Function, a: abi.FunctionAttribute) runtime.Error!c_int {
         var v: c_int = 0;
@@ -76,7 +79,6 @@ pub const Function = struct {
 pub const Global = struct { address: u64, len: usize };
 
 test "unknown architecture is refused before invoking HIP" {
-    const std = @import("std");
     const r: runtime.Runtime = undefined;
     const bytes align(8) = [_]u8{1};
     const images = [_]code_object.Image{.{ .arch = "gfx1151", .bytes = &bytes }};
@@ -84,7 +86,6 @@ test "unknown architecture is refused before invoking HIP" {
 }
 
 test "selected code object reaches HIP and preserves driver failure" {
-    const std = @import("std");
     const Mock = struct {
         fn load(_: *abi.Module, image: [*]const u8) callconv(.c) abi.Result {
             return if (image[0] == 2) 1 else 0;

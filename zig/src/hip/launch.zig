@@ -33,6 +33,10 @@ pub const most_yz: u32 = 65535;
 
 pub fn launch(f: Function, cfg: Config, stream: Stream, args: *Args) runtime.Error!void {
     try cfg.validate();
+    if (f.handle == null) {
+        std.debug.print("[tf] NULL kernel handle launch: {s}\n", .{f.name});
+        return error.HipFailed;
+    }
     if (f.r != stream.r) return error.Invalid;
     const g = cfg.grid;
     const b = cfg.block;
