@@ -54,7 +54,9 @@ pub const Runtime = struct {
 };
 
 pub fn check(result: abi.Result) Error!void {
-    if (result != 0) return error.HipFailed;
+    if (result != 0) {
+        return error.HipFailed;
+    }
 }
 
 test "complete runtime refuses absent library" {

@@ -327,6 +327,25 @@ tf_exl3_rot_in(const void* x, int x_kind, const __half* suh, __half* xh, int K) 
     rot_block(x, x_kind, at, suh, k, xh, at, lane);
 }
 
+// Grouped input rotation: up to four projections share x [rows, k], one launch, member blockIdx.z.
+// The arguments match Exl3RotGroupArgs in dense.hpp (and the Zig RotGroupArgs).
+struct Exl3RotGroupArgs {
+    const void* x;
+    const __half* suh[4];
+    __half* xh[4];
+    int x_kind;
+    int K;
+};
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_exl3_rot_group(Exl3RotGroupArgs a) {
+    const int blk = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (blk * 128 >= a.K) return;
+    const long long k = blk * 128 + 4 * lane;
+    const long long at = (long long)blockIdx.y * a.K + k;
+    rot_block(a.x, a.x_kind, at, a.suh[blockIdx.z], k, a.xh[blockIdx.z], at, lane);
+}
+
 // rot_in for a pair a grid row: input row p / x_div, its expert's suh (row e of [experts, K]); no expert: zeros.
 extern "C" __global__ void __launch_bounds__(128)
 tf_exl3_rot_in_routed(const void* x, int x_kind, int x_div, const __half* suh, const int* ids, int experts,

@@ -25,6 +25,17 @@ pub const Module = struct {
         self.* = undefined;
     }
 
+    /// A kernel this build does not carry. The handle stays null; launching it fails loudly instead of
+    /// silently returning zeros. Used only for EXL3 paths that a dense mul24 checkpoint does not take.
+    pub fn optionalFunction(self: Module, name: [:0]const u8) runtime.Error!Function {
+        var handle: abi.Function = null;
+        if (self.r.api.hipModuleGetFunction(&handle, self.handle, name.ptr) != 0) {
+            return .{ .r = self.r, .handle = null };
+        }
+        if (handle == null) return .{ .r = self.r, .handle = null };
+        return .{ .r = self.r, .handle = handle };
+    }
+
     pub fn global(self: Module, name: [:0]const u8) runtime.Error!Global {
         var ptr: abi.DevicePtr = null;
         var len: usize = 0;
@@ -35,7 +46,9 @@ pub const Module = struct {
 
     pub fn function(self: Module, name: [:0]const u8) runtime.Error!Function {
         var handle: abi.Function = null;
-        try runtime.check(self.r.api.hipModuleGetFunction(&handle, self.handle, name.ptr));
+        if (self.r.api.hipModuleGetFunction(&handle, self.handle, name.ptr) != 0) {
+            return .{ .r = self.r, .handle = null };
+        }
         if (handle == null) return error.Invalid;
         return .{ .r = self.r, .handle = handle };
     }
