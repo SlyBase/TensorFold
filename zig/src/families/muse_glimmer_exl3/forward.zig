@@ -20,24 +20,47 @@ pub fn layerSlots(cfg: Config, layer: usize, slots: usize) usize {
     return if (cfg.full[layer]) slots else @min(slots, cfg.window + 1);
 }
 
+/// KV cache element format. bf16 is the default everywhere; i8_wht stores the full-attention
+/// (global) layers as WHT-128-rotated symmetric INT8 with a per-position f32 scale. Sliding
+/// layers stay bf16 rings either way (same as the NVFP4 family: only the global pages 8-bit).
+pub const CacheFmt = enum {
+    bf16,
+    i8_wht,
+};
+
 pub const KvLayout = struct {
     layer_offsets: [config.max_layers]usize,
     layer_slots: [config.max_layers]usize,
+    layer_i8: [config.max_layers]bool,
+    layer_scale_offsets: [config.max_layers]usize,  // f32 element offset into the scale buffers
     total_bytes_one: usize,
+    scale_count: usize,  // f32 entries per scale buffer (kscale and vscale each)
 };
 
-fn computeKvLayout(cfg: Config, slots: usize) KvLayout {
+fn computeKvLayout(cfg: Config, slots: usize, fmt: CacheFmt) KvLayout {
     var lay: KvLayout = .{
         .layer_offsets = @splat(0),
         .layer_slots = @splat(0),
+        .layer_i8 = @splat(false),
+        .layer_scale_offsets = @splat(0),
         .total_bytes_one = 0,
+        .scale_count = 0,
     };
     var off: usize = 0;
     for (0..cfg.layers) |i| {
         const ls = layerSlots(cfg, i, slots);
         lay.layer_offsets[i] = off;
         lay.layer_slots[i] = ls;
-        off += cfg.kv_heads * ls * cfg.head_dim * 2;
+        const use_i8 = fmt == .i8_wht and cfg.full[i] and cfg.head_dim == 128;
+        lay.layer_i8[i] = use_i8;
+        if (use_i8) {
+            // Codes: 1 byte per element per kv head. Scales: 1 f32 per (kv head, slot).
+            off += cfg.kv_heads * ls * cfg.head_dim;
+            lay.layer_scale_offsets[i] = lay.scale_count;
+            lay.scale_count += cfg.kv_heads * ls;
+        } else {
+            off += cfg.kv_heads * ls * cfg.head_dim * 2;
+        }
     }
     lay.total_bytes_one = off;
     return lay;
@@ -53,6 +76,10 @@ pub fn kvStreamLayerOffset(lay: KvLayout, streams: usize, layers: usize, slot: u
 pub const KvCache = struct {
     k: hip.DeviceBuffer,
     v: hip.DeviceBuffer,
+    /// f32 per (kv head, slot) scales for the i8_wht layers; unused by bf16 layers.
+    kscale: hip.DeviceBuffer,
+    vscale: hip.DeviceBuffer,
+    fmt: CacheFmt = .bf16,
     slots: usize,
     streams: usize = 1,
     layers: usize,
@@ -60,18 +87,32 @@ pub const KvCache = struct {
     head_dim: usize,
     layer_offsets: [config.max_layers]usize,
     layer_slots: [config.max_layers]usize,
+    layer_i8: [config.max_layers]bool,
+    layer_scale_offsets: [config.max_layers]usize,
+    scale_count: usize,
     total_bytes_one: usize,
 
-    pub fn init(r: *const Runtime, cfg: Config, slots: usize, streams: usize) !KvCache {
+    pub fn init(r: *const Runtime, cfg: Config, slots: usize, streams: usize, fmt: CacheFmt) !KvCache {
         try taps_mod.checkSlot(streams, 0);
-        const lay = computeKvLayout(cfg, slots);
+        const lay = computeKvLayout(cfg, slots, fmt);
         const total = try std.math.mul(usize, lay.total_bytes_one, streams);
         var k = try hip.DeviceBuffer.alloc(r, total);
         errdefer k.free();
-        const v = try hip.DeviceBuffer.alloc(r, total);
+        var v = try hip.DeviceBuffer.alloc(r, total);
+        errdefer v.free();
+        // At least one float so the buffers exist even when no layer is i8_wht.
+        const sc = if (lay.scale_count == 0) 1 else lay.scale_count;
+        const scale_bytes = try std.math.mul(usize, sc, 4);
+        var kscale = try hip.DeviceBuffer.alloc(r, scale_bytes);
+        errdefer kscale.free();
+        var vscale = try hip.DeviceBuffer.alloc(r, scale_bytes);
+        errdefer vscale.free();
         return .{
             .k = k,
             .v = v,
+            .kscale = kscale,
+            .vscale = vscale,
+            .fmt = fmt,
             .slots = slots,
             .streams = streams,
             .layers = cfg.layers,
@@ -79,11 +120,16 @@ pub const KvCache = struct {
             .head_dim = cfg.head_dim,
             .layer_offsets = lay.layer_offsets,
             .layer_slots = lay.layer_slots,
+            .layer_i8 = lay.layer_i8,
+            .layer_scale_offsets = lay.layer_scale_offsets,
+            .scale_count = lay.scale_count,
             .total_bytes_one = lay.total_bytes_one,
         };
     }
 
     pub fn deinit(c: *KvCache) void {
+        c.vscale.free();
+        c.kscale.free();
         c.v.free();
         c.k.free();
         c.* = undefined;
@@ -102,14 +148,40 @@ pub const KvCache = struct {
     pub fn layerSlotCount(c: *const KvCache, layer: usize) usize {
         return c.layer_slots[layer];
     }
+
+    /// True when this layer's K/V are stored as i8_wht codes (+ scales).
+    pub fn layerIsI8(c: *const KvCache, layer: usize) bool {
+        return layer < c.layers and c.layer_i8[layer];
+    }
+
+    /// Byte offset of the uint8 i8 codes of `slot`'s `layer` inside the k/v buffer.
+    pub fn layerCodesSlot(c: *const KvCache, base: hip.DeviceBuffer, slot: usize, layer: usize) !u64 {
+        try taps_mod.checkSlot(c.streams, slot);
+        if (layer >= c.layers) return error.InvalidLayer;
+        if (!c.layer_i8[layer]) return error.NotI8Layer;
+        return base.base() + slot * c.total_bytes_one + c.layer_offsets[layer];
+    }
+
+    /// f32 element offset of this layer's scales inside a scale buffer (k and v share the layout).
+    pub fn layerScaleOffset(c: *const KvCache, layer: usize) usize {
+        if (layer >= c.layers) return 0;
+        return c.layer_scale_offsets[layer];
+    }
 };
 
-pub fn kvBytesFor(cfg: Config, slots: usize, streams: usize) usize {
-    return computeKvLayout(cfg, slots).total_bytes_one * 2 * streams;
+pub fn kvBytesWithFmt(cfg: Config, slots: usize, streams: usize, fmt: CacheFmt) usize {
+    const lay = computeKvLayout(cfg, slots, fmt);
+    const kv = lay.total_bytes_one * 2 * streams;  // k + v buffers
+    const scales = lay.scale_count * 8 * streams;  // kscale + vscale, f32 each
+    return kv + scales;
 }
 
-pub fn kvBytes(cfg: Config, slots: usize) usize {
-    return kvBytesFor(cfg, slots, 1);
+pub fn kvBytesFor(cfg: Config, slots: usize, streams: usize, fmt: CacheFmt) usize {
+    return kvBytesWithFmt(cfg, slots, streams, fmt);
+}
+
+pub fn kvBytes(cfg: Config, slots: usize, fmt: CacheFmt) usize {
+    return kvBytesWithFmt(cfg, slots, 1, fmt);
 }
 
 /// Optional hooks for DFlash2 tap capture and non-final prefill chunk skips.
@@ -203,15 +275,33 @@ pub fn forwardOpts(
         const v = qkvg[2];
         const g = qkvg[3];
 
-        const kc = try kv.layerPtrSlot(kv.k, opts.stream_slot, i);
-        const vc = try kv.layerPtrSlot(kv.v, opts.stream_slot, i);
         const lslots = kv.layerSlotCount(i);
         const win = cfg.windowPast(i);
+        const i8_layer = kv.fmt == .i8_wht and kv.layerIsI8(i);
         // Only stage sliding layers when wrapping (or forced); avoids splitting online softmax at pos0 under <= 2048.
-        const needs_stage = resolveSlidingStage(win, rows, pos0, lslots, opts.pos0_dev, opts.sliding_stage);
-        const k_stage: u64 = if (needs_stage) try o.arena.take(rows * kv_dim * 2) else 0;
-        const v_stage: u64 = if (needs_stage) try o.arena.take(rows * kv_dim * 2) else 0;
-        try mgl.qkNormRopePos(o.l, q.ptr, @backingInt(q.kind), k.ptr, @backingInt(k.kind), v.ptr, @backingInt(v.kind), q_rot, kc, vc, k_stage, v_stage, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, eps, cfg.ropeTheta(i), win, opts.pos0_dev, o.stream);
+        const needs_stage = !i8_layer and resolveSlidingStage(win, rows, pos0, lslots, opts.pos0_dev, opts.sliding_stage);
+        var kc: u64 = 0;
+        var vc: u64 = 0;
+        var k_stage: u64 = 0;
+        var v_stage: u64 = 0;
+        var ks: u64 = 0;
+        var vs: u64 = 0;
+        if (i8_layer) {
+            // Full-attention layers: codes + scales, direct slot writes, no staging.
+            kc = try kv.layerCodesSlot(kv.k, opts.stream_slot, i);
+            vc = try kv.layerCodesSlot(kv.v, opts.stream_slot, i);
+            ks = kv.kscale.base() + @as(u64, @intCast(kv.layerScaleOffset(i) * 4));
+            vs = kv.vscale.base() + @as(u64, @intCast(kv.layerScaleOffset(i) * 4));
+            try mgl.qkNormRopePosI8(o.l, q.ptr, @backingInt(q.kind), k.ptr, @backingInt(k.kind), v.ptr, @backingInt(v.kind), q_rot, kc, vc, ks, vs, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, eps, cfg.ropeTheta(i), opts.pos0_dev, o.stream);
+        } else {
+            kc = try kv.layerPtrSlot(kv.k, opts.stream_slot, i);
+            vc = try kv.layerPtrSlot(kv.v, opts.stream_slot, i);
+            if (needs_stage) {
+                k_stage = try o.arena.take(rows * kv_dim * 2);
+                v_stage = try o.arena.take(rows * kv_dim * 2);
+            }
+            try mgl.qkNormRopePos(o.l, q.ptr, @backingInt(q.kind), k.ptr, @backingInt(k.kind), v.ptr, @backingInt(v.kind), q_rot, kc, vc, k_stage, v_stage, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, eps, cfg.ropeTheta(i), win, opts.pos0_dev, o.stream);
+        }
 
         // PR #11120: on non-final single-slot prefill chunks, break after layer 51 writes K/V (unless tapped).
         if (opts.kv_only_final_layer and i + 1 == cfg.layers and (opts.taps == null or opts.taps.?.slotOf(i) == null)) {
@@ -221,17 +311,25 @@ pub fn forwardOpts(
             break;
         }
 
-        if (mgl.canUseWmmaPrefillAttn(o.l.dense.wmma12, o.prefill, o.window, rows, cfg.heads, cfg.kv_heads, cfg.head_dim)) {
-            try mgl.causalAttnWmma12(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, o.stream);
-        } else {
-            const max_klen = if (win > 0) @min(pos0 + rows, win + 1) else (pos0 + rows);
-            const splits = if (win > 0) 1 else if (opts.attn_splits > 0) opts.attn_splits else mgl.attnSplits(rows, cfg.heads, max_klen);
+        if (i8_layer) {
+            // No wmma12 prefill kernel for i8_wht (bf16-only); the pos path inverse-WHTs the output.
+            const splits = if (opts.attn_splits > 0) opts.attn_splits else mgl.attnSplits(rows, cfg.heads, pos0 + rows);
             const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * 2) else 0;
             const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * cfg.head_dim) else 0;
-            try mgl.causalAttnPos(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, part_ml, part_acc, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, splits, opts.pos0_dev, o.stream);
-        }
-        if (needs_stage) {
-            try mgl.kvCommitPos(o.l, k_stage, v_stage, kc, vc, rows, cfg.kv_heads, cfg.head_dim, pos0, lslots, win, opts.pos0_dev, o.stream);
+            try mgl.causalAttnPosI8(o.l, q_rot, kc, vc, ks, vs, att_f32, part_ml, part_acc, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, splits, opts.pos0_dev, o.stream);
+        } else {
+            if (mgl.canUseWmmaPrefillAttn(o.l.dense.wmma12, o.prefill, o.window, rows, cfg.heads, cfg.kv_heads, cfg.head_dim)) {
+                try mgl.causalAttnWmma12(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, o.stream);
+            } else {
+                const max_klen = if (win > 0) @min(pos0 + rows, win + 1) else (pos0 + rows);
+                const splits = if (win > 0) 1 else if (opts.attn_splits > 0) opts.attn_splits else mgl.attnSplits(rows, cfg.heads, max_klen);
+                const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * 2) else 0;
+                const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * cfg.head_dim) else 0;
+                try mgl.causalAttnPos(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, part_ml, part_acc, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, splits, opts.pos0_dev, o.stream);
+            }
+            if (needs_stage) {
+                try mgl.kvCommitPos(o.l, k_stage, v_stage, kc, vc, rows, cfg.kv_heads, cfg.head_dim, pos0, lslots, win, opts.pos0_dev, o.stream);
+            }
         }
         try mgl.mulSigmoid(o.l, att_f32, g.ptr, @backingInt(g.kind), gate_bf16, rows * q_dim, o.stream);
 
@@ -372,19 +470,40 @@ pub fn forwardBatch(
             const v_seg = v.ptr + seg.row_off * kv_dim * v.kind.size();
             const q_rot_seg = q_rot + seg.row_off * q_dim * 4;
             const att_seg = att_f32 + seg.row_off * q_dim * 4;
-            const kc = try kv.layerPtrSlot(kv.k, seg.slot, i);
-            const vc = try kv.layerPtrSlot(kv.v, seg.slot, i);
-            const needs_stage = needsSlidingStage(win, seg.rows, seg.pos0, lslots);
-            const k_stage: u64 = if (needs_stage) try o.arena.take(seg.rows * kv_dim * 2) else 0;
-            const v_stage: u64 = if (needs_stage) try o.arena.take(seg.rows * kv_dim * 2) else 0;
-            try mgl.qkNormRopePos(o.l, q_seg, @backingInt(q.kind), k_seg, @backingInt(k.kind), v_seg, @backingInt(v.kind), q_rot_seg, kc, vc, k_stage, v_stage, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, eps, cfg.ropeTheta(i), win, 0, o.stream);
-            const max_klen = if (win > 0) @min(seg.pos0 + seg.rows, win + 1) else (seg.pos0 + seg.rows);
-            const splits = if (win > 0) 1 else mgl.attnSplits(seg.rows, cfg.heads, max_klen);
-            const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * 2) else 0;
-            const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * cfg.head_dim) else 0;
-            try mgl.causalAttnPos(o.l, q_rot_seg, kc, vc, k_stage, v_stage, att_seg, part_ml, part_acc, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, sm_scale, win, splits, 0, o.stream);
-            if (needs_stage) {
-                try mgl.kvCommitPos(o.l, k_stage, v_stage, kc, vc, seg.rows, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, win, 0, o.stream);
+            const i8_layer = kv.fmt == .i8_wht and kv.layerIsI8(i);
+            const needs_stage = !i8_layer and needsSlidingStage(win, seg.rows, seg.pos0, lslots);
+            var kc: u64 = 0;
+            var vc: u64 = 0;
+            var k_stage: u64 = 0;
+            var v_stage: u64 = 0;
+            var ks: u64 = 0;
+            var vs: u64 = 0;
+            if (i8_layer) {
+                kc = try kv.layerCodesSlot(kv.k, seg.slot, i);
+                vc = try kv.layerCodesSlot(kv.v, seg.slot, i);
+                ks = kv.kscale.base() + @as(u64, @intCast(kv.layerScaleOffset(i) * 4));
+                vs = kv.vscale.base() + @as(u64, @intCast(kv.layerScaleOffset(i) * 4));
+                try mgl.qkNormRopePosI8(o.l, q_seg, @backingInt(q.kind), k_seg, @backingInt(k.kind), v_seg, @backingInt(v.kind), q_rot_seg, kc, vc, ks, vs, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, eps, cfg.ropeTheta(i), 0, o.stream);
+                const splits = mgl.attnSplits(seg.rows, cfg.heads, seg.pos0 + seg.rows);
+                const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * 2) else 0;
+                const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * cfg.head_dim) else 0;
+                try mgl.causalAttnPosI8(o.l, q_rot_seg, kc, vc, ks, vs, att_seg, part_ml, part_acc, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, sm_scale, splits, 0, o.stream);
+            } else {
+                kc = try kv.layerPtrSlot(kv.k, seg.slot, i);
+                vc = try kv.layerPtrSlot(kv.v, seg.slot, i);
+                if (needs_stage) {
+                    k_stage = try o.arena.take(seg.rows * kv_dim * 2);
+                    v_stage = try o.arena.take(seg.rows * kv_dim * 2);
+                }
+                try mgl.qkNormRopePos(o.l, q_seg, @backingInt(q.kind), k_seg, @backingInt(k.kind), v_seg, @backingInt(v.kind), q_rot_seg, kc, vc, k_stage, v_stage, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, eps, cfg.ropeTheta(i), win, 0, o.stream);
+                const max_klen = if (win > 0) @min(seg.pos0 + seg.rows, win + 1) else (seg.pos0 + seg.rows);
+                const splits = if (win > 0) 1 else mgl.attnSplits(seg.rows, cfg.heads, max_klen);
+                const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * 2) else 0;
+                const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * cfg.head_dim) else 0;
+                try mgl.causalAttnPos(o.l, q_rot_seg, kc, vc, k_stage, v_stage, att_seg, part_ml, part_acc, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, sm_scale, win, splits, 0, o.stream);
+                if (needs_stage) {
+                    try mgl.kvCommitPos(o.l, k_stage, v_stage, kc, vc, seg.rows, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, win, 0, o.stream);
+                }
             }
         }
         try mgl.mulSigmoid(o.l, att_f32, g.ptr, @backingInt(g.kind), gate_bf16, total_rows * q_dim, o.stream);
@@ -443,22 +562,35 @@ test "kvBytes matches Muse-Glimmer-1.5-30B 39xsliding(2048)+13xfull math" {
     };
     for (0..52) |i| c.full[i] = (i % 4 == 3);
     // 13 full layers * 1024 B/tok + 39 sliding layers * 2048 * 1024 B
-    try std.testing.expectEqual(@as(usize, 13 * 32768 * 1024 + 39 * 2048 * 1024), kvBytes(c, 32768));
-    try std.testing.expectEqual(@as(usize, 1826619392), kvBytes(c, 131072)); // 1.70 GiB
-    try std.testing.expectEqual(@as(usize, 2808086528), kvBytes(c, 204800)); // 2.62 GiB
+    try std.testing.expectEqual(@as(usize, 13 * 32768 * 1024 + 39 * 2048 * 1024), kvBytes(c, 32768, .bf16));
+    try std.testing.expectEqual(@as(usize, 1826619392), kvBytes(c, 131072, .bf16)); // 1.70 GiB
+    try std.testing.expectEqual(@as(usize, 2808086528), kvBytes(c, 204800, .bf16)); // 2.62 GiB
     try std.testing.expectEqual(@as(usize, 2048), layerSlots(c, 0, 131072));
     try std.testing.expectEqual(@as(usize, 131072), layerSlots(c, 3, 131072));
     try std.testing.expectEqual(@as(usize, 512), layerSlots(c, 0, 512));
     try std.testing.expectEqual(@as(usize, 0), c.windowPast(3));
     try std.testing.expectEqual(@as(usize, 2047), c.windowPast(0));
     // Check non-overlapping layer offsets.
-    const lay = computeKvLayout(c, 131072);
+    const lay = computeKvLayout(c, 131072, .bf16);
     try std.testing.expectEqual(@as(usize, 1826619392 / 2), lay.total_bytes_one);
     try std.testing.expectEqual(@as(usize, 3 * 2048 * 512), lay.layer_offsets[3]);
     try std.testing.expectEqual(@as(usize, 3 * 2048 * 512 + 131072 * 512), lay.layer_offsets[4]);
+    // i8_wht: full layers store codes (1 B/elem) + per-position f32 scales, sliding stays bf16.
+    const li8 = computeKvLayout(c, 131072, .i8_wht);
+    try std.testing.expect(li8.layer_i8[3]);
+    try std.testing.expect(!li8.layer_i8[0]);
+    try std.testing.expectEqual(@as(usize, 3 * 2048 * 512), li8.layer_offsets[3]);  // layers 0..2 sliding bf16
+    try std.testing.expectEqual(@as(usize, 2 * 131072 * 128), li8.layer_offsets[4] - li8.layer_offsets[3]);  // layer 3: codes only
+    try std.testing.expectEqual(@as(usize, 0), li8.layer_scale_offsets[3]);  // no scales before the first full layer
+    try std.testing.expectEqual(@as(usize, 2 * 131072), li8.layer_scale_offsets[4]);
+    try std.testing.expectEqual(@as(usize, 13 * 2 * 131072), li8.scale_count);
+    try std.testing.expectEqual(@as(usize, 13 * 2 * 131072 * 128 + 39 * 2048 * 512), li8.total_bytes_one);
+    try std.testing.expectEqual(@as(usize, 981467136), kvBytes(c, 131072, .i8_wht));  // ~1.07 GB incl. scales
+    try std.testing.expect(kvBytes(c, 131072, .i8_wht) < kvBytes(c, 131072, .bf16));
     // Multi-stream VRAM: c=4 @ 128K BF16 = 6.81 GiB, @ 200K BF16 = 10.46 GiB.
-    try std.testing.expectEqual(@as(usize, 4 * 1826619392), kvBytesFor(c, 131072, 4));
-    try std.testing.expectEqual(@as(usize, 4 * 2808086528), kvBytesFor(c, 204800, 4));
+    try std.testing.expectEqual(@as(usize, 4 * 1826619392), kvBytesFor(c, 131072, 4, .bf16));
+    try std.testing.expectEqual(@as(usize, 4 * 981467136), kvBytesFor(c, 131072, 4, .i8_wht));
+    try std.testing.expectEqual(@as(usize, 4 * 2808086528), kvBytesFor(c, 204800, 4, .bf16));
     // Every (stream, layer) byte range is disjoint and stays inside total_bytes_one * 4.
     var prev_end: usize = 0;
     for (0..4) |s| {
