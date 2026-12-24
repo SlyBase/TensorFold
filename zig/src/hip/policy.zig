@@ -30,6 +30,9 @@ pub const Path = struct {
     }
 };
 
+/// EXL3 head-screen gating (ported from the EXL3 branch; policy-string parsing not wired yet, default off).
+pub const HeadScreen = enum { off, on };
+
 pub const Policy = struct {
     /// Device KV on pages of one shared pool (HIP virtual memory): `auto` when the asked streams' windows do not fit.
     pub const KvPages = enum { auto, on, off };
@@ -37,6 +40,8 @@ pub const Policy = struct {
     pub const Kv = enum { device, host };
 
     matrix: Choice = .auto,
+    /// EXL3 head-screen gating: `off` by default until the policy flag parsing is ported.
+    head_screen: HeadScreen = .off,
     attention: Attention = .auto,
     kernels: Pick = .auto,
     graphs: Choice = .auto,

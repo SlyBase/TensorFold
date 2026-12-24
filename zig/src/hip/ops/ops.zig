@@ -32,6 +32,8 @@ pub const RouteTap = struct {
     record: *const fn (ctx: *anyopaque, pick_dev: u64, rows: usize, slots: usize, top_k: usize) Error!void,
 };
 
+pub const exl3 = @import("exl3.zig");
+
 pub const Ops = struct {
     l: *const Launcher,
     /// The activations are bf16 (fp16 where the GPU has no bf16 dot2: RDNA2).
@@ -45,6 +47,8 @@ pub const Ops = struct {
     /// rocBLAS on this stream, for bf16 projections (null: the model has none).
     blas: ?*const @import("../blas.zig").Blas = null,
     route_tap: ?RouteTap = null,
+    /// false keeps this mixer's dense EXL3 projections FP16 under exl3_int8=on (QSA layers).
+    dense_int8: bool = true,
 
     pub const project = products.project;
     pub const projectSilu = products.projectSilu;

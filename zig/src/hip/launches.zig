@@ -57,9 +57,18 @@ const vision = @import("launches/vision.zig");
 const dense_text = @import("launches/dense_text.zig");
 pub const draft = @import("launches/draft.zig");
 pub const exl3 = @import("launches/exl3.zig");
+pub const exl3_prefill = @import("launches/exl3_prefill.zig");
+pub const exl3_fused = @import("launches/exl3_fused.zig");
+pub const exl3_w4a8 = @import("launches/exl3_w4a8.zig");
+pub const exl3_w4a8_ptw1 = @import("launches/exl3_w4a8_ptw1.zig");
+pub const exl3_fp8 = @import("launches/exl3_fp8.zig");
+pub const exl3_rows = @import("launches/exl3_rows.zig");
+pub const gdn_wy = @import("launches/gdn_wy.zig");
 pub const dsv41 = @import("launches/dsv41.zig");
 pub const tfq6 = @import("launches/tfq6.zig");
 pub const mg_attention = @import("launches/mg_attention.zig");
+pub const exl3_mul24 = @import("launches/exl3_mul24.zig");
+pub const muse_glimmer = @import("launches/muse_glimmer.zig");
 
 pub const ConvArgs = conv.ConvArgs;
 pub const PlanArgs = plan.PlanArgs;
@@ -146,12 +155,27 @@ pub const Launcher = struct {
     draft: draft.Fns,
     /// EXL3 projections for decode rows (exl3/exl3.hip).
     exl3: exl3.Fns,
+    exl3_prefill: exl3_prefill.Fns,
+    exl3_fused: exl3_fused.Fns,
+    exl3_w4a8: exl3_w4a8.Fns,
+    exl3_w4a8_ptw1: exl3_w4a8_ptw1.Fns,
+    exl3_fp8: exl3_fp8.Fns,
+    exl3_rows: exl3_rows.Fns,
+    exl3_adapter: exl3_w4a8.Adapter,
+    exl3_fp8_adapter: exl3_fp8.Adapter = .{},
+    exl3_prefill_on: bool = false,
+    /// Chunked WY gated delta prefill on gfx12 WMMA (recurrence/gdn_wy.hip).
+    gdn_wy: gdn_wy.Fns,
     /// DeepSeek-V4.1's indexer top-512 and MoE route (deepseek_v41/topk512.hip, route.hip).
     dsv41: dsv41.Fns,
     /// TFQ v6 wave32 A8 Hadamard MoE kernels (quant/tfq6_moe.hip).
     tfq6: tfq6.Fns,
     /// Muse Glimmer's gfx12 GQA-16 attention (muse_glimmer/attention.hip).
     mg_attention: mg_attention.Kernels,
+    /// EXL3-INT8 mul24 projection kernels for the Muse Glimmer EXL3 family (exl3/exl3_mul24.hip).
+    exl3_mul24: exl3_mul24.Fns,
+    /// Muse Glimmer's EXL3 text kernels (muse_glimmer/muse_glimmer.hip).
+    muse_glimmer: muse_glimmer.Fns,
 
     const PlanFns = struct {
         kv_write: Function,
@@ -245,7 +269,7 @@ pub const Launcher = struct {
     pub const edge_pass = if (caps.Caps.of(kernels.arch)) |c| !c.dot2_signed_zero else true;
 
     /// Which kernels a run takes where two give the same bits, plus opt-in non-exact paths (default off).
-    pub const Choices = struct { fuse: bool = true, wide: bool = true, idx_wmma: bool = false, products: affine.Choices = .{} };
+    pub const Choices = struct { fuse: bool = true, wide: bool = true, idx_wmma: bool = false, products: affine.Choices = .{}, exl3_int8: exl3_w4a8.Mode = .off, exl3_fp8: exl3_fp8.Mode = .off };
 
     /// Loads the code objects on the current device and resolves every kernel the launchers use.
     pub fn load(r: *const runtime.Runtime, choices: Choices, images: [kernels.group_count][]align(8) const u8) Error!Launcher {
@@ -410,11 +434,32 @@ pub const Launcher = struct {
         l.mamba = try mamba.Fns.load(l.mods[@backingInt(kernels.Group.mamba)]);
         l.draft = try draft.Fns.load(l.mods[@backingInt(kernels.Group.draft)], l.mods[@backingInt(kernels.Group.draft_wmma)]);
         l.exl3 = try exl3.Fns.load(l.mods[@backingInt(kernels.Group.exl3)]);
+        l.exl3_prefill = try exl3_prefill.Fns.load(
+            l.mods[@backingInt(kernels.Group.exl3_moe)],
+            l.mods[@backingInt(kernels.Group.exl3_dense)],
+        );
+        l.exl3_fused = try exl3_fused.Fns.load(
+            l.mods[@backingInt(kernels.Group.exl3_hc)],
+            l.mods[@backingInt(kernels.Group.exl3_dense_fused)],
+        );
+        l.exl3_w4a8 = try exl3_w4a8.Fns.load(l.mods[@backingInt(kernels.Group.exl3_w4a8)]);
+        l.exl3_w4a8_ptw1 = try exl3_w4a8_ptw1.Fns.load(l.mods[@backingInt(kernels.Group.exl3_w4a8_ptw1)]);
+        l.exl3_fp8 = try exl3_fp8.Fns.load(l.mods[@backingInt(kernels.Group.exl3_dense_fp8)]);
+        l.exl3_rows = try exl3_rows.Fns.load(l.mods[@backingInt(kernels.Group.exl3_rows)]);
         l.dsv41 = try dsv41.Fns.load(l.mods[@backingInt(kernels.Group.dsv41)], l.mods[@backingInt(kernels.Group.dsv41_route)]);
         const chip = caps.Caps.of(kernels.arch) orelse return error.Invalid;
         l.tfq6 = try tfq6.Fns.load(l.mods[@backingInt(kernels.Group.tfq6)]);
         l.tfq6.configureWmma(chip, choices.products.matrix != .off);
         l.mg_attention = try mg_attention.Kernels.load(l.mods[@backingInt(kernels.Group.mg_attention)]);
+        l.exl3_mul24 = try exl3_mul24.Fns.load(l.mods[@backingInt(kernels.Group.exl3_mul24)]);
+        l.muse_glimmer = try muse_glimmer.Fns.load(l.mods[@backingInt(kernels.Group.muse_glimmer_exl3)]);
+        const exl3_chip = caps.Caps.of(kernels.arch) orelse return error.Invalid;
+        l.exl3_adapter = exl3_w4a8.Adapter.bind(choices.exl3_int8, exl3_chip.matrix == .wmma12);
+        l.exl3_prefill_on = (exl3_chip.matrix == .wmma12) and choices.products.gemm and (choices.products.matrix != .off);
+        l.exl3_fp8_adapter = exl3_fp8.Adapter.bind(choices.exl3_fp8, l.exl3_prefill_on);
+        try l.exl3.initFlags(r);
+        errdefer l.exl3.deinitFlags(r);
+        l.gdn_wy = try gdn_wy.Fns.load(r, l.mods[@backingInt(kernels.Group.gdn_wy)], exl3_chip.matrix == .wmma12 and choices.products.matrix != .off);
         const tiles = l.mods[@backingInt(kernels.Group.affine_tiles)];
         const dot2 = l.mods[@backingInt(kernels.Group.affine_dot2)];
         l.affine = try affine.Kernels.load(tiles, dot2, chip, choices.products);

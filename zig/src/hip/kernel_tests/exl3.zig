@@ -111,7 +111,7 @@ fn strips(w: fmt.Width, stored: []const i16, k: usize, n: usize) ![]i16 {
 }
 
 /// The checkpoint layout's strides in 32-bit words, or the strips layout's.
-fn layout(w: fmt.Width, k: usize, n: usize, as_strips: bool) [2]u64 {
+pub fn layout(w: fmt.Width, k: usize, n: usize, as_strips: bool) [2]u64 {
     const tw: u64 = w.tileWords() / 2;
     return if (as_strips) .{ 8 * tw, (k / 16) * 8 * tw } else .{ (n / 16) * tw, 8 * tw };
 }
@@ -292,4 +292,127 @@ test "rot_in rounds the fp32 butterfly of x * suh to fp16 once, from fp32, fp16 
             }
         };
     }
+}
+
+fn plainDecodeVal(kind: c_int, raw: []const u8, idx: usize) f64 {
+    return switch (kind) {
+        0 => @floatCast(std.mem.bytesAsSlice(f32, raw)[idx]),
+        1 => @floatCast(rig.f16Value(std.mem.bytesAsSlice(u16, raw)[idx])),
+        else => @floatCast(rig.bf16Value(std.mem.bytesAsSlice(u16, raw)[idx])),
+    };
+}
+
+test "plain_w12 matches scalar plain and fp64 reference across kinds, odd tiles, and ple.kv shape" {
+    const t = try Rig.open(1 << 20);
+    defer t.close();
+    if (!t.on.dense.wmma12) return;
+    var rng: rig.Rng = .{ .state = 0xE3F0 };
+
+    const shapes = [_][3]usize{ .{ 17, 128, 64 }, .{ 63, 256, 128 }, .{ 129, 144, 192 } };
+    for (shapes) |sh| {
+        const rows = sh[0];
+        const n = sh[1];
+        const k = sh[2];
+        const hw = try randomHalves(&rng, n * k);
+        defer gpa.free(hw);
+        var dw = try t.upload(hw);
+        defer dw.free();
+
+        const xs = try gpa.alloc(f32, rows * k);
+        defer gpa.free(xs);
+        for (xs) |*v| v.* = rng.unit() * 1.5;
+
+        for ([_]c_int{ 0, 1, 2 }) |xk| {
+            var dx = if (xk == 0) try t.upload(xs) else blk: {
+                const h = try gpa.alloc(u16, rows * k);
+                defer gpa.free(h);
+                for (h, xs) |*dst, v| dst.* = if (xk == 1) rig.f16Bits(v) else rig.bf16Bits(v);
+                break :blk try t.upload(h);
+            };
+            defer dx.free();
+
+            for ([_]c_int{ 0, 1, 2 }) |yk| {
+                const elem: usize = if (yk == 0) 4 else 2;
+                var dy_w12 = try t.alloc(rows * n * elem);
+                defer dy_w12.free();
+                var dy_ref = try t.alloc(rows * n * elem);
+                defer dy_ref.free();
+
+                try exl3.plain(&t.on, at(dx), xk, at(dw), at(dy_w12), yk, rows, n, k, t.stream.handle);
+                try exl3.plainScalar(&t.on, at(dx), xk, at(dw), at(dy_ref), yk, rows, n, k, t.stream.handle);
+                try t.stream.synchronize();
+
+                const got_b = try rig.download(u8, dy_w12);
+                defer gpa.free(got_b);
+                const ref_b = try rig.download(u8, dy_ref);
+                defer gpa.free(ref_b);
+
+                var max_err: f64 = 0;
+                for (0..rows * n) |idx| {
+                    const g = plainDecodeVal(yk, got_b, idx);
+                    const r = plainDecodeVal(yk, ref_b, idx);
+                    const err = @abs(g - r);
+                    if (err > max_err) max_err = err;
+                }
+                const tol: f64 = switch (yk) {
+                    0 => if (xk == 0) 5e-2 else 1e-3,
+                    1 => if (xk == 0) 6e-2 else 2e-2,
+                    else => 0.15,
+                };
+                if (max_err > tol) {
+                    std.debug.print("plain_w12 m={d} n={d} k={d} xk={d} yk={d} max_err={d:.6} > {d:.6}\n", .{ rows, n, k, xk, yk, max_err, tol });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
+
+    // Real Flash Next PLE kv shape (M=865 tail and M=1024 chunk, N=10240, K=2048, BF16 -> BF16).
+    const m_chk: usize = 865;
+    const n_ple: usize = 10240;
+    const k_ple: usize = 2048;
+    const hx = try gpa.alloc(u16, 1024 * k_ple);
+    defer gpa.free(hx);
+    for (hx) |*v| v.* = rig.bf16Bits(rng.unit() * 1.25);
+    const hw = try randomHalves(&rng, n_ple * k_ple);
+    defer gpa.free(hw);
+    var dx = try t.upload(hx);
+    defer dx.free();
+    var dw = try t.upload(hw);
+    defer dw.free();
+    var dy_w12 = try t.alloc(1024 * n_ple * 2);
+    defer dy_w12.free();
+    var dy_ref = try t.alloc(m_chk * n_ple * 2);
+    defer dy_ref.free();
+
+    try exl3.plain(&t.on, at(dx), 2, at(dw), at(dy_w12), 2, m_chk, n_ple, k_ple, t.stream.handle);
+    try exl3.plainScalar(&t.on, at(dx), 2, at(dw), at(dy_ref), 2, m_chk, n_ple, k_ple, t.stream.handle);
+    try t.stream.synchronize();
+
+    const got16 = try rig.download(u16, dy_w12);
+    defer gpa.free(got16);
+    const ref16 = try rig.download(u16, dy_ref);
+    defer gpa.free(ref16);
+    var max_err: f64 = 0;
+    var exact: usize = 0;
+    for (0..m_chk * n_ple) |idx| {
+        const g = got16[idx];
+        const r = ref16[idx];
+        if (g == r) {
+            exact += 1;
+        } else {
+            const gf: f64 = @floatCast(rig.bf16Value(g));
+            const rf: f64 = @floatCast(rig.bf16Value(r));
+            const err = @abs(gf - rf);
+            if (err > max_err) max_err = err;
+            const ulp = @max(1e-4, 0.01 * @abs(rf));
+            if (err > ulp) {
+                std.debug.print("ple.kv idx={d} got={d:.6} (0x{x:0>4}) ref={d:.6} (0x{x:0>4})\n", .{ idx, gf, g, rf, r });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    const total = m_chk * n_ple;
+    const exact_pct = 100.0 * @as(f64, @floatFromInt(exact)) / @as(f64, @floatFromInt(total));
+    std.debug.print("ple.kv m={d} n={d} k={d}: exact_bf16={d:.2}% max_err={d:.6}\n", .{ m_chk, n_ple, k_ple, exact_pct, max_err });
 }

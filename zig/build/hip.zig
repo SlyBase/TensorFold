@@ -361,6 +361,7 @@ pub const Engine = struct {
     parse: *std.Build.Module,
     lighton: *std.Build.Module,
     muse_glimmer: *std.Build.Module,
+    muse_glimmer_exl3: *std.Build.Module,
     native: *std.Build.Module,
 };
 const runtimeModule = @import("hip_runtime.zig").module;
@@ -428,6 +429,19 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
     const ocr_kernels = b.createModule(.{ .root_source_file = b.addWriteFiles().add("glm_ocr_kernels.zig", "const hip = @import(\"hip\"); pub const arch = hip.kernels.arch; pub const bytes = hip.kernels.images[@intFromEnum(hip.kernels.Group.glm_ocr)];\n"), .imports = &.{.{ .name = "hip", .module = hip }} });
     const glm_ocr = b.createModule(.{ .root_source_file = b.path("zig/src/families/glm_ocr/hip.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "hip", .module = hip }, .{ .name = "core", .module = core }, .{ .name = "lanes", .module = lanes }, .{ .name = "engine_api", .module = api }, .{ .name = "hip_serve", .module = serve }, .{ .name = "glm_ocr_kernels", .module = ocr_kernels } } });
     const muse_glimmer = @import("muse_glimmer_hip.zig").module(b, target, optimize, hip, core, lanes, api, serve);
+    const muse_glimmer_exl3 = b.createModule(.{
+        .root_source_file = b.path("zig/src/families/muse_glimmer_exl3/hip.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "hip", .module = hip },
+            .{ .name = "core", .module = core },
+            .{ .name = "lanes", .module = lanes },
+            .{ .name = "engine_api", .module = api },
+            .{ .name = "hip_serve", .module = serve },
+        },
+    });
     const qwen3 = b.createModule(.{
         .root_source_file = b.path("zig/src/families/qwen3/qwen3.zig"),
         .target = target,
@@ -472,6 +486,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
             .{ .name = "nemotron_parse", .module = parse },
             .{ .name = "lighton_ocr", .module = lighton },
             .{ .name = "muse_glimmer", .module = muse_glimmer },
+            .{ .name = "muse_glimmer_exl3", .module = muse_glimmer_exl3 },
         },
     });
     return .{
@@ -486,6 +501,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
         .parse = parse,
         .lighton = lighton,
         .muse_glimmer = muse_glimmer,
+        .muse_glimmer_exl3 = muse_glimmer_exl3,
         .native = native,
     };
 }
@@ -525,7 +541,19 @@ const groups = [_]Source{
     .{ .path = "tiles/affine_pair.hip" },
     .{ .path = "quant/nvfp4_fp8.hip" },
     .{ .path = "draft/attn_wmma.hip" },
-} ++ @import("muse_glimmer_hip.zig").groups(Source);
+} ++ @import("muse_glimmer_hip.zig").groups(Source) ++ [_]Source{
+    .{ .path = "recurrence/gdn_wy.hip" },
+    .{ .path = "exl3/exl3_moe.hip" },
+    .{ .path = "exl3/exl3_dense.hip" },
+    .{ .path = "exl3/exl3_hc_fused.hip" },
+    .{ .path = "exl3/exl3_dense_fused.hip" },
+    .{ .path = "exl3/exl3_w4a8.hip" },
+    .{ .path = "exl3/exl3_w4a8_ptw1.hip" },
+    .{ .path = "exl3/exl3_dense_fp8.hip" },
+    .{ .path = "exl3/exl3_rows.hip" },
+    .{ .path = "exl3/exl3_mul24.hip" },
+    .{ .path = "muse_glimmer/muse_glimmer.hip", .strict = true },
+};
 /// What the group sources include, so an edit to one rebuilds them: every .hpp under the kernels root.
 const headers = @import("hip_headers.zig");
 /// The flags of the kernels' first build: no contraction, wave32 on RDNA, C++20.
