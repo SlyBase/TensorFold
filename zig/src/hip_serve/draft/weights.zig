@@ -211,6 +211,41 @@ pub const Packer = struct {
     }
 };
 
+fn packW12InPlace(gpa: std.mem.Allocator, q: *Quantized) !void {
+    const groups = q.k / 64;
+    const nt_n = q.n / 16;
+    const pw = try gpa.alloc(u32, q.words.len);
+    errdefer gpa.free(pw);
+    const ps = try gpa.alloc(u16, q.scales.len);
+    errdefer gpa.free(ps);
+    const pb = try gpa.alloc(u16, q.biases.len);
+    errdefer gpa.free(pb);
+    for (0..nt_n) |nt| {
+        for (0..groups) |g| {
+            for (0..2) |rh| {
+                for (0..16) |cl| {
+                    const lane = rh * 16 + cl;
+                    const src = (nt * 16 + cl) * (q.k / 8) + g * 8 + rh * 4;
+                    const dst = ((nt * groups + g) * 32 + lane) * 4;
+                    @memcpy(pw[dst..][0..4], q.words[src..][0..4]);
+                }
+            }
+            for (0..16) |cl| {
+                const src = (nt * 16 + cl) * groups + g;
+                const dst = (nt * groups + g) * 16 + cl;
+                ps[dst] = q.scales[src];
+                pb[dst] = q.biases[src];
+            }
+        }
+    }
+    gpa.free(q.words);
+    gpa.free(q.scales);
+    gpa.free(q.biases);
+    q.words = pw;
+    q.scales = ps;
+    q.biases = pb;
+}
+
 const Loader = struct {
     gpa: std.mem.Allocator,
     up: hip.Upload,
@@ -220,6 +255,18 @@ const Loader = struct {
     /// BF16 matrices go to rocBLAS (the target's handle) rather than the dot2 dense tile.
     blas: bool = false,
 
+    /// An (n, k) 4-bit projection in the WMMA12 record layout, for a drafter conv the fused path reads.
+    fn linearPacked(l: Loader, name: []const u8, n: usize, k: usize) !Projection {
+        if (l.stored == .modelopt) return l.linear(name, n, k);
+        const t = try l.ck.expect(name, .bf16, &.{ n, k });
+        if (n % 16 != 0 or k % 64 != 0) return l.linear(name, n, k);
+        var q = try quantize(l.gpa, std.mem.bytesAsSlice(u16, t.bytes), n, k);
+        defer q.deinit(l.gpa);
+        try packW12InPlace(l.gpa, &q);
+        var m = try quant.mlx.view(try quant.mlx.upload(l.up.uploader(), q.host()), false);
+        m.matrix.packed_w12 = true;
+        return .{ .n = @intCast(n), .k = @intCast(k), .handle = .{ .mlx = m.matrix } };
+    }
     /// An (n, k) projection: quantized to MLX affine-4 from BF16, or a ModelOpt checkpoint's own NVFP4 or BF16.
     fn linear(l: Loader, name: []const u8, n: usize, k: usize) !Projection {
         if (l.stored == .modelopt) return l.kept(name, n, k);
@@ -311,9 +358,9 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []co
             .gate = try l.linear(try nm.of("mlp.gate_proj.weight"), s.intermediate, s.hidden),
             .up = try l.linear(try nm.of("mlp.up_proj.weight"), s.intermediate, s.hidden),
             .down = try l.linear(try nm.of("mlp.down_proj.weight"), s.hidden, s.intermediate),
-            .attn_conv = try l.linear(try nm.of("attention_conv.kernel_projection.weight"), s.dynamic, s.hidden),
+            .attn_conv = try l.linearPacked(try nm.of("attention_conv.kernel_projection.weight"), s.dynamic, s.hidden),
             .attn_base = try l.vector(try nm.of("attention_conv.base_kernel"), &.{ 2, 2, s.hidden }),
-            .mlp_conv = try l.linear(try nm.of("mlp_conv.kernel_projection.weight"), s.dynamic, s.hidden),
+            .mlp_conv = try l.linearPacked(try nm.of("mlp_conv.kernel_projection.weight"), s.dynamic, s.hidden),
             .mlp_base = try l.vector(try nm.of("mlp_conv.base_kernel"), &.{ 2, 2, s.hidden }),
         };
     }

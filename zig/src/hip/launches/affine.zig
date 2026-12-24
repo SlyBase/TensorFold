@@ -138,6 +138,8 @@ pub const Kernels = struct {
     item: @import("matrix_item.zig").Functions,
     /// gfx12 only: the matrix tile on blocks of 64 and 32 rows.
     rows12: @import("matrix_rows.zig").Functions,
+    /// gfx12 only: the WMMA tile of 16 to 64 rows outside a lane round (null elsewhere and with matrix cores off).
+    wmma12: ?@import("affine_wmma12.zig").Functions,
     kp: [bit_widths.len][kp_tiles.len]Function,
     span: [2]Function,
     fold: Function,
@@ -156,6 +158,7 @@ pub const Kernels = struct {
         // gfx12's tiles sum a group in another order than dot2, so a prompt's bytes change: only when asked
         k.matrix = wmma and (caps.matrix == .wmma11 or (caps.matrix == .wmma12 and choices.gfx12));
         k.matrix_item = wmma and caps.matrix == .wmma11;
+        k.wmma12 = if (k.matrix) try @import("affine_wmma12.zig").Functions.load(tiles_obj) else null;
         k.wmma_pair = @splat(null);
         k.mode = choices.matrix;
         k.tile = if (choices.gemm) .gemm else .block;
