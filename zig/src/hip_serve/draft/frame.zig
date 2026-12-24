@@ -308,6 +308,9 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
     try o.rms(masked, net.w.final_norm, x, rows, hd, c.eps);
     const top_ids = try o.arena.of(i32, rows * c.topk);
     const top_vals = try o.arena.of(u16, rows * c.topk);
+    // The target head is padded past the vocab (EXL3 pads whole blocks to 128, and the
+    // wide GEMV needs that), so project full and copy the first vocab columns out;
+    // the draft top-k must never see padding rows as tokens.
     if (narrow) {
         if (shortlist.headSlices(net.m.head)) |sl| {
             const head_logits = try o.project(x, sl.head, rows, false);
@@ -316,11 +319,15 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
             try o.topkMergeTail(tail_logits, rows, sl.tail.n, shortlist.tail_lo, dev + l.ks, c.topk, top_ids, top_vals);
         } else {
             const logits = try o.project(x, net.m.head, rows, false);
-            try o.topkRows(logits, rows, net.m.head.n, dev + l.ks, c.topk, top_ids, top_vals);
+            const trunc = try take(o, net.act, rows * c.vocab);
+            try o.copyCols(logits, net.m.head.n, 0, trunc.ptr, rows, c.vocab);
+            try o.topkRows(trunc, rows, c.vocab, dev + l.ks, c.topk, top_ids, top_vals);
         }
     } else {
         const logits = try o.project(x, net.m.head, rows, false);
-        try o.topkRows(logits, rows, net.m.head.n, dev + l.ks, c.topk, top_ids, top_vals);
+        const trunc = try take(o, net.act, rows * c.vocab);
+        try o.copyCols(logits, net.m.head.n, 0, trunc.ptr, rows, c.vocab);
+        try o.topkRows(trunc, rows, c.vocab, dev + l.ks, c.topk, top_ids, top_vals);
     }
     const hp = try o.project(x, net.w.selector, rows, false);
     return .{ .top_ids = top_ids, .top_vals = top_vals, .hp = hp.ptr };

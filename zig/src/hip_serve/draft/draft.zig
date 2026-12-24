@@ -130,7 +130,8 @@ pub const Draft = struct {
         if (t.tp or t.act.size() != 2) return error.UnsupportedTarget;
         const c = try config.Config.read(gpa, io, dir, t.spec);
         if (!std.mem.eql(u32, c.tapLayers(), t.taps.layers[0..t.taps.n])) return error.TapsMismatch;
-        if (t.head.n != c.vocab or c.block - 1 > context.most_held) return error.UnsupportedDraftConfig;
+        // The head output may be padded past the vocab (EXL3 whole blocks); the frame projects to the vocab.
+        if (t.head.n < c.vocab or c.block - 1 > context.most_held) return error.UnsupportedDraftConfig;
         const d = try gpa.create(Draft);
         errdefer gpa.destroy(d);
         const tree_nodes = try treeNodesFor(t.tree_nodes);
