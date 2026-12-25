@@ -12,6 +12,7 @@ pub const Key = struct {
     splits: u8 = 1,
     sliding_stage: bool = false,
     tree: bool = false,
+    argmax: bool = true,
 };
 const Graphs = hip.graph_cache.CacheOf(Key, u8, hip.graph_split.Split);
 

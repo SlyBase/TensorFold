@@ -566,6 +566,12 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_rot_q128_group(con
 extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_gnorm_rot_q128(const Exl3M24GnormRotQ128Args a) {
     m24_gnorm_rot_q128_body(a);
 }
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mulsig_rot_q128(const Exl3M24MulSigRotQ128Args a) {
+    m24_mulsig_rot_q128_body(a);
+}
+extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_swiglu_rot_q128(const Exl3M24SwigluRotQ128Args a) {
+    m24_swiglu_rot_q128_body(a);
+}
 extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_pr_m16_k6(const Exl3M24PrArgs a) {
     m24_dec_i8_pr_core<6, 1>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
 }

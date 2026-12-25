@@ -194,6 +194,29 @@ pub const RotQ128Args = extern struct {
     k: c_int,
 };
 
+pub const MulSigRotQ128Args = extern struct {
+    att: u64,
+    gate: u64,
+    suh: u64,
+    xq: u64,
+    xsc: u64,
+    gate_kind: c_int,
+    m: c_int,
+    k: c_int,
+};
+
+pub const SwigluRotQ128Args = extern struct {
+    gate: u64,
+    up: u64,
+    suh: u64,
+    xq: u64,
+    xsc: u64,
+    gate_kind: c_int,
+    up_kind: c_int,
+    m: c_int,
+    k: c_int,
+};
+
 pub const GnormRotQ128Args = extern struct {
     gnorm_y: u64,
     gnorm_w: u64,
@@ -354,6 +377,8 @@ pub const Fns = struct {
     dec_i8_gnorm_m32: [3]Function,
     rot_q128_group: Function,
     gnorm_rot_q128: Function,
+    mulsig_rot_q128: Function,
+    swiglu_rot_q128: Function,
     dec_i8_pr_m16: [3]Function,
     dec_i8_pr_m32: [3]Function,
     dec_i8_pr_m64: [3]Function,
@@ -406,6 +431,8 @@ pub const Fns = struct {
             .dec_i8_gnorm_m32 = .{ try mod.function("tf_exl3_m24_dec_i8_gnorm_m32_k6"), try mod.function("tf_exl3_m24_dec_i8_gnorm_m32_k8"), try mod.function("tf_exl3_m24_dec_i8_gnorm_m32_k12") },
             .rot_q128_group = try mod.function("tf_exl3_m24_rot_q128_group"),
             .gnorm_rot_q128 = try mod.function("tf_exl3_m24_gnorm_rot_q128"),
+            .mulsig_rot_q128 = try mod.function("tf_exl3_m24_mulsig_rot_q128"),
+            .swiglu_rot_q128 = try mod.function("tf_exl3_m24_swiglu_rot_q128"),
             .dec_i8_pr_m16 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_m16_k6"), try mod.function("tf_exl3_m24_dec_i8_pr_m16_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_m16_k12") },
             .dec_i8_pr_m32 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_m32_k6"), try mod.function("tf_exl3_m24_dec_i8_pr_m32_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_m32_k12") },
             .dec_i8_pr_m64 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_m64_k6"), try mod.function("tf_exl3_m24_dec_i8_pr_m64_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_m64_k12") },
@@ -632,6 +659,24 @@ pub fn gnormRotQ128(l: *const Launcher, a: GnormRotQ128Args, s: S) Error!void {
     const gx: usize = @as(usize, @intCast(a.k)) / 128;
     const gy: usize = (@as(usize, @intCast(a.m)) + 7) / 8;
     try l.go(l.exl3_mul24.gnorm_rot_q128, dim(gx, gy, 1), dim(256, 1, 1), 0, s, &args);
+}
+
+pub fn mulSigRotQ128(l: *const Launcher, a: MulSigRotQ128Args, s: S) Error!void {
+    if (!l.dense.wmma12) return invalid("exl3_mul24 arch");
+    var args: Args = .{};
+    try args.add(a);
+    const gx: usize = @as(usize, @intCast(a.k)) / 128;
+    const gy: usize = (@as(usize, @intCast(a.m)) + 7) / 8;
+    try l.go(l.exl3_mul24.mulsig_rot_q128, dim(gx, gy, 1), dim(256, 1, 1), 0, s, &args);
+}
+
+pub fn swigluRotQ128(l: *const Launcher, a: SwigluRotQ128Args, s: S) Error!void {
+    if (!l.dense.wmma12) return invalid("exl3_mul24 arch");
+    var args: Args = .{};
+    try args.add(a);
+    const gx: usize = @as(usize, @intCast(a.k)) / 128;
+    const gy: usize = (@as(usize, @intCast(a.m)) + 7) / 8;
+    try l.go(l.exl3_mul24.swiglu_rot_q128, dim(gx, gy, 1), dim(256, 1, 1), 0, s, &args);
 }
 
 pub fn decI8Pr(l: *const Launcher, halves: u32, a: PrArgs, s: S) Error!void {

@@ -840,3 +840,104 @@ pub fn projectGroupGdn(
     }, o.stream);
     return z_out;
 }
+
+/// Fused mulSigmoid(att, gate) + rotQ128 + decI8Pr projection for decode/verify M<=64 (bit-exact BF16 rounding).
+pub fn projectMulSigmoid(o: Ops, att_f32: u64, gate: Tensor, proj: Projection, h: Matrix, m: usize) Error!?Tensor {
+    if ((o.prefill and !o.window) or m == 0 or m > 64 or !o.dense_int8 or !o.l.dense.wmma12 or !o.l.exl3_adapter.denseInt8()) return null;
+    if (!h.mul24 or h.experts != 1 or proj.partial or proj.k == 0 or proj.k % 128 != 0 or proj.n == 0 or proj.n % 128 != 0) return null;
+    if (m24.widthIdx(h.halves) == null) return null;
+    if (m <= 16 and !m24.prPathM16(m)) return null;
+    const k: usize = proj.k;
+    const n: usize = proj.n;
+    const nb = n / 128;
+    if (nb > launch.Fns.flags_cap) return null;
+    const sk = if (o.l.exl3.flags != 0) m24.splitK(k, nb) else 1;
+    const out: Tensor = .{ .ptr = try o.arena.take(m * n * 2), .kind = .bf16 };
+    const mark = o.arena.mark();
+    defer o.arena.release(mark);
+    const z: u64 = if (sk > 1) try o.arena.take(sk * m * nb * 128 * 4) else 0;
+    const xq = try o.arena.take(m * k);
+    const xsc = try o.arena.of(f32, (k / 128) * m);
+    const tr = storedM24(h, k, n);
+    try m24.mulSigRotQ128(o.l, .{
+        .att = att_f32,
+        .gate = gate.ptr,
+        .suh = h.suh,
+        .xq = xq,
+        .xsc = xsc,
+        .gate_kind = @backingInt(gate.kind),
+        .m = @intCast(m),
+        .k = @intCast(k),
+    }, o.stream);
+    try m24.decI8Pr(o.l, h.halves, .{
+        .mat = .{
+            .xq = xq,
+            .xsc = xsc,
+            .t = tr.words,
+            .stride_k = @intCast(tr.stride_k),
+            .stride_nb = @intCast(tr.stride_nb),
+            .svh = h.svh,
+            .y = out.ptr,
+            .n = @intCast(n),
+            .nb_off = 0,
+        },
+        .z = z,
+        .flags = o.l.exl3.flags,
+        .y_kind = @backingInt(t.Kind.bf16),
+        .m = @intCast(m),
+        .k = @intCast(k),
+        .sk = @intCast(sk),
+    }, o.stream);
+    return out;
+}
+
+/// Fused swiglu(gate, up) + rotQ128 + decI8Pr projection for decode/verify M<=64 (bit-exact BF16 rounding).
+pub fn projectSwiglu(o: Ops, gate: Tensor, up: Tensor, proj: Projection, h: Matrix, m: usize) Error!?Tensor {
+    if ((o.prefill and !o.window) or m == 0 or m > 64 or !o.dense_int8 or !o.l.dense.wmma12 or !o.l.exl3_adapter.denseInt8()) return null;
+    if (!h.mul24 or h.experts != 1 or proj.partial or proj.k == 0 or proj.k % 128 != 0 or proj.n == 0 or proj.n % 128 != 0) return null;
+    if (m24.widthIdx(h.halves) == null) return null;
+    if (m <= 16 and !m24.prPathM16(m)) return null;
+    const k: usize = proj.k;
+    const n: usize = proj.n;
+    const nb = n / 128;
+    if (nb > launch.Fns.flags_cap) return null;
+    const sk = if (o.l.exl3.flags != 0) m24.splitK(k, nb) else 1;
+    const out: Tensor = .{ .ptr = try o.arena.take(m * n * 2), .kind = .bf16 };
+    const mark = o.arena.mark();
+    defer o.arena.release(mark);
+    const z: u64 = if (sk > 1) try o.arena.take(sk * m * nb * 128 * 4) else 0;
+    const xq = try o.arena.take(m * k);
+    const xsc = try o.arena.of(f32, (k / 128) * m);
+    const tr = storedM24(h, k, n);
+    try m24.swigluRotQ128(o.l, .{
+        .gate = gate.ptr,
+        .up = up.ptr,
+        .suh = h.suh,
+        .xq = xq,
+        .xsc = xsc,
+        .gate_kind = @backingInt(gate.kind),
+        .up_kind = @backingInt(up.kind),
+        .m = @intCast(m),
+        .k = @intCast(k),
+    }, o.stream);
+    try m24.decI8Pr(o.l, h.halves, .{
+        .mat = .{
+            .xq = xq,
+            .xsc = xsc,
+            .t = tr.words,
+            .stride_k = @intCast(tr.stride_k),
+            .stride_nb = @intCast(tr.stride_nb),
+            .svh = h.svh,
+            .y = out.ptr,
+            .n = @intCast(n),
+            .nb_off = 0,
+        },
+        .z = z,
+        .flags = o.l.exl3.flags,
+        .y_kind = @backingInt(t.Kind.bf16),
+        .m = @intCast(m),
+        .k = @intCast(k),
+        .sk = @intCast(sk),
+    }, o.stream);
+    return out;
+}

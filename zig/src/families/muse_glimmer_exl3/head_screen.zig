@@ -120,9 +120,9 @@ pub const Draft2b = struct {
         return sc.codes.len + sc.scales.len + sc.bmax.len + sc.list.len;
     }
 
-    /// Screened drafter logits [rows, head.n] (padded tail masked by topkRowsStrided using `active_vocab`).
+    /// Screened drafter logits [rows, head.n] (chunks >32 rows so C4 60-row draft stays on Draft2b).
     pub fn screenedDraft(sc: *const Draft2b, o: Ops, head: Projection, mixed: Tensor, rows: usize) !?Tensor {
-        if (!sl.takes2b(rows, sc.k, sc.n) or mixed.kind != .bf16 or !o.fused() or o.prefill) return null;
+        if (rows == 0 or !sl.fits(sc.k, sc.n) or mixed.kind != .bf16 or !o.fused() or o.prefill) return null;
         const h = head.exl3 orelse return null;
         const k = sc.k;
         const n = sc.n;
@@ -131,28 +131,34 @@ pub const Draft2b = struct {
         defer o.arena.release(mark_at);
         const xh = try o.arena.take(rows * k * 2);
         try exl3.rotIn(o.l, mixed.ptr, @backingInt(mixed.kind), h.suh, xh, rows, k, o.stream);
-        try sl.screen2b(o.l, .{
-            .xh = xh,
-            .codes = sc.codes.base(),
-            .scales = sc.scales.base(),
-            .y = y.ptr,
-            .bmax = sc.bmax.base(),
-            .y_kind = 2,
-            .m = @intCast(rows),
-            .k = @intCast(k),
-            .n = @intCast(n),
-        }, o.stream);
-        try sl.pick(o.l, sc.bmax.base(), sc.list.base(), rows, n / 128, hot, o.stream);
-        var r0: usize = 0;
-        while (r0 < rows) : (r0 += 16) {
-            const part = @min(16, rows - r0);
-            const one: exl3.mm16.Member = .{ .suh = h.suh, .t = storedHead(h, k, n), .svh = h.svh, .y = y.ptr + r0 * n * 2, .n = n };
-            try sl.projectEx(o.l, xh + r0 * k * 2, one, 2, part, k, sc.list.base() + r0 * hot * 4, part * hot, h.mul24, o.stream);
+        var c0: usize = 0;
+        while (c0 < rows) : (c0 += sl.most_rows_2b) {
+            const chunk = @min(sl.most_rows_2b, rows - c0);
+            const y_c = y.ptr + c0 * n * 2;
+            const xh_c = xh + c0 * k * 2;
+            try sl.screen2b(o.l, .{
+                .xh = xh_c,
+                .codes = sc.codes.base(),
+                .scales = sc.scales.base(),
+                .y = y_c,
+                .bmax = sc.bmax.base(),
+                .y_kind = 2,
+                .m = @intCast(chunk),
+                .k = @intCast(k),
+                .n = @intCast(n),
+            }, o.stream);
+            try sl.pick(o.l, sc.bmax.base(), sc.list.base(), chunk, n / 128, hot, o.stream);
+            var r0: usize = 0;
+            while (r0 < chunk) : (r0 += 16) {
+                const part = @min(16, chunk - r0);
+                const one: exl3.mm16.Member = .{ .suh = h.suh, .t = storedHead(h, k, n), .svh = h.svh, .y = y_c + r0 * n * 2, .n = n };
+                try sl.projectEx(o.l, xh_c + r0 * k * 2, one, 2, part, k, sc.list.base() + r0 * hot * 4, part * hot, h.mul24, o.stream);
+            }
         }
         return y;
     }
 
-    /// Fast 2-bit screen + exact rescore of `draft_hot` blocks + 1-launch top-k masking padded vocab >= `active_vocab`.
+    /// Fast 2-bit screen + exact rescore of `draft_hot` blocks + 1-launch top-k (chunks >32 rows for C4).
     pub fn screenedDraftTopk(
         sc: *const Draft2b,
         o: Ops,
@@ -163,35 +169,41 @@ pub const Draft2b = struct {
         out_ids: u64,
         out_vals: u64,
     ) !bool {
-        if (!sl.takes2b(rows, sc.k, sc.n) or mixed.kind != .bf16 or !o.fused() or o.prefill or topk == 0 or topk > 32) return false;
+        if (rows == 0 or !sl.fits(sc.k, sc.n) or mixed.kind != .bf16 or !o.fused() or o.prefill or topk == 0 or topk > 32) return false;
         const h = head.exl3 orelse return false;
         const k = sc.k;
         const n = sc.n;
         const mark_at = o.arena.mark();
         defer o.arena.release(mark_at);
-        const y_ptr = try o.arena.take(rows * n * 2);
+        const y_chunk_rows = @min(sl.most_rows_2b, rows);
+        const y_ptr = try o.arena.take(y_chunk_rows * n * 2);
         const xh = try o.arena.take(rows * k * 2);
         try exl3.rotIn(o.l, mixed.ptr, @backingInt(mixed.kind), h.suh, xh, rows, k, o.stream);
-        try sl.screen2b(o.l, .{
-            .xh = xh,
-            .codes = sc.codes.base(),
-            .scales = sc.scales.base(),
-            .y = 0,
-            .bmax = sc.bmax.base(),
-            .y_kind = 2,
-            .m = @intCast(rows),
-            .k = @intCast(k),
-            .n = @intCast(n),
-        }, o.stream);
         const dh = draftHot();
-        try sl.pick(o.l, sc.bmax.base(), sc.list.base(), rows, n / 128, dh, o.stream);
-        var r0: usize = 0;
-        while (r0 < rows) : (r0 += 16) {
-            const part = @min(16, rows - r0);
-            const one: exl3.mm16.Member = .{ .suh = h.suh, .t = storedHead(h, k, n), .svh = h.svh, .y = y_ptr + r0 * n * 2, .n = n };
-            try sl.projectEx(o.l, xh + r0 * k * 2, one, 2, part, k, sc.list.base() + r0 * dh * 4, part * dh, h.mul24, o.stream);
+        var c0: usize = 0;
+        while (c0 < rows) : (c0 += sl.most_rows_2b) {
+            const chunk = @min(sl.most_rows_2b, rows - c0);
+            const xh_c = xh + c0 * k * 2;
+            try sl.screen2b(o.l, .{
+                .xh = xh_c,
+                .codes = sc.codes.base(),
+                .scales = sc.scales.base(),
+                .y = 0,
+                .bmax = sc.bmax.base(),
+                .y_kind = 2,
+                .m = @intCast(chunk),
+                .k = @intCast(k),
+                .n = @intCast(n),
+            }, o.stream);
+            try sl.pick(o.l, sc.bmax.base(), sc.list.base(), chunk, n / 128, dh, o.stream);
+            var r0: usize = 0;
+            while (r0 < chunk) : (r0 += 16) {
+                const part = @min(16, chunk - r0);
+                const one: exl3.mm16.Member = .{ .suh = h.suh, .t = storedHead(h, k, n), .svh = h.svh, .y = y_ptr + r0 * n * 2, .n = n };
+                try sl.projectEx(o.l, xh_c + r0 * k * 2, one, 2, part, k, sc.list.base() + r0 * dh * 4, part * dh, h.mul24, o.stream);
+            }
+            try sl.draftTopk(o.l, y_ptr, sc.list.base(), chunk, n, sc.active_vocab, dh, topk, out_ids + c0 * topk * 4, out_vals + c0 * topk * 4, o.stream);
         }
-        try sl.draftTopk(o.l, y_ptr, sc.list.base(), rows, n, sc.active_vocab, dh, topk, out_ids, out_vals, o.stream);
         return true;
     }
 };

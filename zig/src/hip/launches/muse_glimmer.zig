@@ -22,6 +22,7 @@ pub const Fns = struct {
     rms_bias1: Function,
     rms_plain: Function,
     post_norm_add: Function,
+    post_norm_add_rms: Function,
     qk_norm_rope: Function,
     kv_commit: Function,
     causal_attn: Function,
@@ -46,6 +47,7 @@ pub const Fns = struct {
             .rms_bias1 = try m.function("mg_rms_bias1"),
             .rms_plain = try m.function("mg_rms_plain"),
             .post_norm_add = try m.function("mg_post_norm_add"),
+            .post_norm_add_rms = try m.function("mg_post_norm_add_rms"),
             .qk_norm_rope = try m.function("mg_qk_norm_rope"),
             .kv_commit = try m.function("mg_kv_commit"),
             .causal_attn = try m.function("mg_causal_attn"),
@@ -142,6 +144,27 @@ pub fn postNormAdd(l: *const Launcher, res: u64, sub: u64, sub_kind: c_int, w: u
     try a.add(res); try a.add(sub); try a.add(w);
     try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(hidden))); try a.add(eps); try a.add(sub_kind);
     try l.go(l.muse_glimmer.post_norm_add, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
+var fuse_ew_cached: ?bool = null;
+pub fn parseFuseEw(raw: ?[]const u8) bool {
+    const s = raw orelse return true;
+    return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "false"));
+}
+pub fn fuseEwOn() bool {
+    if (fuse_ew_cached) |v| return v;
+    const raw: ?[]const u8 = if (std.c.getenv("TF_EXL3_FUSE_EW")) |ptr| std.mem.span(ptr) else null;
+    const v = parseFuseEw(raw);
+    fuse_ew_cached = v;
+    return v;
+}
+
+pub fn postNormAddRms(l: *const Launcher, res: u64, sub: u64, sub_kind: c_int, w_post: u64, w_next: u64, y_next: u64, rows: usize, hidden: usize, post_eps: f32, next_eps: f32, s: S) Error!void {
+    if (rows == 0 or hidden == 0) return invalid("mg_post_norm_add_rms");
+    var a: Args = .{};
+    try a.add(res); try a.add(sub); try a.add(w_post); try a.add(w_next); try a.add(y_next);
+    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(hidden))); try a.add(post_eps); try a.add(next_eps); try a.add(sub_kind);
+    try l.go(l.muse_glimmer.post_norm_add_rms, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
 pub fn qkNormRope(
@@ -441,14 +464,16 @@ pub fn mulSigmoid(l: *const Launcher, att: u64, gate: u64, gate_kind: c_int, out
     if (count == 0) return invalid("mg_mul_sigmoid");
     var a: Args = .{};
     try a.add(att); try a.add(gate); try a.add(out); try a.add(@as(c_longlong, @intCast(count))); try a.add(gate_kind);
-    try l.go(l.muse_glimmer.mul_sigmoid, dim(cdiv(count, 256), 1, 1), dim(256, 1, 1), 0, s, &a);
+    const work = if (gate_kind == 2 and (count & 3) == 0) (count >> 2) else count;
+    try l.go(l.muse_glimmer.mul_sigmoid, dim(cdiv(work, 256), 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
 pub fn swiglu(l: *const Launcher, gate: u64, gate_kind: c_int, up: u64, up_kind: c_int, out: u64, count: usize, s: S) Error!void {
     if (count == 0) return invalid("mg_swiglu");
     var a: Args = .{};
     try a.add(gate); try a.add(up); try a.add(out); try a.add(@as(c_longlong, @intCast(count))); try a.add(gate_kind); try a.add(up_kind);
-    try l.go(l.muse_glimmer.swiglu, dim(cdiv(count, 256), 1, 1), dim(256, 1, 1), 0, s, &a);
+    const work = if (gate_kind == 2 and up_kind == 2 and (count & 3) == 0) (count >> 2) else count;
+    try l.go(l.muse_glimmer.swiglu, dim(cdiv(work, 256), 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
 pub fn softcapSlice(l: *const Launcher, in_ptr: u64, in_kind: c_int, out_ptr: u64, rows: usize, in_stride: usize, vocab: usize, out_mult: f32, softcap: f32, s: S) Error!void {

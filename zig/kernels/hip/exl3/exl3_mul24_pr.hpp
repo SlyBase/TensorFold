@@ -13,6 +13,30 @@ struct Exl3M24RotQ128Args {
     int K;
 };
 
+
+struct Exl3M24MulSigRotQ128Args {
+    const float* att;       // [M, K] fp32
+    const void* gate;       // [M, K] (gate_kind: 1=f16, 2=bf16)
+    const __half* suh;      // [K] fp16
+    int8_t* xq;             // [K/128, M, 128]
+    float* xsc;             // [K/128, M] (pre-scaled by kW8Scale)
+    int gate_kind;
+    int M;
+    int K;
+};
+
+struct Exl3M24SwigluRotQ128Args {
+    const void* gate;       // [M, K] (gate_kind: 1=f16, 2=bf16)
+    const void* up;         // [M, K] (up_kind: 1=f16, 2=bf16)
+    const __half* suh;      // [K] fp16
+    int8_t* xq;             // [K/128, M, 128]
+    float* xsc;             // [K/128, M] (pre-scaled by kW8Scale)
+    int gate_kind;
+    int up_kind;
+    int M;
+    int K;
+};
+
 struct Exl3M24GnormRotQ128Args {
     const float* gnorm_y;   // [M, K] fp32 (K = value_heads * 128)
     const float* gnorm_w;   // [128] fp32 (or null)
@@ -177,11 +201,73 @@ __device__ __forceinline__ void m24_gnorm_rot_q128_body(const Exl3M24GnormRotQ12
     if (lane == 0) a.xsc[dst_row] = sc * kW8Scale;
 }
 
+
+__device__ __forceinline__ void m24_mulsig_rot_q128_body(const Exl3M24MulSigRotQ128Args& a) {
+    const int kb = static_cast<int>(blockIdx.x);
+    const int wave = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int r = static_cast<int>(blockIdx.y) * 8 + wave;
+    if (r >= a.M) return;
+    const int kbase = kb * 128;
+    const long long at = static_cast<long long>(r) * a.K + kbase + 4 * lane;
+    const f32x4 av = *gl(reinterpret_cast<const f32x4*>(a.att + at));
+    float gv[4], vs[4];
+    load4(a.gate, a.gate_kind, at, gv);
+    load4_f16(a.suh, kbase + 4 * lane, vs);
+    float v[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const float sig = 1.f / (1.f + expf(-gv[q]));
+        const float xq = m24_round_kind(av[q] * sig, 2);
+        v[q] = xq * vs[q];
+    }
+    fwht128(v, lane);
+    v[0] *= kHadScale; v[1] *= kHadScale; v[2] *= kHadScale; v[3] *= kHadScale;
+    const float am = wave_max_f32(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
+    const float sc = am > 0.f ? (am * (1.f / 127.f)) : 0.f;
+    const float inv = am > 0.f ? (127.f / am) : 0.f;
+    int dummy = 0;
+    const long long dst_row = static_cast<long long>(kb) * a.M + r;
+    *reinterpret_cast<uint32_t*>(a.xq + dst_row * 128 + 4 * lane) = quant4_i8(v, inv, dummy);
+    if (lane == 0) a.xsc[dst_row] = sc * kW8Scale;
+}
+
+__device__ __forceinline__ void m24_swiglu_rot_q128_body(const Exl3M24SwigluRotQ128Args& a) {
+    const int kb = static_cast<int>(blockIdx.x);
+    const int wave = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int r = static_cast<int>(blockIdx.y) * 8 + wave;
+    if (r >= a.M) return;
+    const int kbase = kb * 128;
+    const long long at = static_cast<long long>(r) * a.K + kbase + 4 * lane;
+    float gv[4], uv[4], vs[4];
+    load4(a.gate, a.gate_kind, at, gv);
+    load4(a.up, a.up_kind, at, uv);
+    load4_f16(a.suh, kbase + 4 * lane, vs);
+    float v[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const float si = gv[q] / (1.f + expf(-gv[q]));
+        const float xq = m24_round_kind(si * uv[q], 2);
+        v[q] = xq * vs[q];
+    }
+    fwht128(v, lane);
+    v[0] *= kHadScale; v[1] *= kHadScale; v[2] *= kHadScale; v[3] *= kHadScale;
+    const float am = wave_max_f32(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
+    const float sc = am > 0.f ? (am * (1.f / 127.f)) : 0.f;
+    const float inv = am > 0.f ? (127.f / am) : 0.f;
+    int dummy = 0;
+    const long long dst_row = static_cast<long long>(kb) * a.M + r;
+    *reinterpret_cast<uint32_t*>(a.xq + dst_row * 128 + 4 * lane) = quant4_i8(v, inv, dummy);
+    if (lane == 0) a.xsc[dst_row] = sc * kW8Scale;
+}
+
 template <int MT>
 union M24DecI8PrSm {
+    static constexpr int kBufs = (MT == 1) ? 2 : 1;
     struct {
-        alignas(16) int8_t xs[MT * 16][136];  // 136 B = 34 dwords: 0 bank conflicts on ds_read_b64 & ds_write_b64
-        float xsc[MT * 16];
+        alignas(16) int8_t xs[kBufs][MT * 16][136];  // 136 B = 34 dwords: 0 bank conflicts; 2x double-buffered for MT==1 (4.5 KiB)
+        float xsc[kBufs][MT * 16];
     } st;
     struct {
         float red[8][128];
@@ -214,11 +300,11 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
 #pragma unroll
     for (int t = 0; t < MT; ++t) acc[t] = f32x8{};
 
-    const int8_t* xs_r[MT];
+    int xs_row[MT];
 #pragma unroll
     for (int t = 0; t < MT; ++t) {
         const int r = t * 16 + m;
-        xs_r[t] = &sm.st.xs[(r < M) ? r : 0][8 * h];
+        xs_row[t] = (r < M) ? r : 0;
     }
 
     const uint32_t* t_nb = mat.T + static_cast<long long>(nb) * mat.stride_nb;
@@ -236,7 +322,8 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
         int pref_rem = total_steps - 3;
 
         for (int kb = 0; kb < n_kb; ++kb) {
-            if (kb > 0) lds_barrier();
+            const int buf = (MT == 1) ? (kb & 1) : 0;
+            if (MT != 1 && kb > 0) lds_barrier();
             const long long kb_row = static_cast<long long>(kb_start + kb) * M;
             const int8_t* xq_g = mat.xq + kb_row * 128;
 #pragma unroll
@@ -246,12 +333,12 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
                     const int r = i >> 3;
                     const int q = i & 7;
                     const uint4 v = *reinterpret_cast<const uint4*>(xq_g + static_cast<long long>(r) * 128 + q * 16);
-                    uint2* dst = reinterpret_cast<uint2*>(&sm.st.xs[r][q * 16]);
+                    uint2* dst = reinterpret_cast<uint2*>(&sm.st.xs[buf][r][q * 16]);
                     dst[0] = make_uint2(v.x, v.y);
                     dst[1] = make_uint2(v.z, v.w);
                 }
             }
-            if (tid < M) sm.st.xsc[tid] = mat.xsc[kb_row + tid];
+            if (tid < M) sm.st.xsc[buf][tid] = mat.xsc[kb_row + tid];
             lds_barrier();
 
             i32x8 g[MT];
@@ -268,7 +355,7 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
                 const i32x2 b0 = decode_mul24_i8_k6_words(c0, lane);
 #pragma unroll
                 for (int t = 0; t < MT; ++t) {
-                    const i32x2 xa = *reinterpret_cast<const i32x2*>(xs_r[t] + s * 16);
+                    const i32x2 xa = *reinterpret_cast<const i32x2*>(&sm.st.xs[buf][xs_row[t]][8 * h + s * 16]);
                     g[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, b0, g[t], false);
                 }
                 c0 = n0;
@@ -281,7 +368,7 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
                     const int rr = t * 16 + 8 * h + r;
-                    const float sc = (rr < M) ? sm.st.xsc[rr] : 0.f;
+                    const float sc = (rr < M) ? sm.st.xsc[buf][rr] : 0.f;
                     acc[t][r] = __builtin_fmaf(sc, static_cast<float>(g[t][r]), acc[t][r]);
                 }
             }
@@ -296,7 +383,8 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
         int pref_rem = total_steps - 3;
 
         for (int kb = 0; kb < n_kb; ++kb) {
-            if (kb > 0) lds_barrier();
+            const int buf = (MT == 1) ? (kb & 1) : 0;
+            if (MT != 1 && kb > 0) lds_barrier();
             const long long kb_row = static_cast<long long>(kb_start + kb) * M;
             const int8_t* xq_g = mat.xq + kb_row * 128;
 #pragma unroll
@@ -306,12 +394,12 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
                     const int r = i >> 3;
                     const int q = i & 7;
                     const uint4 v = *reinterpret_cast<const uint4*>(xq_g + static_cast<long long>(r) * 128 + q * 16);
-                    uint2* dst = reinterpret_cast<uint2*>(&sm.st.xs[r][q * 16]);
+                    uint2* dst = reinterpret_cast<uint2*>(&sm.st.xs[buf][r][q * 16]);
                     dst[0] = make_uint2(v.x, v.y);
                     dst[1] = make_uint2(v.z, v.w);
                 }
             }
-            if (tid < M) sm.st.xsc[tid] = mat.xsc[kb_row + tid];
+            if (tid < M) sm.st.xsc[buf][tid] = mat.xsc[kb_row + tid];
             lds_barrier();
 
             i32x8 g[MT];
@@ -329,7 +417,7 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
                 const i32x2 b0 = decode_mul24_i8_k8_words(w0, c0);
 #pragma unroll
                 for (int t = 0; t < MT; ++t) {
-                    const i32x2 xa = *reinterpret_cast<const i32x2*>(xs_r[t] + s * 16);
+                    const i32x2 xa = *reinterpret_cast<const i32x2*>(&sm.st.xs[buf][xs_row[t]][8 * h + s * 16]);
                     g[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, b0, g[t], false);
                 }
                 c0 = n0;
@@ -342,7 +430,7 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
                     const int rr = t * 16 + 8 * h + r;
-                    const float sc = (rr < M) ? sm.st.xsc[rr] : 0.f;
+                    const float sc = (rr < M) ? sm.st.xsc[buf][rr] : 0.f;
                     acc[t][r] = __builtin_fmaf(sc, static_cast<float>(g[t][r]), acc[t][r]);
                 }
             }
@@ -355,10 +443,14 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
         uint32_t nlo0 = (total_steps > 1) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
         uint32_t nhi0 = (total_steps > 1) ? __builtin_nontemporal_load(gl(wp + lhi)) : 0u;
         wp += step_stride;
-        int pref_rem = total_steps - 2;
+        uint32_t plo0 = (total_steps > 2) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
+        uint32_t phi0 = (total_steps > 2) ? __builtin_nontemporal_load(gl(wp + lhi)) : 0u;
+        wp += step_stride;
+        int pref_rem = total_steps - 3;
 
         for (int kb = 0; kb < n_kb; ++kb) {
-            if (kb > 0) lds_barrier();
+            const int buf = (MT == 1) ? (kb & 1) : 0;
+            if (MT != 1 && kb > 0) lds_barrier();
             const long long kb_row = static_cast<long long>(kb_start + kb) * M;
             const int8_t* xq_g = mat.xq + kb_row * 128;
 #pragma unroll
@@ -368,12 +460,12 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
                     const int r = i >> 3;
                     const int q = i & 7;
                     const uint4 v = *reinterpret_cast<const uint4*>(xq_g + static_cast<long long>(r) * 128 + q * 16);
-                    uint2* dst = reinterpret_cast<uint2*>(&sm.st.xs[r][q * 16]);
+                    uint2* dst = reinterpret_cast<uint2*>(&sm.st.xs[buf][r][q * 16]);
                     dst[0] = make_uint2(v.x, v.y);
                     dst[1] = make_uint2(v.z, v.w);
                 }
             }
-            if (tid < M) sm.st.xsc[tid] = mat.xsc[kb_row + tid];
+            if (tid < M) sm.st.xsc[buf][tid] = mat.xsc[kb_row + tid];
             lds_barrier();
 
             i32x8 g[MT];
@@ -391,11 +483,12 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
                 const i32x2 b0 = decode_mul24_i8_k12_words(lo0, hi0, lane);
 #pragma unroll
                 for (int t = 0; t < MT; ++t) {
-                    const i32x2 xa = *reinterpret_cast<const i32x2*>(xs_r[t] + s * 16);
+                    const i32x2 xa = *reinterpret_cast<const i32x2*>(&sm.st.xs[buf][xs_row[t]][8 * h + s * 16]);
                     g[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, b0, g[t], false);
                 }
                 lo0 = nlo0; hi0 = nhi0;
-                nlo0 = flo0; nhi0 = fhi0;
+                nlo0 = plo0; nhi0 = phi0;
+                plo0 = flo0; phi0 = fhi0;
                 __builtin_amdgcn_sched_barrier(0);
             }
 #pragma unroll
@@ -403,7 +496,7 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
                     const int rr = t * 16 + 8 * h + r;
-                    const float sc = (rr < M) ? sm.st.xsc[rr] : 0.f;
+                    const float sc = (rr < M) ? sm.st.xsc[buf][rr] : 0.f;
                     acc[t][r] = __builtin_fmaf(sc, static_cast<float>(g[t][r]), acc[t][r]);
                 }
             }
@@ -810,6 +903,8 @@ __device__ __forceinline__ void m24_mm16_f16_pr_group_body(const Exl3M24PrF16Gro
 
 __device__ __forceinline__ void m24_rot_q128_group_body(const Exl3M24RotQ128Args&) { __builtin_trap(); }
 __device__ __forceinline__ void m24_gnorm_rot_q128_body(const Exl3M24GnormRotQ128Args&) { __builtin_trap(); }
+__device__ __forceinline__ void m24_mulsig_rot_q128_body(const Exl3M24MulSigRotQ128Args&) { __builtin_trap(); }
+__device__ __forceinline__ void m24_swiglu_rot_q128_body(const Exl3M24SwigluRotQ128Args&) { __builtin_trap(); }
 template <int K2, int MT>
 __device__ __forceinline__ void m24_dec_i8_pr_core(
     const Exl3M24PrMat&, float*, unsigned int*, int, int, int, int, int, int) { __builtin_trap(); }

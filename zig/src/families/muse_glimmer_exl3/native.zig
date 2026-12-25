@@ -478,7 +478,7 @@ const Engine = struct {
         return pickAllowedF32(row, mask);
     }
 
-    fn runVerifyTile(e: *Engine, slot: usize, ids: []const u32, pos0: usize, sampled: []u32) !void {
+    fn runVerifyTile(e: *Engine, slot: usize, ids: []const u32, pos0: usize, sampled: []u32, need_argmax: bool) !void {
         try taps_mod.checkSlot(e.slots.cap, slot);
         if (ids.len == 0 or pos0 + ids.len > e.context) return error.ContextOverflow;
         if (ids.len > e.logits_rows_cap or ids.len > maxChunk()) return error.ChunkTooWide;
@@ -502,6 +502,7 @@ const Engine = struct {
                 splits: usize,
                 sliding_stage: bool,
                 tap_ptr: ?*const taps_mod.TapRing,
+                need_argmax: bool,
                 ih_view: hip.HostBuffer,
                 th_view: hip.HostBuffer,
                 ph_view: hip.HostBuffer,
@@ -526,14 +527,16 @@ const Engine = struct {
                         .attn_splits = c.splits,
                         .sliding_stage = c.sliding_stage,
                     });
-                    const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
-                    const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.rows * parts) else 0;
-                    const part_i: u64 = if (parts > 1) try eng.arena.of(i32, c.rows * parts) else 0;
-                    try hip.launches.muse_glimmer.argmaxParts(&eng.lib, eng.logits_buf.base(), part_v, part_i, eng.tok_buf.base(), c.rows, eng.weights.cfg.vocab, parts, eng.stream.handle);
-                    try eng.tok_buf.downloadAsync(0, c.th_view, eng.stream);
+                    if (c.need_argmax) {
+                        const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
+                        const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.rows * parts) else 0;
+                        const part_i: u64 = if (parts > 1) try eng.arena.of(i32, c.rows * parts) else 0;
+                        try hip.launches.muse_glimmer.argmaxParts(&eng.lib, eng.logits_buf.base(), part_v, part_i, eng.tok_buf.base(), c.rows, eng.weights.cfg.vocab, parts, eng.stream.handle);
+                        try eng.tok_buf.downloadAsync(0, c.th_view, eng.stream);
+                    }
                 }
             };
-            try tg.submit(void, .{ .phase = .verify, .rows = ids.len, .slot = @intCast(slot), .taps = tap_ptr != null, .last_only = false, .splits = @intCast(splits), .sliding_stage = sliding_stage }, e.stream, Ctx{
+            try tg.submit(void, .{ .phase = .verify, .rows = ids.len, .slot = @intCast(slot), .taps = tap_ptr != null, .last_only = false, .splits = @intCast(splits), .sliding_stage = sliding_stage, .argmax = need_argmax }, e.stream, Ctx{
                 .eng = e,
                 .slot = slot,
                 .pos0 = pos0,
@@ -541,16 +544,19 @@ const Engine = struct {
                 .splits = splits,
                 .sliding_stage = sliding_stage,
                 .tap_ptr = tap_ptr,
+                .need_argmax = need_argmax,
                 .ih_view = ih.view(0, ids.len * 4),
                 .th_view = th.view(0, ids.len * 4),
                 .ph_view = ph.view(0, 4),
             }, Ctx.body);
             e.logits_owner = null;
             if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, pos0, ids.len);
-            try e.stream.synchronizeSpin();
-            tg.afterRead();
-            const out_ids = th.slice(i32);
-            for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
+            if (need_argmax) {
+                try e.stream.synchronizeSpin();
+                tg.afterRead();
+                const out_ids = th.slice(i32);
+                for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
+            }
             return;
         }
         if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
@@ -567,18 +573,20 @@ const Engine = struct {
         });
         e.logits_owner = null;
         if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, pos0, ids.len);
-        const parts = hip.launches.muse_glimmer.argmaxPartCount(e.weights.cfg.vocab);
-        const part_v: u64 = if (parts > 1) try e.arena.of(f32, ids.len * parts) else 0;
-        const part_i: u64 = if (parts > 1) try e.arena.of(i32, ids.len * parts) else 0;
-        try hip.launches.muse_glimmer.argmaxParts(&e.lib, e.logits_buf.base(), part_v, part_i, e.tok_buf.base(), ids.len, e.weights.cfg.vocab, parts, e.stream.handle);
-        try e.stream.synchronizeSpin();
-        var out_ids: [verify_tile_rows]i32 = undefined;
-        try e.tok_buf.download(0, std.mem.sliceAsBytes(out_ids[0..ids.len]));
-        if (e.target_graph) |*tg| tg.afterRead();
-        for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
+        if (need_argmax) {
+            const parts = hip.launches.muse_glimmer.argmaxPartCount(e.weights.cfg.vocab);
+            const part_v: u64 = if (parts > 1) try e.arena.of(f32, ids.len * parts) else 0;
+            const part_i: u64 = if (parts > 1) try e.arena.of(i32, ids.len * parts) else 0;
+            try hip.launches.muse_glimmer.argmaxParts(&e.lib, e.logits_buf.base(), part_v, part_i, e.tok_buf.base(), ids.len, e.weights.cfg.vocab, parts, e.stream.handle);
+            try e.stream.synchronizeSpin();
+            var out_ids: [verify_tile_rows]i32 = undefined;
+            try e.tok_buf.download(0, std.mem.sliceAsBytes(out_ids[0..ids.len]));
+            if (e.target_graph) |*tg| tg.afterRead();
+            for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
+        }
     }
 
-    fn runVerifyTreeTile(e: *Engine, slot: usize, ids: []const u32, tab: []const [tree_mod.stride]i32, pos0: usize, sampled: []u32) !void {
+    fn runVerifyTreeTile(e: *Engine, slot: usize, ids: []const u32, tab: []const [tree_mod.stride]i32, pos0: usize, sampled: []u32, need_argmax: bool) !void {
         try taps_mod.checkSlot(e.slots.cap, slot);
         if (e.kv.fmt != .bf16) return error.TreeNeedsBf16Kv;
         if (ids.len == 0 or ids.len > tree_mod.max_rows or tab.len != ids.len) return error.BadTree;
@@ -608,6 +616,7 @@ const Engine = struct {
                 splits: usize,
                 sliding_stage: bool,
                 tap_ptr: ?*const taps_mod.TapRing,
+                need_argmax: bool,
                 ih_view: hip.HostBuffer,
                 th_view: hip.HostBuffer,
                 ph_view: hip.HostBuffer,
@@ -635,14 +644,16 @@ const Engine = struct {
                         .sliding_stage = c.sliding_stage,
                         .tree = eng.tree_buf.?.base(),
                     });
-                    const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
-                    const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.rows * parts) else 0;
-                    const part_i: u64 = if (parts > 1) try eng.arena.of(i32, c.rows * parts) else 0;
-                    try hip.launches.muse_glimmer.argmaxParts(&eng.lib, eng.logits_buf.base(), part_v, part_i, eng.tok_buf.base(), c.rows, eng.weights.cfg.vocab, parts, eng.stream.handle);
-                    try eng.tok_buf.downloadAsync(0, c.th_view, eng.stream);
+                    if (c.need_argmax) {
+                        const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
+                        const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.rows * parts) else 0;
+                        const part_i: u64 = if (parts > 1) try eng.arena.of(i32, c.rows * parts) else 0;
+                        try hip.launches.muse_glimmer.argmaxParts(&eng.lib, eng.logits_buf.base(), part_v, part_i, eng.tok_buf.base(), c.rows, eng.weights.cfg.vocab, parts, eng.stream.handle);
+                        try eng.tok_buf.downloadAsync(0, c.th_view, eng.stream);
+                    }
                 }
             };
-            try tg.submit(void, .{ .phase = .verify, .rows = ids.len, .slot = @intCast(slot), .taps = tap_ptr != null, .last_only = false, .splits = @intCast(splits), .sliding_stage = sliding_stage, .tree = true }, e.stream, Ctx{
+            try tg.submit(void, .{ .phase = .verify, .rows = ids.len, .slot = @intCast(slot), .taps = tap_ptr != null, .last_only = false, .splits = @intCast(splits), .sliding_stage = sliding_stage, .tree = true, .argmax = need_argmax }, e.stream, Ctx{
                 .eng = e,
                 .slot = slot,
                 .pos0 = pos0,
@@ -650,6 +661,7 @@ const Engine = struct {
                 .splits = splits,
                 .sliding_stage = sliding_stage,
                 .tap_ptr = tap_ptr,
+                .need_argmax = need_argmax,
                 .ih_view = ih.view(0, ids.len * 4),
                 .th_view = th.view(0, ids.len * 4),
                 .ph_view = ph.view(0, 4),
@@ -657,10 +669,12 @@ const Engine = struct {
             }, Ctx.body);
             e.logits_owner = null;
             if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, pos0, ids.len);
-            try e.stream.synchronizeSpin();
-            tg.afterRead();
-            const out_ids = th.slice(i32);
-            for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
+            if (need_argmax) {
+                try e.stream.synchronizeSpin();
+                tg.afterRead();
+                const out_ids = th.slice(i32);
+                for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
+            }
             return;
         }
         if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
@@ -679,15 +693,17 @@ const Engine = struct {
         });
         e.logits_owner = null;
         if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, pos0, ids.len);
-        const parts = hip.launches.muse_glimmer.argmaxPartCount(e.weights.cfg.vocab);
-        const part_v: u64 = if (parts > 1) try e.arena.of(f32, ids.len * parts) else 0;
-        const part_i: u64 = if (parts > 1) try e.arena.of(i32, ids.len * parts) else 0;
-        try hip.launches.muse_glimmer.argmaxParts(&e.lib, e.logits_buf.base(), part_v, part_i, e.tok_buf.base(), ids.len, e.weights.cfg.vocab, parts, e.stream.handle);
-        try e.stream.synchronizeSpin();
-        var out_ids: [verify_tile_rows]i32 = undefined;
-        try e.tok_buf.download(0, std.mem.sliceAsBytes(out_ids[0..ids.len]));
-        if (e.target_graph) |*tg| tg.afterRead();
-        for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
+        if (need_argmax) {
+            const parts = hip.launches.muse_glimmer.argmaxPartCount(e.weights.cfg.vocab);
+            const part_v: u64 = if (parts > 1) try e.arena.of(f32, ids.len * parts) else 0;
+            const part_i: u64 = if (parts > 1) try e.arena.of(i32, ids.len * parts) else 0;
+            try hip.launches.muse_glimmer.argmaxParts(&e.lib, e.logits_buf.base(), part_v, part_i, e.tok_buf.base(), ids.len, e.weights.cfg.vocab, parts, e.stream.handle);
+            try e.stream.synchronizeSpin();
+            var out_ids: [verify_tile_rows]i32 = undefined;
+            try e.tok_buf.download(0, std.mem.sliceAsBytes(out_ids[0..ids.len]));
+            if (e.target_graph) |*tg| tg.afterRead();
+            for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
+        }
     }
 
     fn runVerifyTreeTileMasked(e: *Engine, slot: usize, ids: []const u32, tab: []const [tree_mod.stride]i32, pos0: usize, masks: []const u32, sampled: []u32) !void {
@@ -756,11 +772,11 @@ const Engine = struct {
         var sampled: [verify_tile_rows]u32 = undefined;
         var ms_all: [16]f64 = @splat(0);
         for (widths[0..nw], 0..) |rows, wi| {
-            if (rows <= e.logits_rows_cap) try e.runVerifyTile(0, dummy[0..rows], 256, sampled[0..rows]) else try e.priceBatchRows(dummy[0..rows], 256);
+            if (rows <= e.logits_rows_cap) try e.runVerifyTile(0, dummy[0..rows], 256, sampled[0..rows], true) else try e.priceBatchRows(dummy[0..rows], 256);
             var best: f64 = std.math.inf(f64);
             for (0..3) |_| {
                 const t0 = std.Io.Clock.awake.now(io);
-                if (rows <= e.logits_rows_cap) try e.runVerifyTile(0, dummy[0..rows], 256, sampled[0..rows]) else try e.priceBatchRows(dummy[0..rows], 256);
+                if (rows <= e.logits_rows_cap) try e.runVerifyTile(0, dummy[0..rows], 256, sampled[0..rows], true) else try e.priceBatchRows(dummy[0..rows], 256);
                 best = @min(best, @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6);
             }
             ms_all[wi] = best;
@@ -1077,7 +1093,7 @@ const Engine = struct {
                 var tile_ids: [verify_tile_rows]u32 = undefined;
                 for (0..n) |r| tile_ids[r] = if (r == 0) w.pending else w.tokens[r - 1];
                 if (e.samplingOn(w.stream)) {
-                    try e.runVerifyTreeTile(slot, tile_ids[0..n], tab[0..n], p0, out[wi].sampled[0..n]);
+                    try e.runVerifyTreeTile(slot, tile_ids[0..n], tab[0..n], p0, out[wi].sampled[0..n], false);
                     var reqs: [verify_tile_rows]serve.draw.Request = undefined;
                     for (0..n) |r| {
                         reqs[r] = .{
@@ -1087,10 +1103,11 @@ const Engine = struct {
                         };
                     }
                     try e.drawSampledRows(reqs[0..n], out[wi].sampled[0..n]);
+                    if (e.target_graph) |*tg| tg.afterRead();
                 } else if (masked) {
                     try e.runVerifyTreeTileMasked(slot, tile_ids[0..n], tab[0..n], p0, w.masks, out[wi].sampled[0..n]);
                 } else {
-                    try e.runVerifyTreeTile(slot, tile_ids[0..n], tab[0..n], p0, out[wi].sampled[0..n]);
+                    try e.runVerifyTreeTile(slot, tile_ids[0..n], tab[0..n], p0, out[wi].sampled[0..n], true);
                 }
                 if (w.tokens.len > 0) @memcpy(out[wi].drafts[0..w.tokens.len], w.tokens);
                 e.slots.items[slot].active_pos = p0 + n;
@@ -1106,7 +1123,7 @@ const Engine = struct {
                         tile_ids[r] = if (idx == 0) w.pending else w.tokens[idx - 1];
                     }
                     if (e.samplingOn(w.stream)) {
-                        try e.runVerifyTile(slot, tile_ids[0..take], p0 + done, out[wi].sampled[done .. done + take]);
+                        try e.runVerifyTile(slot, tile_ids[0..take], p0 + done, out[wi].sampled[done .. done + take], false);
                         var reqs: [verify_tile_rows]serve.draw.Request = undefined;
                         for (0..take) |r| {
                             reqs[r] = .{
@@ -1116,10 +1133,11 @@ const Engine = struct {
                             };
                         }
                         try e.drawSampledRows(reqs[0..take], out[wi].sampled[done .. done + take]);
+                        if (e.target_graph) |*tg| tg.afterRead();
                     } else if (masked) {
                         try e.runVerifyTileMasked(slot, tile_ids[0..take], p0 + done, w.masks[done * words .. (done + take) * words], out[wi].sampled[done .. done + take]);
                     } else {
-                        try e.runVerifyTile(slot, tile_ids[0..take], p0 + done, out[wi].sampled[done .. done + take]);
+                        try e.runVerifyTile(slot, tile_ids[0..take], p0 + done, out[wi].sampled[done .. done + take], true);
                     }
                     done += take;
                 }

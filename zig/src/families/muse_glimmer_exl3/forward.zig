@@ -259,12 +259,16 @@ pub fn forwardOpts(
     const mlp_bf16 = try o.arena.take(rows * inter * 2);
 
     try mgl.embedNorm(o.l, w.embed_tokens, ids_dev, res, rows, h, cfg.vocab, eps, o.stream);
+    const fuse_ew = mgl.fuseEwOn();
+    if (fuse_ew and w.layers.len > 0) {
+        try mgl.rmsBias1(o.l, res, w.layers[0].input_norm, norm_bf16, rows, h, eps, o.stream);
+    }
 
     for (w.layers, 0..) |L, i| {
         const mark = o.arena.mark();
         defer o.arena.release(mark);
 
-        try mgl.rmsBias1(o.l, res, L.input_norm, norm_bf16, rows, h, eps, o.stream);
+        if (!fuse_ew) try mgl.rmsBias1(o.l, res, L.input_norm, norm_bf16, rows, h, eps, o.stream);
         const x_norm: Tensor = .{ .ptr = norm_bf16, .kind = .bf16 };
         var qkvg: [4]Tensor = undefined;
         const qkvg_ps = [_]hip.ops.Projection{ L.q, L.k, L.v, L.g };
@@ -342,13 +346,20 @@ pub fn forwardOpts(
                 try mgl.kvCommitPos(o.l, k_stage, v_stage, kc, vc, rows, cfg.kv_heads, cfg.head_dim, pos0, lslots, win, opts.pos0_dev, o.stream);
             }
         }
-        try mgl.mulSigmoid(o.l, att_f32, g.ptr, @backingInt(g.kind), gate_bf16, rows * q_dim, o.stream);
-
-        const o_in: Tensor = .{ .ptr = gate_bf16, .kind = .bf16 };
-        const attn_out = try hip.ops.exl3.project(o, o_in, L.o, L.o.exl3.?, rows, false);
-        try mgl.postNormAdd(o.l, res, attn_out.ptr, @backingInt(attn_out.kind), L.post_attn_norm, rows, h, post_eps, o.stream);
-
-        try mgl.rmsBias1(o.l, res, L.pre_ffn_norm, norm_bf16, rows, h, eps, o.stream);
+        const attn_out: Tensor = if (fuse_ew) blk: {
+            if (try hip.ops.exl3.mul24.projectMulSigmoid(o, att_f32, g, L.o, L.o.exl3.?, rows)) |y| break :blk y;
+            try mgl.mulSigmoid(o.l, att_f32, g.ptr, @backingInt(g.kind), gate_bf16, rows * q_dim, o.stream);
+            break :blk try hip.ops.exl3.project(o, .{ .ptr = gate_bf16, .kind = .bf16 }, L.o, L.o.exl3.?, rows, false);
+        } else blk: {
+            try mgl.mulSigmoid(o.l, att_f32, g.ptr, @backingInt(g.kind), gate_bf16, rows * q_dim, o.stream);
+            break :blk try hip.ops.exl3.project(o, .{ .ptr = gate_bf16, .kind = .bf16 }, L.o, L.o.exl3.?, rows, false);
+        };
+        if (fuse_ew) {
+            try mgl.postNormAddRms(o.l, res, attn_out.ptr, @backingInt(attn_out.kind), L.post_attn_norm, L.pre_ffn_norm, norm_bf16, rows, h, post_eps, eps, o.stream);
+        } else {
+            try mgl.postNormAdd(o.l, res, attn_out.ptr, @backingInt(attn_out.kind), L.post_attn_norm, rows, h, post_eps, o.stream);
+            try mgl.rmsBias1(o.l, res, L.pre_ffn_norm, norm_bf16, rows, h, eps, o.stream);
+        }
         const ffn_in: Tensor = .{ .ptr = norm_bf16, .kind = .bf16 };
         var gu: [2]Tensor = undefined;
         const gu_ps = [_]hip.ops.Projection{ L.mlp_gate, L.mlp_up };
@@ -358,9 +369,19 @@ pub fn forwardOpts(
         }
         const mg = gu[0];
         const mu = gu[1];
-        try mgl.swiglu(o.l, mg.ptr, @backingInt(mg.kind), mu.ptr, @backingInt(mu.kind), mlp_bf16, rows * inter, o.stream);
-        const md = try hip.ops.exl3.project(o, .{ .ptr = mlp_bf16, .kind = .bf16 }, L.mlp_down, L.mlp_down.exl3.?, rows, false);
-        try mgl.postNormAdd(o.l, res, md.ptr, @backingInt(md.kind), L.post_ffn_norm, rows, h, post_eps, o.stream);
+        const md: Tensor = if (fuse_ew) blk: {
+            if (try hip.ops.exl3.mul24.projectSwiglu(o, mg, mu, L.mlp_down, L.mlp_down.exl3.?, rows)) |y| break :blk y;
+            try mgl.swiglu(o.l, mg.ptr, @backingInt(mg.kind), mu.ptr, @backingInt(mu.kind), mlp_bf16, rows * inter, o.stream);
+            break :blk try hip.ops.exl3.project(o, .{ .ptr = mlp_bf16, .kind = .bf16 }, L.mlp_down, L.mlp_down.exl3.?, rows, false);
+        } else blk: {
+            try mgl.swiglu(o.l, mg.ptr, @backingInt(mg.kind), mu.ptr, @backingInt(mu.kind), mlp_bf16, rows * inter, o.stream);
+            break :blk try hip.ops.exl3.project(o, .{ .ptr = mlp_bf16, .kind = .bf16 }, L.mlp_down, L.mlp_down.exl3.?, rows, false);
+        };
+        if (fuse_ew and i + 1 < w.layers.len) {
+            try mgl.postNormAddRms(o.l, res, md.ptr, @backingInt(md.kind), L.post_ffn_norm, w.layers[i + 1].input_norm, norm_bf16, rows, h, post_eps, eps, o.stream);
+        } else {
+            try mgl.postNormAdd(o.l, res, md.ptr, @backingInt(md.kind), L.post_ffn_norm, rows, h, post_eps, o.stream);
+        }
         if (opts.taps) |tr| {
             if (tr.slotOf(i)) |slot| {
                 if (opts.tap_skip_rows < rows) {
@@ -451,12 +472,16 @@ pub fn forwardBatch(
     const mlp_bf16 = try o.arena.take(total_rows * inter * 2);
 
     try mgl.embedNorm(o.l, w.embed_tokens, ids_dev, res, total_rows, h, cfg.vocab, eps, o.stream);
+    const fuse_ew = mgl.fuseEwOn();
+    if (fuse_ew and w.layers.len > 0) {
+        try mgl.rmsBias1(o.l, res, w.layers[0].input_norm, norm_bf16, total_rows, h, eps, o.stream);
+    }
 
     for (w.layers, 0..) |L, i| {
         const mark = o.arena.mark();
         defer o.arena.release(mark);
 
-        try mgl.rmsBias1(o.l, res, L.input_norm, norm_bf16, total_rows, h, eps, o.stream);
+        if (!fuse_ew) try mgl.rmsBias1(o.l, res, L.input_norm, norm_bf16, total_rows, h, eps, o.stream);
         const x_norm: Tensor = .{ .ptr = norm_bf16, .kind = .bf16 };
         var qkvg: [4]Tensor = undefined;
         const qkvg_ps = [_]hip.ops.Projection{ L.q, L.k, L.v, L.g };
@@ -524,13 +549,20 @@ pub fn forwardBatch(
                 }
             }
         }
-        try mgl.mulSigmoid(o.l, att_f32, g.ptr, @backingInt(g.kind), gate_bf16, total_rows * q_dim, o.stream);
-
-        const o_in: Tensor = .{ .ptr = gate_bf16, .kind = .bf16 };
-        const attn_out = try hip.ops.exl3.project(o, o_in, L.o, L.o.exl3.?, total_rows, false);
-        try mgl.postNormAdd(o.l, res, attn_out.ptr, @backingInt(attn_out.kind), L.post_attn_norm, total_rows, h, post_eps, o.stream);
-
-        try mgl.rmsBias1(o.l, res, L.pre_ffn_norm, norm_bf16, total_rows, h, eps, o.stream);
+        const attn_out: Tensor = if (fuse_ew) blk: {
+            if (try hip.ops.exl3.mul24.projectMulSigmoid(o, att_f32, g, L.o, L.o.exl3.?, total_rows)) |y| break :blk y;
+            try mgl.mulSigmoid(o.l, att_f32, g.ptr, @backingInt(g.kind), gate_bf16, total_rows * q_dim, o.stream);
+            break :blk try hip.ops.exl3.project(o, .{ .ptr = gate_bf16, .kind = .bf16 }, L.o, L.o.exl3.?, total_rows, false);
+        } else blk: {
+            try mgl.mulSigmoid(o.l, att_f32, g.ptr, @backingInt(g.kind), gate_bf16, total_rows * q_dim, o.stream);
+            break :blk try hip.ops.exl3.project(o, .{ .ptr = gate_bf16, .kind = .bf16 }, L.o, L.o.exl3.?, total_rows, false);
+        };
+        if (fuse_ew) {
+            try mgl.postNormAddRms(o.l, res, attn_out.ptr, @backingInt(attn_out.kind), L.post_attn_norm, L.pre_ffn_norm, norm_bf16, total_rows, h, post_eps, eps, o.stream);
+        } else {
+            try mgl.postNormAdd(o.l, res, attn_out.ptr, @backingInt(attn_out.kind), L.post_attn_norm, total_rows, h, post_eps, o.stream);
+            try mgl.rmsBias1(o.l, res, L.pre_ffn_norm, norm_bf16, total_rows, h, eps, o.stream);
+        }
         const ffn_in: Tensor = .{ .ptr = norm_bf16, .kind = .bf16 };
         var gu: [2]Tensor = undefined;
         const gu_ps = [_]hip.ops.Projection{ L.mlp_gate, L.mlp_up };
@@ -540,9 +572,19 @@ pub fn forwardBatch(
         }
         const mg = gu[0];
         const mu = gu[1];
-        try mgl.swiglu(o.l, mg.ptr, @backingInt(mg.kind), mu.ptr, @backingInt(mu.kind), mlp_bf16, total_rows * inter, o.stream);
-        const md = try hip.ops.exl3.project(o, .{ .ptr = mlp_bf16, .kind = .bf16 }, L.mlp_down, L.mlp_down.exl3.?, total_rows, false);
-        try mgl.postNormAdd(o.l, res, md.ptr, @backingInt(md.kind), L.post_ffn_norm, total_rows, h, post_eps, o.stream);
+        const md: Tensor = if (fuse_ew) blk: {
+            if (try hip.ops.exl3.mul24.projectSwiglu(o, mg, mu, L.mlp_down, L.mlp_down.exl3.?, total_rows)) |y| break :blk y;
+            try mgl.swiglu(o.l, mg.ptr, @backingInt(mg.kind), mu.ptr, @backingInt(mu.kind), mlp_bf16, total_rows * inter, o.stream);
+            break :blk try hip.ops.exl3.project(o, .{ .ptr = mlp_bf16, .kind = .bf16 }, L.mlp_down, L.mlp_down.exl3.?, total_rows, false);
+        } else blk: {
+            try mgl.swiglu(o.l, mg.ptr, @backingInt(mg.kind), mu.ptr, @backingInt(mu.kind), mlp_bf16, total_rows * inter, o.stream);
+            break :blk try hip.ops.exl3.project(o, .{ .ptr = mlp_bf16, .kind = .bf16 }, L.mlp_down, L.mlp_down.exl3.?, total_rows, false);
+        };
+        if (fuse_ew and i + 1 < w.layers.len) {
+            try mgl.postNormAddRms(o.l, res, md.ptr, @backingInt(md.kind), L.post_ffn_norm, w.layers[i + 1].input_norm, norm_bf16, total_rows, h, post_eps, eps, o.stream);
+        } else {
+            try mgl.postNormAdd(o.l, res, md.ptr, @backingInt(md.kind), L.post_ffn_norm, total_rows, h, post_eps, o.stream);
+        }
         if (opts.taps) |tr| {
             if (tr.slotOf(i)) |tap_slot| {
                 for (segs) |seg| {

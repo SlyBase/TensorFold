@@ -225,6 +225,10 @@ extern "C" __global__ void __launch_bounds__(kBlock) mg_embed_norm(
     }
 }
 
+__device__ __forceinline__ ushort4 pack_bf16x4(float a, float b, float c, float d) {
+    return make_ushort4(float_to_bf16(a), float_to_bf16(b), float_to_bf16(c), float_to_bf16(d));
+}
+
 extern "C" __global__ void __launch_bounds__(kBlock) mg_rms_bias1(
     const float* x, const float* w, uint16_t* y,
     int rows, int hidden, float eps) {
@@ -233,6 +237,40 @@ extern "C" __global__ void __launch_bounds__(kBlock) mg_rms_bias1(
     if (r >= rows) return;
     const float* src = x + static_cast<long long>(r) * hidden;
     uint16_t* dst = y + static_cast<long long>(r) * hidden;
+    if ((hidden & 3) == 0 && hidden <= 8192) {
+        const int n4 = hidden >> 2;
+        const float4* src4 = reinterpret_cast<const float4*>(src);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        ushort4* dst4 = reinterpret_cast<ushort4*>(dst);
+        float4 buf[8];
+        float sum = 0.0f;
+        int cnt = 0;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int idx = it * kBlock + threadIdx.x;
+            if (idx < n4) {
+                const float4 v = src4[idx];
+                buf[it] = v;
+                sum = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum))));
+                cnt = it + 1;
+            }
+        }
+        const float inv = rsqrtf(block_reduce_sum(sum, smem) / static_cast<float>(hidden) + eps);
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            if (it < cnt) {
+                const int idx = it * kBlock + threadIdx.x;
+                const float4 v = buf[it];
+                const float4 ww = w4[idx];
+                dst4[idx] = pack_bf16x4(
+                    v.x * inv * (1.0f + ww.x),
+                    v.y * inv * (1.0f + ww.y),
+                    v.z * inv * (1.0f + ww.z),
+                    v.w * inv * (1.0f + ww.w));
+            }
+        }
+        return;
+    }
     float sum = 0.0f;
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
         const float v = src[i];
@@ -252,6 +290,36 @@ extern "C" __global__ void __launch_bounds__(kBlock) mg_rms_plain(
     if (r >= rows) return;
     const float* src = x + static_cast<long long>(r) * hidden;
     uint16_t* dst = y + static_cast<long long>(r) * hidden;
+    if ((hidden & 3) == 0 && hidden <= 8192) {
+        const int n4 = hidden >> 2;
+        const float4* src4 = reinterpret_cast<const float4*>(src);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        ushort4* dst4 = reinterpret_cast<ushort4*>(dst);
+        float4 buf[8];
+        float sum = 0.0f;
+        int cnt = 0;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int idx = it * kBlock + threadIdx.x;
+            if (idx < n4) {
+                const float4 v = src4[idx];
+                buf[it] = v;
+                sum = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum))));
+                cnt = it + 1;
+            }
+        }
+        const float inv = rsqrtf(block_reduce_sum(sum, smem) / static_cast<float>(hidden) + eps);
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            if (it < cnt) {
+                const int idx = it * kBlock + threadIdx.x;
+                const float4 v = buf[it];
+                const float4 ww = w4[idx];
+                dst4[idx] = pack_bf16x4(v.x * inv * ww.x, v.y * inv * ww.y, v.z * inv * ww.z, v.w * inv * ww.w);
+            }
+        }
+        return;
+    }
     float sum = 0.0f;
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
         const float v = src[i];
@@ -271,6 +339,42 @@ extern "C" __global__ void __launch_bounds__(kBlock) mg_post_norm_add(
     if (r >= rows) return;
     float* dst = res + static_cast<long long>(r) * hidden;
     const long long base = static_cast<long long>(r) * hidden;
+    if ((hidden & 3) == 0 && hidden <= 8192 && sub_kind == 2) {
+        const int n4 = hidden >> 2;
+        float4* dst4 = reinterpret_cast<float4*>(dst);
+        const ushort4* sub4 = reinterpret_cast<const ushort4*>(static_cast<const uint16_t*>(sub) + base);
+        const float4* w4 = reinterpret_cast<const float4*>(w);
+        float4 buf[8];
+        float sum = 0.0f;
+        int cnt = 0;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int idx = it * kBlock + threadIdx.x;
+            if (idx < n4) {
+                const ushort4 raw = sub4[idx];
+                const float4 v = make_float4(bf16_to_float(raw.x), bf16_to_float(raw.y), bf16_to_float(raw.z), bf16_to_float(raw.w));
+                buf[it] = v;
+                sum = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum))));
+                cnt = it + 1;
+            }
+        }
+        const float inv = rsqrtf(block_reduce_sum(sum, smem) / static_cast<float>(hidden) + eps);
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            if (it < cnt) {
+                const int idx = it * kBlock + threadIdx.x;
+                const float4 v = buf[it];
+                const float4 ww = w4[idx];
+                float4 rv = dst4[idx];
+                rv.x += v.x * inv * (1.0f + ww.x);
+                rv.y += v.y * inv * (1.0f + ww.y);
+                rv.z += v.z * inv * (1.0f + ww.z);
+                rv.w += v.w * inv * (1.0f + ww.w);
+                dst4[idx] = rv;
+            }
+        }
+        return;
+    }
     float sum = 0.0f;
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
         const float v = load(sub, sub_kind, base + i);
@@ -279,6 +383,89 @@ extern "C" __global__ void __launch_bounds__(kBlock) mg_post_norm_add(
     const float inv = rsqrtf(block_reduce_sum(sum, smem) / static_cast<float>(hidden) + eps);
     for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
         dst[i] += load(sub, sub_kind, base + i) * inv * (1.0f + w[i]);
+    }
+}
+
+// Fused post_norm_add(res, sub, w_post, post_eps) + rms_bias1(res, w_next, y_next, next_eps) in one single-pass kernel.
+extern "C" __global__ void __launch_bounds__(kBlock) mg_post_norm_add_rms(
+    float* res, const void* sub, const float* w_post, const float* w_next, uint16_t* y_next,
+    int rows, int hidden, float post_eps, float next_eps, int sub_kind) {
+    __shared__ float smem[32];
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    float* dst = res + static_cast<long long>(r) * hidden;
+    uint16_t* ydst = y_next + static_cast<long long>(r) * hidden;
+    const long long base = static_cast<long long>(r) * hidden;
+    if ((hidden & 3) == 0 && hidden <= 8192 && sub_kind == 2) {
+        const int n4 = hidden >> 2;
+        float4* dst4 = reinterpret_cast<float4*>(dst);
+        ushort4* ydst4 = reinterpret_cast<ushort4*>(ydst);
+        const ushort4* sub4 = reinterpret_cast<const ushort4*>(static_cast<const uint16_t*>(sub) + base);
+        const float4* wp4 = reinterpret_cast<const float4*>(w_post);
+        const float4* wn4 = reinterpret_cast<const float4*>(w_next);
+        float4 buf[8];
+        float sum_sub = 0.0f;
+        int cnt = 0;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int idx = it * kBlock + threadIdx.x;
+            if (idx < n4) {
+                const ushort4 raw = sub4[idx];
+                const float4 v = make_float4(bf16_to_float(raw.x), bf16_to_float(raw.y), bf16_to_float(raw.z), bf16_to_float(raw.w));
+                buf[it] = v;
+                sum_sub = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum_sub))));
+                cnt = it + 1;
+            }
+        }
+        const float inv_sub = rsqrtf(block_reduce_sum(sum_sub, smem) / static_cast<float>(hidden) + post_eps);
+        float sum_res = 0.0f;
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            if (it < cnt) {
+                const int idx = it * kBlock + threadIdx.x;
+                const float4 v = buf[it];
+                const float4 wp = wp4[idx];
+                float4 rv = dst4[idx];
+                rv.x += v.x * inv_sub * (1.0f + wp.x);
+                rv.y += v.y * inv_sub * (1.0f + wp.y);
+                rv.z += v.z * inv_sub * (1.0f + wp.z);
+                rv.w += v.w * inv_sub * (1.0f + wp.w);
+                dst4[idx] = rv;
+                buf[it] = rv;
+                sum_res = fmaf(rv.x, rv.x, fmaf(rv.y, rv.y, fmaf(rv.z, rv.z, fmaf(rv.w, rv.w, sum_res))));
+            }
+        }
+        const float inv_res = rsqrtf(block_reduce_sum(sum_res, smem) / static_cast<float>(hidden) + next_eps);
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            if (it < cnt) {
+                const int idx = it * kBlock + threadIdx.x;
+                const float4 rv = buf[it];
+                const float4 wn = wn4[idx];
+                ydst4[idx] = pack_bf16x4(
+                    rv.x * inv_res * (1.0f + wn.x),
+                    rv.y * inv_res * (1.0f + wn.y),
+                    rv.z * inv_res * (1.0f + wn.z),
+                    rv.w * inv_res * (1.0f + wn.w));
+            }
+        }
+        return;
+    }
+    float sum_sub = 0.0f;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        const float v = load(sub, sub_kind, base + i);
+        sum_sub += v * v;
+    }
+    const float inv_sub = rsqrtf(block_reduce_sum(sum_sub, smem) / static_cast<float>(hidden) + post_eps);
+    float sum_res = 0.0f;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        const float nv = dst[i] + load(sub, sub_kind, base + i) * inv_sub * (1.0f + w_post[i]);
+        dst[i] = nv;
+        sum_res += nv * nv;
+    }
+    const float inv_res = rsqrtf(block_reduce_sum(sum_res, smem) / static_cast<float>(hidden) + next_eps);
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        ydst[i] = float_to_bf16(dst[i] * inv_res * (1.0f + w_next[i]));
     }
 }
 
@@ -563,12 +750,36 @@ extern "C" __global__ void __launch_bounds__(kAttnThreads) mg_causal_attn_reduce
 extern "C" __global__ void __launch_bounds__(kBlock) mg_mul_sigmoid(
     const float* att, const void* gate, uint16_t* out, long long count, int gate_kind) {
     const long long i = gid();
+    if (gate_kind == 2 && (count & 3) == 0) {
+        if (i < (count >> 2)) {
+            const float4 a = reinterpret_cast<const float4*>(att)[i];
+            const ushort4 g = reinterpret_cast<const ushort4*>(gate)[i];
+            reinterpret_cast<ushort4*>(out)[i] = pack_bf16x4(
+                a.x * sigmoid(bf16_to_float(g.x)),
+                a.y * sigmoid(bf16_to_float(g.y)),
+                a.z * sigmoid(bf16_to_float(g.z)),
+                a.w * sigmoid(bf16_to_float(g.w)));
+        }
+        return;
+    }
     if (i < count) out[i] = float_to_bf16(att[i] * sigmoid(load(gate, gate_kind, i)));
 }
 
 extern "C" __global__ void __launch_bounds__(kBlock) mg_swiglu(
     const void* gate, const void* up, uint16_t* out, long long count, int gate_kind, int up_kind) {
     const long long i = gid();
+    if (gate_kind == 2 && up_kind == 2 && (count & 3) == 0) {
+        if (i < (count >> 2)) {
+            const ushort4 g = reinterpret_cast<const ushort4*>(gate)[i];
+            const ushort4 u = reinterpret_cast<const ushort4*>(up)[i];
+            reinterpret_cast<ushort4*>(out)[i] = pack_bf16x4(
+                silu(bf16_to_float(g.x)) * bf16_to_float(u.x),
+                silu(bf16_to_float(g.y)) * bf16_to_float(u.y),
+                silu(bf16_to_float(g.z)) * bf16_to_float(u.z),
+                silu(bf16_to_float(g.w)) * bf16_to_float(u.w));
+        }
+        return;
+    }
     if (i < count) out[i] = float_to_bf16(silu(load(gate, gate_kind, i)) * load(up, up_kind, i));
 }
 
