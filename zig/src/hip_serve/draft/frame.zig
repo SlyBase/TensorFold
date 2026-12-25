@@ -61,10 +61,16 @@ pub fn attentionMask(causal: bool, dev: u64, l: Layout) ?u64 {
 }
 
 /// What the launches read: the drafter, the target's model (embedding, head), the activation kind.
+pub const ScreenedHead = *const fn (ctx: *anyopaque, o: Ops, x: Tensor, rows: usize) anyerror!?Tensor;
+pub const ScreenedTopk = *const fn (ctx: *anyopaque, o: Ops, x: Tensor, rows: usize, topk: usize, out_ids: u64, out_vals: u64) anyerror!bool;
+
 pub const Net = struct {
     c: config.Config,
     w: *const weights.Weights,
     m: TargetModel,
+    screened: ?ScreenedHead = null,
+    screened_topk: ?ScreenedTopk = null,
+    ctx: *anyopaque = undefined,
     act: hip.ops.Kind,
 };
 
@@ -318,7 +324,26 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
     // The target head is padded past the vocab (EXL3 pads whole blocks to 128, and the
     // wide GEMV needs that), so project full and copy the first vocab columns out;
     // the draft top-k must never see padding rows as tokens.
-    if (narrow) {
+    if (net.screened_topk != null or net.screened != null) {
+        const head_chunk: usize = 32;
+        var r0: usize = 0;
+        while (r0 < rows) : (r0 += head_chunk) {
+            const k = @min(head_chunk, rows - r0);
+            const mark = o.arena.mark();
+            defer o.arena.release(mark);
+            const xk: Tensor = .{ .ptr = x.ptr + r0 * hd * net.act.size(), .kind = net.act };
+            const oid = top_ids + 4 * r0 * c.topk;
+            const ovl = top_vals + 2 * r0 * c.topk;
+            if (net.screened_topk) |ft| {
+                if (try ft(net.ctx, o, xk, k, c.topk, oid, ovl)) continue;
+            }
+            const screened = if (net.screened) |f| try f(net.ctx, o, xk, k) else null;
+            const logits = screened orelse try o.project(xk, net.m.head, k, false);
+            const trunc = try take(o, net.act, k * c.vocab);
+            try o.copyCols(logits, net.m.head.n, 0, trunc.ptr, k, c.vocab);
+            try o.topkRows(trunc, k, c.vocab, dev + l.ks + 4 * r0, c.topk, oid, ovl);
+        }
+    } else if (narrow) {
         if (shortlist.headSlices(net.m.head)) |sl| {
             const head_logits = try o.project(x, sl.head, rows, false);
             try o.topkRows(head_logits, rows, sl.head.n, dev + l.ks, c.topk, top_ids, top_vals);

@@ -254,6 +254,17 @@ const Engine = struct {
         };
     }
 
+    fn screenedHeadForDraft(ctx: *anyopaque, o: hip.ops.Ops, x: hip.ops.Tensor, rows: usize) anyerror!?hip.ops.Tensor {
+        const e = of(ctx);
+        const sc = if (e.draft2b) |*s| s else return null;
+        return sc.screenedDraft(o, e.weights.lm_head, x, rows);
+    }
+
+    fn screenedTopkForDraft(ctx: *anyopaque, o: hip.ops.Ops, x: hip.ops.Tensor, rows: usize, topk: usize, oid: u64, ovl: u64) anyerror!bool {
+        const e = of(ctx);
+        const sc = if (e.draft2b) |*s| s else return false;
+        return sc.screenedDraftTopk(o, e.weights.lm_head, x, rows, topk, oid, ovl);
+    }
     fn samplingOn(e: *const Engine, s: *const Stream) bool {
         return sampleRequested(e.sample_on, s.sampling);
     }
@@ -1162,6 +1173,9 @@ pub fn open(
             .spec = .{ .hidden = cfg.hidden, .layers = cfg.layers, .vocab = cfg.vocab },
             .embed = embed_proj,
             .head = e.weights.lm_head,
+            .screened_head = if (e.draft2b != null) Engine.screenedHeadForDraft else null,
+            .screened_topk = if (e.draft2b != null) Engine.screenedTopkForDraft else null,
+            .ctx = e,
             .taps = &e.draft_taps,
             .graphs = dev.policy.graphsOn(),
             .prior = &draft_prior,

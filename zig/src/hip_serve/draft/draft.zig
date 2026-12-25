@@ -28,6 +28,9 @@ pub const Target = struct {
     spec: config.Target,
     embed: hip.quant.Projection,
     head: hip.quant.Projection,
+    screened_head: ?frame.ScreenedHead = null,
+    screened_topk: ?frame.ScreenedTopk = null,
+    ctx: *anyopaque = undefined,
     taps: *const config.Taps,
     tp: bool = false,
     graphs: bool = true,
@@ -241,7 +244,7 @@ pub const Draft = struct {
     }
 
     pub fn net(d: *const Draft) frame.Net {
-        return .{ .c = d.c, .w = &d.w, .m = .{ .embed = d.t.embed, .head = d.t.head }, .act = d.t.act };
+        return .{ .c = d.c, .w = &d.w, .m = .{ .embed = d.t.embed, .head = d.t.head }, .screened = d.t.screened_head, .screened_topk = d.t.screened_topk, .ctx = d.t.ctx, .act = d.t.act };
     }
 
     /// The arena an absorb chunk or a full frame takes at most, counted on the counting stream.
