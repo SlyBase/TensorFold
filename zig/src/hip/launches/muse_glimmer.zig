@@ -31,6 +31,7 @@ pub const Fns = struct {
     qk_norm_rope_i8: ?Function,
     causal_attn_wmma12: Function,
     causal_attn_wmma12_split: Function,
+    tree_kv_keep: Function,
     mul_sigmoid: Function,
     swiglu: Function,
     softcap_slice: Function,
@@ -54,6 +55,7 @@ pub const Fns = struct {
             .qk_norm_rope_i8 = try m.optionalFunction("mg_qk_norm_rope_i8"),
             .causal_attn_wmma12 = try m.function("mg_causal_attn_wmma12"),
             .causal_attn_wmma12_split = try m.function("mg_causal_attn_wmma12_split"),
+            .tree_kv_keep = try m.function("mg_tree_kv_keep"),
             .mul_sigmoid = try m.function("mg_mul_sigmoid"),
             .swiglu = try m.function("mg_swiglu"),
             .softcap_slice = try m.function("mg_softcap_slice"),
@@ -177,7 +179,7 @@ pub fn qkNormRope(
     try a.add(@as(c_int, @intCast(d))); try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots)));
     try a.add(eps); try a.add(theta); try a.add(@as(c_int, @intCast(window)));
     try a.add(q_kind); try a.add(k_kind); try a.add(v_kind);
-    try a.add(@as(u64, 0));
+    try a.add(@as(u64, 0)); try a.add(@as(u64, 0));
     try l.go(l.muse_glimmer.qk_norm_rope, dim(n_q + n_kv, rows, 1), dim(d, 1, 1), 0, s, &a);
 }
 
@@ -185,7 +187,7 @@ pub fn qkNormRopePos(
     l: *const Launcher, q_in: u64, q_kind: c_int, k_in: u64, k_kind: c_int, v_in: u64, v_kind: c_int,
     q_out: u64, k_cache: u64, v_cache: u64, k_stage: u64, v_stage: u64,
     rows: usize, n_q: usize, n_kv: usize, d: usize, pos0: usize, total_slots: usize,
-    eps: f32, theta: f32, window: usize, pos0_dev: u64, s: S,
+    eps: f32, theta: f32, window: usize, pos0_dev: u64, tree: u64, s: S,
 ) Error!void {
     if (rows == 0 or n_q == 0 or n_kv == 0 or d == 0 or d > 256 or (d & 1) != 0) return invalid("mg_qk_norm_rope");
     if (total_slots == 0 or (pos0_dev == 0 and window == 0 and pos0 + rows > total_slots)) return invalid("mg_qk_norm_rope slots");
@@ -197,7 +199,7 @@ pub fn qkNormRopePos(
     try a.add(@as(c_int, @intCast(d))); try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots)));
     try a.add(eps); try a.add(theta); try a.add(@as(c_int, @intCast(window)));
     try a.add(q_kind); try a.add(k_kind); try a.add(v_kind);
-    try a.add(pos0_dev);
+    try a.add(pos0_dev); try a.add(tree);
     try l.go(l.muse_glimmer.qk_norm_rope, dim(n_q + n_kv, rows, 1), dim(d, 1, 1), 0, s, &a);
 }
 
@@ -421,6 +423,21 @@ pub fn causalAttnWmma12Split(
     }
 }
 
+pub const TreePath = extern struct {
+    len: c_int,
+    rows: [16]c_int,
+};
+comptime { std.debug.assert(@sizeOf(TreePath) == 68); }
+
+pub fn treeKvKeep(l: *const Launcher, k_cache: u64, v_cache: u64, n_kv: usize, d: usize, total_slots: usize, window: usize, pos0: usize, path: TreePath, s: S) Error!void {
+    if (n_kv == 0 or d == 0 or d > 256 or total_slots == 0 or path.len <= 1) return;
+    var a: Args = .{};
+    try a.add(k_cache); try a.add(v_cache);
+    try a.add(@as(c_int, @intCast(n_kv))); try a.add(@as(c_int, @intCast(d)));
+    try a.add(@as(c_int, @intCast(total_slots))); try a.add(@as(c_int, @intCast(window)));
+    try a.add(@as(c_int, @intCast(pos0))); try a.add(path);
+    try l.go(l.muse_glimmer.tree_kv_keep, dim(n_kv, 1, 1), dim(d, 1, 1), 0, s, &a);
+}
 pub fn mulSigmoid(l: *const Launcher, att: u64, gate: u64, gate_kind: c_int, out: u64, count: usize, s: S) Error!void {
     if (count == 0) return invalid("mg_mul_sigmoid");
     var a: Args = .{};

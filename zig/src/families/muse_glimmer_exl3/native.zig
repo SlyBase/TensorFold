@@ -13,6 +13,7 @@ const prefill_plan = @import("prefill_plan.zig");
 const taps_mod = @import("taps.zig");
 const head_screen_mod = @import("head_screen.zig");
 const target_graph_mod = @import("target_graph.zig");
+const tree_mod = @import("tree.zig");
 const sys = @import("sys");
 
 const Allocator = std.mem.Allocator;
@@ -55,6 +56,11 @@ pub fn maxChunk() usize {
     const v = parseMaxChunk(sys.getenv("TF_EXL3_MAX_CHUNK")) orelse max_chunk_default;
     max_chunk_cached = v;
     return v;
+}
+
+pub fn parseTreeOn(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "on") or std.mem.eql(u8, s, "true");
 }
 
 pub fn parseSampleOn(raw: ?[]const u8) bool {
@@ -206,6 +212,9 @@ const Engine = struct {
     tok_host: ?hip.HostBuffer = null,
     pos_host: ?hip.HostBuffer = null,
     pos_buf: ?hip.DeviceBuffer = null,
+    tree_on: bool = false,
+    tree_host: ?hip.HostBuffer = null,
+    tree_buf: ?hip.DeviceBuffer = null,
     draft_active: bool = false,
     logits_owner: ?usize = null,
     slots: StreamSlots = .{},
@@ -222,6 +231,8 @@ const Engine = struct {
         if (e.draft2b) |*sc| sc.deinit();
         if (e.tap_ring) |*tr| tr.deinit();
         e.tokens_by_handle.deinit(e.gpa);
+        if (e.tree_buf) |*db| db.free();
+        if (e.tree_host) |*hb| hb.free();
         if (e.pos_buf) |*db| db.free();
         if (e.pos_host) |*hb| hb.free();
         if (e.tok_host) |*hb| hb.free();
@@ -578,6 +589,156 @@ const Engine = struct {
         for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
     }
 
+    fn runVerifyTreeTile(e: *Engine, slot: usize, ids: []const u32, tab: []const [tree_mod.stride]i32, pos0: usize, sampled: []u32) !void {
+        try taps_mod.checkSlot(e.slots.cap, slot);
+        if (e.kv.fmt != .bf16) return error.TreeNeedsBf16Kv;
+        if (ids.len == 0 or ids.len > tree_mod.max_rows or tab.len != ids.len) return error.BadTree;
+        if (pos0 + ids.len > e.context) return error.ContextOverflow;
+        if (ids.len > e.logits_rows_cap or ids.len > maxChunk()) return error.ChunkTooWide;
+        const tap_ptr: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
+        const th_tree = e.tree_host orelse return error.TreeNotAllocated;
+        const tb_tree = e.tree_buf orelse return error.TreeNotAllocated;
+        const tree_bytes = ids.len * tree_mod.stride * 4;
+        @memcpy(th_tree.bytes[0..tree_bytes], std.mem.sliceAsBytes(tab));
+        if (e.canCapture(ids.len, pos0)) {
+            const tg = &e.target_graph.?;
+            try tg.beforeRound(e.stream);
+            const ih = e.ids_host.?;
+            const th = e.tok_host.?;
+            const ph = e.pos_host.?;
+            const splits = hip.launches.muse_glimmer.wmmaVerifySplits(pos0 + ids.len);
+            const sliding_stage = e.needsSlidingStage(ids.len, pos0);
+            const ids_dst = ih.slice(i32);
+            for (ids, 0..) |tok, i| ids_dst[i] = @intCast(tok);
+            ph.slice(i32)[0] = @intCast(pos0);
+            const Ctx = struct {
+                eng: *Engine,
+                slot: usize,
+                pos0: usize,
+                rows: usize,
+                splits: usize,
+                sliding_stage: bool,
+                tap_ptr: ?*const taps_mod.TapRing,
+                ih_view: hip.HostBuffer,
+                th_view: hip.HostBuffer,
+                ph_view: hip.HostBuffer,
+                tree_view: hip.HostBuffer,
+                pub fn save(c: @This()) usize {
+                    return c.eng.arena.used;
+                }
+                pub fn restore(c: @This(), mark: usize) void {
+                    c.eng.arena.used = mark;
+                }
+                fn body(c: @This()) anyerror!void {
+                    const eng = c.eng;
+                    eng.arena.reset();
+                    try eng.ids_buf.uploadAsync(0, c.ih_view, eng.stream);
+                    try eng.pos_buf.?.uploadAsync(0, c.ph_view, eng.stream);
+                    try eng.tree_buf.?.uploadAsync(0, c.tree_view, eng.stream);
+                    try fwd.forwardOpts(eng.makeOps(false), &eng.weights, &eng.kv, eng.ids_buf.base(), c.pos0, c.rows, eng.logits_buf.base(), false, .{
+                        .taps = c.tap_ptr,
+                        .tap_skip_rows = 0,
+                        .kv_only_final_layer = false,
+                        .emit_logits = true,
+                        .stream_slot = c.slot,
+                        .pos0_dev = eng.pos_buf.?.base(),
+                        .attn_splits = c.splits,
+                        .sliding_stage = c.sliding_stage,
+                        .tree = eng.tree_buf.?.base(),
+                    });
+                    const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
+                    const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.rows * parts) else 0;
+                    const part_i: u64 = if (parts > 1) try eng.arena.of(i32, c.rows * parts) else 0;
+                    try hip.launches.muse_glimmer.argmaxParts(&eng.lib, eng.logits_buf.base(), part_v, part_i, eng.tok_buf.base(), c.rows, eng.weights.cfg.vocab, parts, eng.stream.handle);
+                    try eng.tok_buf.downloadAsync(0, c.th_view, eng.stream);
+                }
+            };
+            try tg.submit(void, .{ .phase = .verify, .rows = ids.len, .slot = @intCast(slot), .taps = tap_ptr != null, .last_only = false, .splits = @intCast(splits), .sliding_stage = sliding_stage, .tree = true }, e.stream, Ctx{
+                .eng = e,
+                .slot = slot,
+                .pos0 = pos0,
+                .rows = ids.len,
+                .splits = splits,
+                .sliding_stage = sliding_stage,
+                .tap_ptr = tap_ptr,
+                .ih_view = ih.view(0, ids.len * 4),
+                .th_view = th.view(0, ids.len * 4),
+                .ph_view = ph.view(0, 4),
+                .tree_view = th_tree.view(0, tree_bytes),
+            }, Ctx.body);
+            e.logits_owner = null;
+            if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, pos0, ids.len);
+            try e.stream.synchronizeSpin();
+            tg.afterRead();
+            const out_ids = th.slice(i32);
+            for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
+            return;
+        }
+        if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
+        var i32_buf: [verify_tile_rows]i32 = undefined;
+        for (ids, 0..) |tok, i| i32_buf[i] = @intCast(tok);
+        try e.ids_buf.upload(0, std.mem.sliceAsBytes(i32_buf[0..ids.len]));
+        try tb_tree.upload(0, std.mem.sliceAsBytes(tab));
+        e.arena.reset();
+        try fwd.forwardOpts(e.makeOps(false), &e.weights, &e.kv, e.ids_buf.base(), pos0, ids.len, e.logits_buf.base(), false, .{
+            .taps = tap_ptr,
+            .tap_skip_rows = 0,
+            .kv_only_final_layer = false,
+            .emit_logits = true,
+            .stream_slot = slot,
+            .tree = tb_tree.base(),
+        });
+        e.logits_owner = null;
+        if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, pos0, ids.len);
+        const parts = hip.launches.muse_glimmer.argmaxPartCount(e.weights.cfg.vocab);
+        const part_v: u64 = if (parts > 1) try e.arena.of(f32, ids.len * parts) else 0;
+        const part_i: u64 = if (parts > 1) try e.arena.of(i32, ids.len * parts) else 0;
+        try hip.launches.muse_glimmer.argmaxParts(&e.lib, e.logits_buf.base(), part_v, part_i, e.tok_buf.base(), ids.len, e.weights.cfg.vocab, parts, e.stream.handle);
+        try e.stream.synchronizeSpin();
+        var out_ids: [verify_tile_rows]i32 = undefined;
+        try e.tok_buf.download(0, std.mem.sliceAsBytes(out_ids[0..ids.len]));
+        if (e.target_graph) |*tg| tg.afterRead();
+        for (out_ids[0..ids.len], sampled[0..ids.len]) |id, *dst| dst.* = @intCast(id);
+    }
+
+    fn runVerifyTreeTileMasked(e: *Engine, slot: usize, ids: []const u32, tab: []const [tree_mod.stride]i32, pos0: usize, masks: []const u32, sampled: []u32) !void {
+        try taps_mod.checkSlot(e.slots.cap, slot);
+        if (e.kv.fmt != .bf16) return error.TreeNeedsBf16Kv;
+        if (ids.len == 0 or ids.len > tree_mod.max_rows or tab.len != ids.len) return error.BadTree;
+        if (pos0 + ids.len > e.context) return error.ContextOverflow;
+        if (ids.len > e.logits_rows_cap or ids.len > maxChunk()) return error.ChunkTooWide;
+        const vocab = e.weights.cfg.vocab;
+        const words = (vocab + 31) / 32;
+        if (masks.len != ids.len * words) return error.InvalidGrammarMasks;
+        const tb_tree = e.tree_buf orelse return error.TreeNotAllocated;
+        if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
+        var i32_buf: [verify_tile_rows]i32 = undefined;
+        for (ids, 0..) |tok, i| i32_buf[i] = @intCast(tok);
+        try e.ids_buf.upload(0, std.mem.sliceAsBytes(i32_buf[0..ids.len]));
+        try tb_tree.upload(0, std.mem.sliceAsBytes(tab));
+        e.arena.reset();
+        const tap_ptr: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
+        try fwd.forwardOpts(e.makeOps(false), &e.weights, &e.kv, e.ids_buf.base(), pos0, ids.len, e.logits_buf.base(), false, .{
+            .taps = tap_ptr,
+            .tap_skip_rows = 0,
+            .kv_only_final_layer = false,
+            .emit_logits = true,
+            .stream_slot = slot,
+            .tree = tb_tree.base(),
+        });
+        e.logits_owner = null;
+        if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, pos0, ids.len);
+        try e.stream.synchronize();
+        const rows_buf = try e.ensureLogitsHost(ids.len * vocab);
+        try e.logits_buf.download(0, std.mem.sliceAsBytes(rows_buf));
+        if (e.target_graph) |*tg| tg.afterRead();
+        for (0..ids.len) |r| {
+            const row = rows_buf[r * vocab .. (r + 1) * vocab];
+            const mask = masks[r * words .. (r + 1) * words];
+            sampled[r] = try pickAllowedF32(row, mask);
+        }
+    }
+
     fn priceBatchRows(e: *Engine, ids: []const u32, pos0: usize) !void {
         var segs: [max_streams]fwd.BatchSeg = undefined;
         const ns = try packEvenSegs(e.slots.cap, ids.len, pos0, e.logits_rows_cap, &segs);
@@ -821,7 +982,7 @@ const Engine = struct {
             if (w.held > 0) return error.HeldDraftsOnTarget;
             if (w.positions[0] == 0) return error.InvalidPosition;
             if (w.masks.len != 0 and w.masks.len != n * words) return error.InvalidGrammarMasks;
-            if (!positionsContiguous(w.positions)) return false;
+            if (w.parents != null or !positionsContiguous(w.positions)) return false;
             if (n > e.logits_rows_cap) return false;
             const p0: usize = @intCast(w.positions[0] - 1);
             if (p0 + n > e.context) return error.ContextOverflow;
@@ -919,6 +1080,33 @@ const Engine = struct {
             if (w.masks.len != 0 and w.masks.len != n * words) return error.InvalidGrammarMasks;
             const masked = w.masks.len > 0;
             const p0: usize = @intCast(w.positions[0] - 1);
+            if (w.parents) |parents| {
+                if (e.logits_rows_cap < n or n > tree_mod.max_rows) return error.BadTree;
+                var tab: [tree_mod.max_rows][tree_mod.stride]i32 = undefined;
+                try tree_mod.buildTable(parents, tab[0..n]);
+                try tree_mod.checkPositions(p0, tab[0..n], w.positions);
+                var tile_ids: [verify_tile_rows]u32 = undefined;
+                for (0..n) |r| tile_ids[r] = if (r == 0) w.pending else w.tokens[r - 1];
+                if (e.samplingOn(w.stream)) {
+                    try e.runVerifyTreeTile(slot, tile_ids[0..n], tab[0..n], p0, out[wi].sampled[0..n]);
+                    var reqs: [verify_tile_rows]serve.draw.Request = undefined;
+                    for (0..n) |r| {
+                        reqs[r] = .{
+                            .sampling = w.stream.sampling,
+                            .position = w.positions[r],
+                            .mask = if (masked) w.masks[r * words .. (r + 1) * words] else &.{},
+                        };
+                    }
+                    try e.drawSampledRows(reqs[0..n], out[wi].sampled[0..n]);
+                } else if (masked) {
+                    try e.runVerifyTreeTileMasked(slot, tile_ids[0..n], tab[0..n], p0, w.masks, out[wi].sampled[0..n]);
+                } else {
+                    try e.runVerifyTreeTile(slot, tile_ids[0..n], tab[0..n], p0, out[wi].sampled[0..n]);
+                }
+                if (w.tokens.len > 0) @memcpy(out[wi].drafts[0..w.tokens.len], w.tokens);
+                e.slots.items[slot].active_pos = p0 + n;
+                continue;
+            }
             if (e.logits_rows_cap > 1 and positionsContiguous(w.positions)) {
                 var tile_ids: [verify_tile_rows]u32 = undefined;
                 var done: usize = 0;
@@ -988,6 +1176,24 @@ const Engine = struct {
         for (windows, paths) |w, path| {
             if (path.len == 0) continue;
             const slot = e.slots.find(w.stream) orelse return error.UnknownStream;
+            if (w.parents) |parents| {
+                const info = try tree_mod.validatePath(parents, w.rows(), path);
+                if (!info.prefix) {
+                    if (e.kv.fmt != .bf16) return error.TreeNeedsBf16Kv;
+                    const p0: usize = @intCast(w.positions[0] - 1);
+                    if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
+                    var tp: hip.launches.muse_glimmer.TreePath = .{ .len = @intCast(path.len), .rows = @splat(0) };
+                    for (path, 0..) |row_id, i| tp.rows[i] = @intCast(row_id);
+                    const cfg = e.weights.cfg;
+                    for (0..cfg.layers) |l| {
+                        const lslots = e.kv.layerSlotCount(l);
+                        const win = cfg.windowPast(l);
+                        const kc = try e.kv.layerPtrSlot(e.kv.k, slot, l);
+                        const vc = try e.kv.layerPtrSlot(e.kv.v, slot, l);
+                        try hip.launches.muse_glimmer.treeKvKeep(&e.lib, kc, vc, cfg.kv_heads, cfg.head_dim, lslots, win, p0, tp, e.stream.handle);
+                    }
+                }
+            }
             const last_row = path[path.len - 1];
             if (last_row < w.positions.len) {
                 e.slots.items[slot].active_pos = @intCast(w.positions[last_row]);
@@ -1110,6 +1316,15 @@ pub fn open(
     errdefer if (!owned_by_e) if (pos_host) |*hb| hb.free();
     var pos_buf: ?hip.DeviceBuffer = if (use_graphs) try hip.DeviceBuffer.alloc(&driver, 4) else null;
     errdefer if (!owned_by_e) if (pos_buf) |*db| db.free();
+    const tree_req = parseTreeOn(sys.getenv("TF_EXL3_TREE"));
+    const tree_on = tree_req and kv_fmt == .bf16 and draft_cfg != null;
+    if (tree_req and kv_fmt != .bf16) std.log.warn("muse_glimmer EXL3: TF_EXL3_TREE=1 ignored with i8_wht KV (bf16 KV required)", .{});
+    if (tree_on) std.log.info("muse_glimmer EXL3: 15-node DFlash2 tree verify enabled", .{});
+    const tree_buf_bytes = tree_mod.max_rows * tree_mod.stride * 4;
+    var tree_host: ?hip.HostBuffer = if (tree_on) try hip.HostBuffer.alloc(&driver, tree_buf_bytes) else null;
+    errdefer if (!owned_by_e) if (tree_host) |*hb| hb.free();
+    var tree_buf: ?hip.DeviceBuffer = if (tree_on) try hip.DeviceBuffer.alloc(&driver, tree_buf_bytes) else null;
+    errdefer if (!owned_by_e) if (tree_buf) |*db| db.free();
     var target_graph: ?target_graph_mod.TargetGraph = if (use_graphs) try target_graph_mod.TargetGraph.init(gpa, &driver) else null;
     errdefer if (!owned_by_e) if (target_graph) |*tg| tg.deinit();
 
@@ -1133,6 +1348,9 @@ pub fn open(
         .tok_host = tok_host,
         .pos_host = pos_host,
         .pos_buf = pos_buf,
+        .tree_on = tree_on,
+        .tree_host = tree_host,
+        .tree_buf = tree_buf,
         .logits_rows_cap = logits_rows_cap,
         .max_batch_rows = max_batch_rows,
         .context = ctx_len,
@@ -1179,6 +1397,7 @@ pub fn open(
             .taps = &e.draft_taps,
             .graphs = dev.policy.graphsOn(),
             .prior = &draft_prior,
+            .tree_nodes = if (tree_on) tree_mod.max_rows - 1 else 0,
             .full_block = true,
         };
         const d = try serve.draft.Draft.init(gpa, io, target, ddir, n_streams);
@@ -1398,4 +1617,12 @@ test "parseSampleOn and sampleRequested gate greedy vs sampled cleanly" {
     try std.testing.expect(!sampleRequested(true, null));
     try std.testing.expect(!sampleRequested(true, .{ .seed = 1, .temperature = 0.0 }));
     try std.testing.expect(sampleRequested(true, .{ .seed = 1, .temperature = 0.7 }));
+}
+
+test "tree_mod and parseTreeOn contracts" {
+    _ = tree_mod;
+    try std.testing.expect(!parseTreeOn(null));
+    try std.testing.expect(!parseTreeOn("0"));
+    try std.testing.expect(parseTreeOn("1"));
+    try std.testing.expect(parseTreeOn("on"));
 }

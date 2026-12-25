@@ -15,9 +15,12 @@ const Runtime = hip.Runtime;
 
 pub const max_streams: usize = taps_mod.max_streams;
 
-/// KV slots allocated for a layer: full_attention gets `slots`, sliding_attention gets a `window + 1` ring buffer.
+/// Extra sliding-window ring slots so committing up to 16 speculative verify rows never clobbers live keys.
+pub const sliding_verify_slack: usize = 16;
+
+/// KV slots allocated for a layer: full_attention gets `slots`, sliding_attention gets a `window + 1 + slack` ring buffer.
 pub fn layerSlots(cfg: Config, layer: usize, slots: usize) usize {
-    return if (cfg.full[layer]) slots else @min(slots, cfg.window + 1);
+    return if (cfg.full[layer]) slots else @min(slots, cfg.window + 1 + sliding_verify_slack);
 }
 
 /// KV cache element format. bf16 is the default everywhere; i8_wht stores the full-attention
@@ -197,6 +200,7 @@ pub const Options = struct {
     attn_splits: usize = 0,
     /// Explicit sliding-window staging override for cached graphs (null: true under pos0_dev, else pos0+rows > lslots).
     sliding_stage: ?bool = null,
+    tree: u64 = 0,
 };
 
 /// Whether sliding-window K/V writes wrap over live keys and require k_stage/v_stage + kvCommit.
@@ -286,6 +290,7 @@ pub fn forwardOpts(
         var v_stage: u64 = 0;
         var ks: u64 = 0;
         var vs: u64 = 0;
+        if (opts.tree != 0 and i8_layer) return error.TreeNeedsBf16Kv;
         if (i8_layer) {
             // Full-attention layers: codes + scales, direct slot writes, no staging.
             kc = try kv.layerCodesSlot(kv.k, opts.stream_slot, i);
@@ -300,7 +305,7 @@ pub fn forwardOpts(
                 k_stage = try o.arena.take(rows * kv_dim * 2);
                 v_stage = try o.arena.take(rows * kv_dim * 2);
             }
-            try mgl.qkNormRopePos(o.l, q.ptr, @backingInt(q.kind), k.ptr, @backingInt(k.kind), v.ptr, @backingInt(v.kind), q_rot, kc, vc, k_stage, v_stage, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, eps, cfg.ropeTheta(i), win, opts.pos0_dev, o.stream);
+            try mgl.qkNormRopePos(o.l, q.ptr, @backingInt(q.kind), k.ptr, @backingInt(k.kind), v.ptr, @backingInt(v.kind), q_rot, kc, vc, k_stage, v_stage, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, eps, cfg.ropeTheta(i), win, opts.pos0_dev, opts.tree, o.stream);
         }
 
         // PR #11120: on non-final single-slot prefill chunks, break after layer 51 writes K/V (unless tapped).
@@ -320,12 +325,12 @@ pub fn forwardOpts(
         } else {
             if (mgl.canUseWmmaPrefillAttn(o.l.dense.wmma12, o.prefill, o.window, rows, cfg.heads, cfg.kv_heads, cfg.head_dim)) {
                 try mgl.causalAttnWmma12(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, o.stream);
-            } else if (mgl.wmmaAttnOn() and o.l.dense.wmma12 and cfg.head_dim == 128 and cfg.heads == cfg.kv_heads * 16) {
+            } else if ((opts.tree != 0 or mgl.wmmaAttnOn()) and o.l.dense.wmma12 and cfg.head_dim == 128 and cfg.heads == cfg.kv_heads * 16) {
                 const max_klen = if (win > 0) @min(pos0 + rows, win + 1) else (pos0 + rows);
                 const splits = if (opts.attn_splits > 0) (if (win > 0) @min(opts.attn_splits, mgl.wmmaVerifySplits(win + 1)) else opts.attn_splits) else mgl.wmmaVerifySplits(max_klen);
                 const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * 2) else 0;
                 const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * cfg.head_dim) else 0;
-                try mgl.causalAttnWmma12Split(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, part_ml, part_acc, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, splits, opts.pos0_dev, 0, o.stream);
+                try mgl.causalAttnWmma12Split(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, part_ml, part_acc, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, splits, opts.pos0_dev, opts.tree, o.stream);
             } else {
                 const max_klen = if (win > 0) @min(pos0 + rows, win + 1) else (pos0 + rows);
                 const splits = if (win > 0) 1 else if (opts.attn_splits > 0) opts.attn_splits else mgl.attnSplits(rows, cfg.heads, max_klen);
@@ -501,7 +506,7 @@ pub fn forwardBatch(
                     k_stage = try o.arena.take(seg.rows * kv_dim * 2);
                     v_stage = try o.arena.take(seg.rows * kv_dim * 2);
                 }
-                try mgl.qkNormRopePos(o.l, q_seg, @backingInt(q.kind), k_seg, @backingInt(k.kind), v_seg, @backingInt(v.kind), q_rot_seg, kc, vc, k_stage, v_stage, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, eps, cfg.ropeTheta(i), win, 0, o.stream);
+                try mgl.qkNormRopePos(o.l, q_seg, @backingInt(q.kind), k_seg, @backingInt(k.kind), v_seg, @backingInt(v.kind), q_rot_seg, kc, vc, k_stage, v_stage, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, eps, cfg.ropeTheta(i), win, 0, 0, o.stream);
                 const max_klen = if (win > 0) @min(seg.pos0 + seg.rows, win + 1) else (seg.pos0 + seg.rows);
                 if (mgl.wmmaAttnOn() and o.l.dense.wmma12 and cfg.head_dim == 128 and cfg.heads == cfg.kv_heads * 16) {
                     const splits = mgl.wmmaVerifySplits(max_klen);
@@ -574,30 +579,31 @@ test "kvBytes matches Muse-Glimmer-1.5-30B 39xsliding(2048)+13xfull math" {
         .softcap = 20.0,
     };
     for (0..52) |i| c.full[i] = (i % 4 == 3);
-    // 13 full layers * 1024 B/tok + 39 sliding layers * 2048 * 1024 B
-    try std.testing.expectEqual(@as(usize, 13 * 32768 * 1024 + 39 * 2048 * 1024), kvBytes(c, 32768, .bf16));
-    try std.testing.expectEqual(@as(usize, 1826619392), kvBytes(c, 131072, .bf16)); // 1.70 GiB
-    try std.testing.expectEqual(@as(usize, 2808086528), kvBytes(c, 204800, .bf16)); // 2.62 GiB
-    try std.testing.expectEqual(@as(usize, 2048), layerSlots(c, 0, 131072));
+    const sw_slots: usize = 2048 + sliding_verify_slack;
+    // 13 full layers * 1024 B/tok + 39 sliding layers * (2048 + slack) * 1024 B
+    try std.testing.expectEqual(@as(usize, 13 * 32768 * 1024 + 39 * sw_slots * 1024), kvBytes(c, 32768, .bf16));
+    try std.testing.expectEqual(@as(usize, 13 * 131072 * 1024 + 39 * sw_slots * 1024), kvBytes(c, 131072, .bf16));
+    try std.testing.expectEqual(@as(usize, 13 * 204800 * 1024 + 39 * sw_slots * 1024), kvBytes(c, 204800, .bf16));
+    try std.testing.expectEqual(sw_slots, layerSlots(c, 0, 131072));
     try std.testing.expectEqual(@as(usize, 131072), layerSlots(c, 3, 131072));
     try std.testing.expectEqual(@as(usize, 512), layerSlots(c, 0, 512));
     try std.testing.expectEqual(@as(usize, 0), c.windowPast(3));
     try std.testing.expectEqual(@as(usize, 2047), c.windowPast(0));
     // Check non-overlapping layer offsets.
     const lay = computeKvLayout(c, 131072, .bf16);
-    try std.testing.expectEqual(@as(usize, 1826619392 / 2), lay.total_bytes_one);
-    try std.testing.expectEqual(@as(usize, 3 * 2048 * 512), lay.layer_offsets[3]);
-    try std.testing.expectEqual(@as(usize, 3 * 2048 * 512 + 131072 * 512), lay.layer_offsets[4]);
+    try std.testing.expectEqual(@as(usize, (13 * 131072 * 1024 + 39 * sw_slots * 1024) / 2), lay.total_bytes_one);
+    try std.testing.expectEqual(@as(usize, 3 * sw_slots * 512), lay.layer_offsets[3]);
+    try std.testing.expectEqual(@as(usize, 3 * sw_slots * 512 + 131072 * 512), lay.layer_offsets[4]);
     // i8_wht: full layers store codes (1 B/elem) + per-position f32 scales, sliding stays bf16.
     const li8 = computeKvLayout(c, 131072, .i8_wht);
     try std.testing.expect(li8.layer_i8[3]);
     try std.testing.expect(!li8.layer_i8[0]);
-    try std.testing.expectEqual(@as(usize, 3 * 2048 * 512), li8.layer_offsets[3]);  // layers 0..2 sliding bf16
+    try std.testing.expectEqual(@as(usize, 3 * sw_slots * 512), li8.layer_offsets[3]);  // layers 0..2 sliding bf16
     try std.testing.expectEqual(@as(usize, 2 * 131072 * 128), li8.layer_offsets[4] - li8.layer_offsets[3]);  // layer 3: codes only
     try std.testing.expectEqual(@as(usize, 0), li8.layer_scale_offsets[3]);  // no scales before the first full layer
     try std.testing.expectEqual(@as(usize, 2 * 131072), li8.layer_scale_offsets[4]);
     try std.testing.expectEqual(@as(usize, 13 * 2 * 131072), li8.scale_count);
-    try std.testing.expectEqual(@as(usize, 13 * 2 * 131072 * 128 + 39 * 2048 * 512), li8.total_bytes_one);
+    try std.testing.expectEqual(@as(usize, 13 * 2 * 131072 * 128 + 39 * sw_slots * 512), li8.total_bytes_one);
     try std.testing.expectEqual(@as(usize, 981467136), kvBytes(c, 131072, .i8_wht));  // ~1.07 GB incl. scales
     try std.testing.expect(kvBytes(c, 131072, .i8_wht) < kvBytes(c, 131072, .bf16));
     // Multi-stream VRAM: c=4 @ 128K BF16 = 6.81 GiB, @ 200K BF16 = 10.46 GiB.

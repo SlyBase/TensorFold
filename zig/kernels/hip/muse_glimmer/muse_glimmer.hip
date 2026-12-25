@@ -288,7 +288,7 @@ extern "C" __global__ void __launch_bounds__(256) mg_qk_norm_rope(
     uint16_t* k_stage, uint16_t* v_stage,
     int rows, int n_q, int n_kv, int d, int pos0_arg, int total_slots,
     float eps, float theta, int window, int q_kind, int k_kind, int v_kind,
-    const int32_t* pos0_ptr) {
+    const int32_t* pos0_ptr, const int32_t* tree) {
     const int pos0 = pos0_ptr ? *pos0_ptr : pos0_arg;
     const int r = blockIdx.y;
     const int h = blockIdx.x;
@@ -329,7 +329,8 @@ extern "C" __global__ void __launch_bounds__(256) mg_qk_norm_rope(
         float o1 = smem[tid + half];
         if (theta > 0.0f) {
             const float inv_freq = exp2f(static_cast<float>(-2 * tid) / static_cast<float>(d) * log2f(theta));
-            const float angle = static_cast<float>(pos0 + r) * inv_freq;
+            const int depth = tree ? tree[r * 19 + 1] : r;
+            const float angle = static_cast<float>(pos0 + depth) * inv_freq;
             float s, c;
             sincosf(angle, &s, &c);
             const float x0 = o0;
@@ -1083,6 +1084,32 @@ extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12_split(
     (void)num_splits; (void)pos0_ptr; (void)tree;
     __builtin_trap();
 #endif
+}
+
+struct MgTreePath {
+    int len;
+    int rows[16];
+};
+
+extern "C" __global__ void __launch_bounds__(256) mg_tree_kv_keep(
+    uint16_t* k_cache, uint16_t* v_cache,
+    int n_kv, int d, int total_slots, int window, int pos0, MgTreePath path) {
+    const int kh = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (kh >= n_kv || tid >= d) return;
+    const bool pow2 = (total_slots & (total_slots - 1)) == 0;
+    const int slot_mask = total_slots - 1;
+    uint16_t* kb = k_cache + static_cast<long long>(kh) * total_slots * d;
+    uint16_t* vb = v_cache + static_cast<long long>(kh) * total_slots * d;
+    for (int i = 1; i < path.len; ++i) {
+        const int src_row = path.rows[i];
+        if (src_row == i) continue;
+        const int src = ring_slot(pos0 + src_row, total_slots, window, pow2, slot_mask);
+        const int dst = ring_slot(pos0 + i, total_slots, window, pow2, slot_mask);
+        if (src == dst) continue;
+        kb[static_cast<long long>(dst) * d + tid] = kb[static_cast<long long>(src) * d + tid];
+        vb[static_cast<long long>(dst) * d + tid] = vb[static_cast<long long>(src) * d + tid];
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(kBlock) mg_tap_ring_row(
