@@ -255,9 +255,9 @@ pub fn waves(k: usize, n: usize) u32 {
     return if (n / 128 >= 64 and k / 16 / 8 >= 8) 8 else 4;
 }
 
-/// Dynamic LDS bytes for `linear`: wk waves x min(rows, 4) rows x 128 floats (max 8 KiB for w4, 16 KiB for w8).
+/// Dynamic LDS bytes for `linear`: wk waves x min(rows, 8) rows x 128 floats (matches exl3.hip RH=min(M,8): max 16 KiB for w4, 32 KiB for w8).
 pub fn sharedBytes(wk: u32, rows: usize) u32 {
-    return wk * @as(u32, @intCast(@min(rows, 4))) * 128 * 4;
+    return wk * @as(u32, @intCast(@min(rows, 8))) * 128 * 4;
 }
 
 /// Split-K factor for narrow low-M dense projections: target 128 WGs (2/CU) with >=32 K-tiles/split, else 64 WGs.
@@ -586,8 +586,9 @@ test "exl3 launches: shapes, wave counts, zero-LDS sharedBytes, splitK and row b
     try std.testing.expectEqual(@as(u32, 8), waves(1024, 64 * 128));
     try std.testing.expectEqual(@as(u32, 4), waves(1024 - 128, 64 * 128));
     try std.testing.expectEqual(@as(u32, 4 * 128 * 4), sharedBytes(4, 1));
-    try std.testing.expectEqual(@as(u32, 4 * 4 * 128 * 4), sharedBytes(4, 64));
-    try std.testing.expectEqual(@as(u32, 8 * 4 * 128 * 4), sharedBytes(8, 64));
+    try std.testing.expectEqual(@as(u32, 8 * 5 * 128 * 4), sharedBytes(8, 5));
+    try std.testing.expectEqual(@as(u32, 4 * 8 * 128 * 4), sharedBytes(4, 64));
+    try std.testing.expectEqual(@as(u32, 8 * 8 * 128 * 4), sharedBytes(8, 64));
     try std.testing.expectEqual(@as(?usize, 5), widthIndex(16));
     try std.testing.expectEqual(@as(?usize, null), widthIndex(14));
     try std.testing.expectEqual(@as(?usize, 0), groupWidthIndex(8));
