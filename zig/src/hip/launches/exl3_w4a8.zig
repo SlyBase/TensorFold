@@ -46,6 +46,22 @@ pub const Adapter = struct {
 
 /// Conservative R9700 INT8 WMMA budget per launch to stay safely under the 1.000 ms MES gang quantum.
 pub const sub_ms_target: f64 = 0.70;
+var sub_ms_cached: ?f64 = null;
+
+pub fn parseSubMsTarget(raw: ?[]const u8) ?f64 {
+    const s = raw orelse return null;
+    const x = std.fmt.parseFloat(f64, s) catch return null;
+    if (!std.math.isFinite(x) or x < 0.2 or x > 20.0) return null;
+    return x;
+}
+
+pub fn subMsTarget() f64 {
+    if (sub_ms_cached) |v| return v;
+    const raw: ?[]const u8 = if (std.c.getenv("TF_EXL3_SUB_MS_TARGET")) |ptr| std.mem.span(ptr) else null;
+    const v = parseSubMsTarget(raw) orelse sub_ms_target;
+    sub_ms_cached = v;
+    return v;
+}
 const est_tops: f64 = 160.0;
 const est_tops_moe: f64 = 175.0;
 const est_bw_gbs: f64 = 420.0;
@@ -274,10 +290,11 @@ pub fn rotInGroupSubMs(l: *const Launcher, args: RotGroupArgs, s: S) Error!usize
     const x_b: f64 = if (args.x_kind == 0) 4.0 else 2.0;
     const bytes = @as(f64, @floatFromInt(m_total)) * @as(f64, @floatFromInt(k)) * (x_b + @as(f64, @floatFromInt(cnt)));
     const est = estimateMs(0, bytes);
-    const slice = if (est <= sub_ms_target or m_total <= 256)
+    const target = subMsTarget();
+    const slice = if (est <= target or m_total <= 256)
         m_total
     else
-        @max(256, cdiv(m_total, @as(usize, @intFromFloat(@ceil(est / sub_ms_target)))));
+        @max(256, cdiv(m_total, @as(usize, @intFromFloat(@ceil(est / target)))));
     var launches: usize = 0;
     var r: usize = @intCast(args.m0);
     const r_end = m_total;
@@ -499,8 +516,9 @@ pub fn denseSubMs(l: *const Launcher, halves: u32, args: DenseArgs, s: S) Error!
     const n_blocks: usize = @as(usize, @intCast(args.mat.n)) / 128;
     const k: usize = @intCast(args.k);
     const out_b: usize = if (args.mat.y_kind == 0) 4 else 2;
-    const m_slice = subMsRowSlice(m_total, n_blocks * 128, k, halves, out_b, sub_ms_target);
-    const nb_slice = subMsNBlockSlice(m_slice, n_blocks, k, halves, out_b, sub_ms_target);
+    const target = subMsTarget();
+    const m_slice = subMsRowSlice(m_total, n_blocks * 128, k, halves, out_b, target);
+    const nb_slice = subMsNBlockSlice(m_slice, n_blocks, k, halves, out_b, target);
     var launches: usize = 0;
     var r: usize = @intCast(args.m0);
     const r_end = r + m_total;
@@ -540,7 +558,7 @@ pub fn denseGroupSubMs(l: *const Launcher, halves: u32, args: DenseGroupArgs, s:
     for (0..@intCast(args.count)) |i| n_total += @intCast(args.mats[i].n);
     const nb_total = n_total / 128;
     const m_total: usize = @intCast(args.m_count);
-    const m_slice = subMsRowSlice(m_total, n_total, @intCast(args.k), halves, 2, sub_ms_target);
+    const m_slice = subMsRowSlice(m_total, n_total, @intCast(args.k), halves, 2, subMsTarget());
     var launches: usize = 0;
     var r: usize = @intCast(args.m0);
     const r_end = r + m_total;
@@ -593,4 +611,16 @@ test "exl3 w4a8: ABI sizes, 257-expert route LDS, and mul1_u24 exact identity" {
     // Bounded 2-LSB quantization (1021 mul1 levels -> 256 uint8 levels: NOT lossless, max <= 0.016, RMS < 0.009).
     try std.testing.expect(max_err < 0.018);
     try std.testing.expect(rms < 0.009);
+}
+
+test "parseSubMsTarget accepts 0.2..20 and keeps default 0.70" {
+    try std.testing.expectEqual(@as(?f64, null), parseSubMsTarget(null));
+    try std.testing.expectEqual(@as(?f64, 0.70), parseSubMsTarget("0.70"));
+    try std.testing.expectEqual(@as(?f64, 1.7), parseSubMsTarget("1.7"));
+    try std.testing.expectEqual(@as(?f64, 2.5), parseSubMsTarget("2.5"));
+    try std.testing.expectEqual(@as(?f64, null), parseSubMsTarget("0.1"));
+    try std.testing.expectEqual(@as(?f64, null), parseSubMsTarget("25.0"));
+    try std.testing.expectEqual(@as(?f64, null), parseSubMsTarget("x"));
+    try std.testing.expectEqual(@as(?f64, null), parseSubMsTarget("inf"));
+    try std.testing.expectEqual(sub_ms_target, subMsTarget());
 }

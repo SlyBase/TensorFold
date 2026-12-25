@@ -37,7 +37,25 @@ pub const slide_refusal = "--slide: Muse-Glimmer does not learn on HIP";
 pub const confidence_refusal = "--mtp-confidence: Muse-Glimmer has no draft head";
 pub const tp_refusal = "--tp: Muse-Glimmer text-only MVP runs on one HIP GPU; serve with --tp 1";
 // >= 512 unlocks EXL3 mul24 prepacked wide prefill GEMMs (prepack_min_rows=512).
-const max_chunk: usize = 2048;
+const max_chunk_default: usize = 2048;
+const max_chunk_cap: usize = 8192;
+var max_chunk_cached: ?usize = null;
+
+pub fn parseMaxChunk(raw: ?[]const u8) ?usize {
+    const s = raw orelse return null;
+    const x = std.fmt.parseInt(usize, s, 10) catch return null;
+    return switch (x) {
+        2048, 4096, 8192 => x,
+        else => null,
+    };
+}
+
+pub fn maxChunk() usize {
+    if (max_chunk_cached) |v| return v;
+    const v = parseMaxChunk(sys.getenv("TF_EXL3_MAX_CHUNK")) orelse max_chunk_default;
+    max_chunk_cached = v;
+    return v;
+}
 const verify_tile_rows: usize = 16;
 const default_taps = [_]u32{ 1, 13, 25, 37, 49 };
 const draft_prior = [_]f64{ 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.41, 0.37, 0.33, 0.30, 0.27, 0.24 };
@@ -268,7 +286,7 @@ const Engine = struct {
     ) !u32 {
         try taps_mod.checkSlot(e.slots.cap, slot);
         if (ids.len == 0 or pos0 + ids.len > e.context) return error.ContextOverflow;
-        if (ids.len > max_chunk) return error.ChunkTooWide;
+        if (ids.len > maxChunk()) return error.ChunkTooWide;
         const head_rows: usize = if (last_only) 1 else ids.len;
         if (opts.emit_logits and head_rows > e.logits_rows_cap) return error.LogitsOverflow;
         var fwd_opts = opts;
@@ -338,7 +356,7 @@ const Engine = struct {
             return @intCast(th.slice(i32)[head_rows - 1]);
         }
         if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
-        var i32_buf: [max_chunk]i32 = undefined;
+        var i32_buf: [max_chunk_cap]i32 = undefined;
         for (ids, 0..) |tok, i| i32_buf[i] = @intCast(tok);
         try e.ids_buf.upload(0, std.mem.sliceAsBytes(i32_buf[0..ids.len]));
         e.arena.reset();
@@ -369,7 +387,7 @@ const Engine = struct {
     fn runVerifyTileMasked(e: *Engine, slot: usize, ids: []const u32, pos0: usize, masks: []const u32, sampled: []u32) !void {
         try taps_mod.checkSlot(e.slots.cap, slot);
         if (ids.len == 0 or pos0 + ids.len > e.context) return error.ContextOverflow;
-        if (ids.len > e.logits_rows_cap or ids.len > max_chunk) return error.ChunkTooWide;
+        if (ids.len > e.logits_rows_cap or ids.len > maxChunk()) return error.ChunkTooWide;
         const vocab = e.weights.cfg.vocab;
         const words = (vocab + 31) / 32;
         if (masks.len != ids.len * words) return error.InvalidGrammarMasks;
@@ -421,7 +439,7 @@ const Engine = struct {
     fn runVerifyTile(e: *Engine, slot: usize, ids: []const u32, pos0: usize, sampled: []u32) !void {
         try taps_mod.checkSlot(e.slots.cap, slot);
         if (ids.len == 0 or pos0 + ids.len > e.context) return error.ContextOverflow;
-        if (ids.len > e.logits_rows_cap or ids.len > max_chunk) return error.ChunkTooWide;
+        if (ids.len > e.logits_rows_cap or ids.len > maxChunk()) return error.ChunkTooWide;
         const tap_ptr: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
         if (e.canCapture(ids.len, pos0)) {
             const tg = &e.target_graph.?;
@@ -622,7 +640,7 @@ const Engine = struct {
         if (e.tap_ring) |*tr| try tr.resetSlot(slot);
         var i: usize = 0;
         while (i < prompt.len) {
-            const end = @min(i + max_chunk, prompt.len);
+            const end = @min(i + maxChunk(), prompt.len);
             const done = end == prompt.len;
             const skip_l51 = prefill_plan.shouldSkipFinalLayerPostKv(done, if (done) 1 else 0, true, e.weights.cfg.layers, false, &.{}, false);
             const tok = try e.runIdsOpts(slot, prompt[i..end], i, true, true, .{
@@ -646,7 +664,7 @@ const Engine = struct {
         try tr.resetSlot(slot);
         var i: usize = 0;
         while (i < prompt.len) {
-            const end = @min(i + max_chunk, prompt.len);
+            const end = @min(i + maxChunk(), prompt.len);
             const done = end == prompt.len;
             const tw = prefill_plan.dflash2PrefillTapWindow(i, end - i, prompt.len, tr.rows);
             const skip_l51 = prefill_plan.shouldSkipFinalLayerPostKv(done, if (done) 1 else 0, true, e.weights.cfg.layers, tw != null, tr.list(), false);
@@ -745,7 +763,7 @@ const Engine = struct {
             row_counts[wi] = n;
             total_rows += n;
         }
-        if (total_rows == 0 or total_rows > e.max_batch_rows or total_rows > max_chunk) return false;
+        if (total_rows == 0 or total_rows > e.max_batch_rows or total_rows > maxChunk()) return false;
         var segs: [max_streams]fwd.BatchSeg = undefined;
         const packed_rows = try fwd.packBatchSegs(e.slots.cap, e.context, slots[0..windows.len], pos0s[0..windows.len], row_counts[0..windows.len], segs[0..windows.len]);
         std.debug.assert(packed_rows == total_rows);
@@ -956,11 +974,13 @@ pub fn open(
     const max_batch_rows: usize = n_streams * logits_rows_cap;
     var counter = hip.Arena.counting();
     const count_ops: hip.ops.Ops = .{ .l = &lib, .bf16 = true, .stream = @ptrFromInt(0x1), .arena = &counter, .prefill = true, .window = false };
-    try fwd.forward(count_ops, &weights, &kv, 1 << 40, 0, max_chunk, 1 << 40, true);
+    const chunk = maxChunk();
+    if (chunk != max_chunk_default) std.log.info("muse_glimmer EXL3: max_chunk={d}", .{chunk});
+    try fwd.forward(count_ops, &weights, &kv, 1 << 40, 0, chunk, 1 << 40, true);
     const arena_bytes = counter.peak + (64 << 20);
     var arena = try hip.Arena.init(&driver, arena_bytes);
     errdefer if (!owned_by_e) arena.deinit();
-    var ids_buf = try hip.DeviceBuffer.alloc(&driver, max_chunk * 4);
+    var ids_buf = try hip.DeviceBuffer.alloc(&driver, chunk * 4);
     errdefer if (!owned_by_e) ids_buf.free();
     var logits_buf = try hip.DeviceBuffer.alloc(&driver, max_batch_rows * cfg.vocab * 4);
     errdefer if (!owned_by_e) logits_buf.free();
@@ -1236,4 +1256,14 @@ test "priceWidths spans 1..64 and packEvenSegs balances rows" {
     try std.testing.expectEqual(@as(usize, 7), segs[0].rows);
     try std.testing.expectEqual(@as(usize, 6), segs[3].rows);
     try std.testing.expectError(error.BadWindow, packEvenSegs(4, 65, 256, 16, &segs));
+}
+
+test "parseMaxChunk accepts 2048/4096/8192 and rejects others" {
+    try std.testing.expectEqual(@as(?usize, null), parseMaxChunk(null));
+    try std.testing.expectEqual(@as(?usize, 2048), parseMaxChunk("2048"));
+    try std.testing.expectEqual(@as(?usize, 4096), parseMaxChunk("4096"));
+    try std.testing.expectEqual(@as(?usize, 8192), parseMaxChunk("8192"));
+    try std.testing.expectEqual(@as(?usize, null), parseMaxChunk("1024"));
+    try std.testing.expectEqual(@as(?usize, null), parseMaxChunk("16384"));
+    try std.testing.expectEqual(@as(?usize, null), parseMaxChunk("abc"));
 }
