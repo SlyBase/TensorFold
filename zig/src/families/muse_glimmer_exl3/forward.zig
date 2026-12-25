@@ -320,6 +320,12 @@ pub fn forwardOpts(
         } else {
             if (mgl.canUseWmmaPrefillAttn(o.l.dense.wmma12, o.prefill, o.window, rows, cfg.heads, cfg.kv_heads, cfg.head_dim)) {
                 try mgl.causalAttnWmma12(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, o.stream);
+            } else if (mgl.wmmaAttnOn() and o.l.dense.wmma12 and cfg.head_dim == 128 and cfg.heads == cfg.kv_heads * 16) {
+                const max_klen = if (win > 0) @min(pos0 + rows, win + 1) else (pos0 + rows);
+                const splits = if (opts.attn_splits > 0) (if (win > 0) @min(opts.attn_splits, mgl.wmmaVerifySplits(win + 1)) else opts.attn_splits) else mgl.wmmaVerifySplits(max_klen);
+                const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * 2) else 0;
+                const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * cfg.head_dim) else 0;
+                try mgl.causalAttnWmma12Split(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, part_ml, part_acc, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, splits, opts.pos0_dev, 0, o.stream);
             } else {
                 const max_klen = if (win > 0) @min(pos0 + rows, win + 1) else (pos0 + rows);
                 const splits = if (win > 0) 1 else if (opts.attn_splits > 0) opts.attn_splits else mgl.attnSplits(rows, cfg.heads, max_klen);
@@ -497,10 +503,17 @@ pub fn forwardBatch(
                 }
                 try mgl.qkNormRopePos(o.l, q_seg, @backingInt(q.kind), k_seg, @backingInt(k.kind), v_seg, @backingInt(v.kind), q_rot_seg, kc, vc, k_stage, v_stage, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, eps, cfg.ropeTheta(i), win, 0, o.stream);
                 const max_klen = if (win > 0) @min(seg.pos0 + seg.rows, win + 1) else (seg.pos0 + seg.rows);
-                const splits = if (win > 0) 1 else mgl.attnSplits(seg.rows, cfg.heads, max_klen);
-                const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * 2) else 0;
-                const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * cfg.head_dim) else 0;
-                try mgl.causalAttnPos(o.l, q_rot_seg, kc, vc, k_stage, v_stage, att_seg, part_ml, part_acc, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, sm_scale, win, splits, 0, o.stream);
+                if (mgl.wmmaAttnOn() and o.l.dense.wmma12 and cfg.head_dim == 128 and cfg.heads == cfg.kv_heads * 16) {
+                    const splits = mgl.wmmaVerifySplits(max_klen);
+                    const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * 2) else 0;
+                    const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * cfg.head_dim) else 0;
+                    try mgl.causalAttnWmma12Split(o.l, q_rot_seg, kc, vc, k_stage, v_stage, att_seg, part_ml, part_acc, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, sm_scale, win, splits, 0, 0, o.stream);
+                } else {
+                    const splits = if (win > 0) 1 else mgl.attnSplits(seg.rows, cfg.heads, max_klen);
+                    const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * 2) else 0;
+                    const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * cfg.head_dim) else 0;
+                    try mgl.causalAttnPos(o.l, q_rot_seg, kc, vc, k_stage, v_stage, att_seg, part_ml, part_acc, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, sm_scale, win, splits, 0, o.stream);
+                }
                 if (needs_stage) {
                     try mgl.kvCommitPos(o.l, k_stage, v_stage, kc, vc, seg.rows, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, win, 0, o.stream);
                 }

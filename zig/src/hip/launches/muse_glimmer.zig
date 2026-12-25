@@ -30,6 +30,7 @@ pub const Fns = struct {
     causal_attn_reduce_i8: ?Function,
     qk_norm_rope_i8: ?Function,
     causal_attn_wmma12: Function,
+    causal_attn_wmma12_split: Function,
     mul_sigmoid: Function,
     swiglu: Function,
     softcap_slice: Function,
@@ -52,6 +53,7 @@ pub const Fns = struct {
             .causal_attn_reduce_i8 = try m.optionalFunction("mg_causal_attn_reduce_i8"),
             .qk_norm_rope_i8 = try m.optionalFunction("mg_qk_norm_rope_i8"),
             .causal_attn_wmma12 = try m.function("mg_causal_attn_wmma12"),
+            .causal_attn_wmma12_split = try m.function("mg_causal_attn_wmma12_split"),
             .mul_sigmoid = try m.function("mg_mul_sigmoid"),
             .swiglu = try m.function("mg_swiglu"),
             .softcap_slice = try m.function("mg_softcap_slice"),
@@ -63,6 +65,24 @@ pub const Fns = struct {
     }
 };
 
+var wmma_attn_cached: ?bool = null;
+pub fn parseWmmaAttn(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "on") or std.mem.eql(u8, s, "true");
+}
+pub fn wmmaAttnOn() bool {
+    if (wmma_attn_cached) |v| return v;
+    const raw: ?[]const u8 = if (std.c.getenv("TF_EXL3_WMMA_ATTN")) |ptr| std.mem.span(ptr) else null;
+    const v = parseWmmaAttn(raw);
+    wmma_attn_cached = v;
+    return v;
+}
+pub fn wmmaVerifySplits(max_klen: usize) usize {
+    if (max_klen <= 128) return 1;
+    if (max_klen <= 1024) return 8;
+    if (max_klen <= 8192) return 16;
+    return 32;
+}
 pub fn canUseWmmaPrefillAttn(wmma12: bool, prefill: bool, window_mode: bool, rows: usize, n_q: usize, n_kv: usize, d: usize) bool {
     if (!wmma12 or !prefill or window_mode or rows < prefill_wmma_min_rows) return false;
     return d == 128 and n_kv > 0 and n_q == n_kv * 16;
@@ -372,6 +392,35 @@ pub fn causalAttnWmma12(
     try l.go(l.muse_glimmer.causal_attn_wmma12, dim(n_kv, q_blks, 1), dim(256, 1, 1), 0, s, &a);
 }
 
+pub fn causalAttnWmma12Split(
+    l: *const Launcher, q_in: u64, k_cache: u64, v_cache: u64, k_stage: u64, v_stage: u64,
+    out: u64, part_ml: u64, part_acc: u64, rows: usize, n_q: usize, n_kv: usize, d: usize,
+    pos0: usize, total_slots: usize, sm_scale: f32, window: usize, splits: usize, pos0_dev: u64, tree: u64, s: S,
+) Error!void {
+    if (!l.dense.wmma12) return invalid("mg_causal_attn_wmma12_split arch");
+    if (rows == 0 or n_kv == 0 or n_q != n_kv * 16 or d != 128 or splits == 0) return invalid("mg_causal_attn_wmma12_split shape");
+    if (total_slots == 0 or (pos0_dev == 0 and window == 0 and pos0 + rows > total_slots)) return invalid("mg_causal_attn_wmma12_split slots");
+    if (splits > 1 and (part_ml == 0 or part_acc == 0)) return invalid("mg_causal_attn_wmma12_split splits");
+    var a: Args = .{};
+    try a.add(q_in); try a.add(k_cache); try a.add(v_cache);
+    try a.add(k_stage); try a.add(v_stage);
+    try a.add(out); try a.add(part_ml); try a.add(part_acc);
+    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_q))); try a.add(@as(c_int, @intCast(n_kv)));
+    try a.add(@as(c_int, @intCast(d))); try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots)));
+    try a.add(sm_scale); try a.add(@as(c_int, @intCast(window))); try a.add(@as(c_int, @intCast(splits)));
+    try a.add(pos0_dev); try a.add(tree);
+    const q_blks = cdiv(rows, prefill_wmma_rows_per_block);
+    try l.go(l.muse_glimmer.causal_attn_wmma12_split, dim(n_kv, q_blks, splits), dim(256, 1, 1), 0, s, &a);
+    if (splits > 1) {
+        var b: Args = .{};
+        try b.add(part_ml); try b.add(part_acc); try b.add(out);
+        try b.add(@as(c_int, @intCast(rows))); try b.add(@as(c_int, @intCast(n_q))); try b.add(@as(c_int, @intCast(d)));
+        try b.add(@as(c_int, @intCast(splits)));
+        const q_blocks = cdiv(n_q, attn_warps);
+        try l.go(l.muse_glimmer.causal_attn_reduce, dim(q_blocks, rows, 1), dim(attn_warps * 32, 1, 1), 0, s, &b);
+    }
+}
+
 pub fn mulSigmoid(l: *const Launcher, att: u64, gate: u64, gate_kind: c_int, out: u64, count: usize, s: S) Error!void {
     if (count == 0) return invalid("mg_mul_sigmoid");
     var a: Args = .{};
@@ -465,4 +514,18 @@ pub fn tapRingRowPos(
     try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(ring_rows)));
     try a.add(pos0_dev);
     try l.go(l.muse_glimmer.tap_ring_row, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
+test "parseWmmaAttn and wmmaVerifySplits bucket contracts" {
+    try std.testing.expect(!parseWmmaAttn(null));
+    try std.testing.expect(!parseWmmaAttn("0"));
+    try std.testing.expect(parseWmmaAttn("1"));
+    try std.testing.expect(parseWmmaAttn("on"));
+    try std.testing.expectEqual(@as(usize, 1), wmmaVerifySplits(64));
+    try std.testing.expectEqual(@as(usize, 1), wmmaVerifySplits(128));
+    try std.testing.expectEqual(@as(usize, 8), wmmaVerifySplits(129));
+    try std.testing.expectEqual(@as(usize, 8), wmmaVerifySplits(1024));
+    try std.testing.expectEqual(@as(usize, 16), wmmaVerifySplits(2049));
+    try std.testing.expectEqual(@as(usize, 16), wmmaVerifySplits(8192));
+    try std.testing.expectEqual(@as(usize, 32), wmmaVerifySplits(8193));
 }
