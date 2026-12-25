@@ -265,17 +265,6 @@ const Engine = struct {
         };
     }
 
-    fn screenedHeadForDraft(ctx: *anyopaque, o: hip.ops.Ops, x: hip.ops.Tensor, rows: usize) anyerror!?hip.ops.Tensor {
-        const e = of(ctx);
-        const sc = if (e.draft2b) |*s| s else return null;
-        return sc.screenedDraft(o, e.weights.lm_head, x, rows);
-    }
-
-    fn screenedTopkForDraft(ctx: *anyopaque, o: hip.ops.Ops, x: hip.ops.Tensor, rows: usize, topk: usize, oid: u64, ovl: u64) anyerror!bool {
-        const e = of(ctx);
-        const sc = if (e.draft2b) |*s| s else return false;
-        return sc.screenedDraftTopk(o, e.weights.lm_head, x, rows, topk, oid, ovl);
-    }
     fn samplingOn(e: *const Engine, s: *const Stream) bool {
         return sampleRequested(e.sample_on, s.sampling);
     }
