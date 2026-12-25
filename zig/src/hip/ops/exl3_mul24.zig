@@ -145,14 +145,14 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out
         const nb = n / 128;
         const sk = if (o.l.exl3.flags != 0) m24.splitK(k, nb) else 1;
         const use_i8 = o.dense_int8 and o.l.exl3_adapter.denseInt8() and nb <= launch.Fns.flags_cap;
-        if (use_i8 and m > 16) {
+        if (use_i8 and (m > 16 or m24.prPathM16(m))) {
             var r0: usize = 0;
             while (r0 < m) : (r0 += 64) {
                 const rows = @min(64, m - r0);
                 const mark = o.arena.mark();
                 defer o.arena.release(mark);
                 const z: u64 = if (sk > 1) try o.arena.take(sk * rows * nb * 128 * 4) else 0;
-                if (rows > 16) {
+                if (rows > 16 or m24.prPathM16(rows)) {
                     const xq = try o.arena.take(rows * k);
                     const xsc = try o.arena.of(f32, (k / 128) * rows);
                     try m24.rotQ128Group(o.l, .{
@@ -527,14 +527,14 @@ pub fn projectGroup(o: Ops, x: Tensor, ps: []const Projection, m: usize, outs: [
         };
         nb_off += pr.n / 128;
     }
-    if (use_i8 and m > 16) {
+    if (use_i8 and (m > 16 or m24.prPathM16(m))) {
         var r0: usize = 0;
         while (r0 < m) : (r0 += 64) {
             const rows = @min(64, m - r0);
             const mark = o.arena.mark();
             defer o.arena.release(mark);
             const z: u64 = if (sk > 1) try o.arena.take(sk * rows * total_nb * 128 * 4) else 0;
-            if (rows > 16) {
+            if (rows > 16 or m24.prPathM16(rows)) {
                 var rot_args: m24.RotQ128Args = .{
                     .x = x.ptr + r0 * k * x.kind.size(),
                     .count = @intCast(ps.len),

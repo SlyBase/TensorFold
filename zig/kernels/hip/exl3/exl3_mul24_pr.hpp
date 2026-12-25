@@ -240,7 +240,7 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
             const long long kb_row = static_cast<long long>(kb_start + kb) * M;
             const int8_t* xq_g = mat.xq + kb_row * 128;
 #pragma unroll
-            for (int it = 0; it < (MT >> 1); ++it) {
+            for (int it = 0; it < ((MT + 1) >> 1); ++it) {
                 const int i = it * 256 + tid;
                 if (i < n_vec) {
                     const int r = i >> 3;
@@ -300,7 +300,7 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
             const long long kb_row = static_cast<long long>(kb_start + kb) * M;
             const int8_t* xq_g = mat.xq + kb_row * 128;
 #pragma unroll
-            for (int it = 0; it < (MT >> 1); ++it) {
+            for (int it = 0; it < ((MT + 1) >> 1); ++it) {
                 const int i = it * 256 + tid;
                 if (i < n_vec) {
                     const int r = i >> 3;
@@ -362,7 +362,7 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
             const long long kb_row = static_cast<long long>(kb_start + kb) * M;
             const int8_t* xq_g = mat.xq + kb_row * 128;
 #pragma unroll
-            for (int it = 0; it < (MT >> 1); ++it) {
+            for (int it = 0; it < ((MT + 1) >> 1); ++it) {
                 const int i = it * 256 + tid;
                 if (i < n_vec) {
                     const int r = i >> 3;

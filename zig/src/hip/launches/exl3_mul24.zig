@@ -354,8 +354,10 @@ pub const Fns = struct {
     dec_i8_gnorm_m32: [3]Function,
     rot_q128_group: Function,
     gnorm_rot_q128: Function,
+    dec_i8_pr_m16: [3]Function,
     dec_i8_pr_m32: [3]Function,
     dec_i8_pr_m64: [3]Function,
+    dec_i8_pr_group_m16: [3]Function,
     dec_i8_pr_group_m32: [3]Function,
     dec_i8_pr_group_m64: [3]Function,
     rot_f16_group: Function,
@@ -404,8 +406,10 @@ pub const Fns = struct {
             .dec_i8_gnorm_m32 = .{ try mod.function("tf_exl3_m24_dec_i8_gnorm_m32_k6"), try mod.function("tf_exl3_m24_dec_i8_gnorm_m32_k8"), try mod.function("tf_exl3_m24_dec_i8_gnorm_m32_k12") },
             .rot_q128_group = try mod.function("tf_exl3_m24_rot_q128_group"),
             .gnorm_rot_q128 = try mod.function("tf_exl3_m24_gnorm_rot_q128"),
+            .dec_i8_pr_m16 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_m16_k6"), try mod.function("tf_exl3_m24_dec_i8_pr_m16_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_m16_k12") },
             .dec_i8_pr_m32 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_m32_k6"), try mod.function("tf_exl3_m24_dec_i8_pr_m32_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_m32_k12") },
             .dec_i8_pr_m64 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_m64_k6"), try mod.function("tf_exl3_m24_dec_i8_pr_m64_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_m64_k12") },
+            .dec_i8_pr_group_m16 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_group_m16_k6"), try mod.function("tf_exl3_m24_dec_i8_pr_group_m16_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_group_m16_k12") },
             .dec_i8_pr_group_m32 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_group_m32_k6"), try mod.function("tf_exl3_m24_dec_i8_pr_group_m32_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_group_m32_k12") },
             .dec_i8_pr_group_m64 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_group_m64_k6"), try mod.function("tf_exl3_m24_dec_i8_pr_group_m64_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_group_m64_k12") },
             .rot_f16_group = try mod.function("tf_exl3_m24_rot_f16_group"),
@@ -466,6 +470,30 @@ fn skNb52Override() ?usize {
     return parsed;
 }
 
+pub const pr_min_m_default: usize = 0;
+var pr_min_cached: ?usize = null;
+pub fn parsePrMinM(raw: ?[]const u8) ?usize {
+    const s = raw orelse return null;
+    const x = std.fmt.parseInt(usize, s, 10) catch return null;
+    return switch (x) { 0...16 => x, else => null };
+}
+pub fn prMinM() usize {
+    if (pr_min_cached) |v| return v;
+    const raw: ?[]const u8 = if (std.c.getenv("TF_EXL3_M24_PR_MIN_M")) |ptr| std.mem.span(ptr) else null;
+    const v = parsePrMinM(raw) orelse pr_min_m_default;
+    pr_min_cached = v;
+    return v;
+}
+pub fn prPathM16For(m: usize, min_m: usize) bool {
+    return min_m != 0 and m <= 16 and m >= min_m;
+}
+pub fn prPathM16(m: usize) bool {
+    return prPathM16For(m, prMinM());
+}
+pub const PrBucket = enum { m16, m32, m64 };
+pub fn prBucket(m: usize) PrBucket {
+    return if (m > 32) .m64 else if (m > 16) .m32 else .m16;
+}
 pub fn splitK(k: usize, nb: usize) usize {
     if (nb == 0 or nb >= 128 or nb > exl3.Fns.flags_cap) return 1;
     var sk: usize = if (nb <= 8) 16 else if (nb <= 16) 8 else if (nb <= 32) 4 else 2;
@@ -609,7 +637,7 @@ pub fn gnormRotQ128(l: *const Launcher, a: GnormRotQ128Args, s: S) Error!void {
 pub fn decI8Pr(l: *const Launcher, halves: u32, a: PrArgs, s: S) Error!void {
     if (!l.dense.wmma12) return invalid("exl3_mul24 arch");
     const wi = widthIdx(halves) orelse return invalid("exl3_mul24 width");
-    const func = if (a.m > 32) l.exl3_mul24.dec_i8_pr_m64[wi] else l.exl3_mul24.dec_i8_pr_m32[wi];
+    const func = switch (prBucket(@intCast(a.m))) { .m64 => l.exl3_mul24.dec_i8_pr_m64[wi], .m32 => l.exl3_mul24.dec_i8_pr_m32[wi], .m16 => l.exl3_mul24.dec_i8_pr_m16[wi] };
     var args: Args = .{};
     try args.add(a);
     try l.go(func, dim(@as(usize, @intCast(a.mat.n)) / 128, @as(usize, @intCast(a.sk)), 1), dim(256, 1, 1), 0, s, &args);
@@ -618,7 +646,7 @@ pub fn decI8Pr(l: *const Launcher, halves: u32, a: PrArgs, s: S) Error!void {
 pub fn decI8PrGroup(l: *const Launcher, halves: u32, a: PrGroupArgs, total_nb: usize, s: S) Error!void {
     if (!l.dense.wmma12) return invalid("exl3_mul24 arch");
     const wi = widthIdx(halves) orelse return invalid("exl3_mul24 width");
-    const func = if (a.m > 32) l.exl3_mul24.dec_i8_pr_group_m64[wi] else l.exl3_mul24.dec_i8_pr_group_m32[wi];
+    const func = switch (prBucket(@intCast(a.m))) { .m64 => l.exl3_mul24.dec_i8_pr_group_m64[wi], .m32 => l.exl3_mul24.dec_i8_pr_group_m32[wi], .m16 => l.exl3_mul24.dec_i8_pr_group_m16[wi] };
     var args: Args = .{};
     try args.add(a);
     try l.go(func, dim(total_nb, @as(usize, @intCast(a.sk)), 1), dim(256, 1, 1), 0, s, &args);
@@ -758,4 +786,25 @@ pub fn moeDecGuDn(l: *const Launcher, mode: usize, a: MoeDecGuDnArgs, n_slots: u
     var args: Args = .{};
     try args.add(a);
     try l.go(l.exl3_mul24.moe_dec_gudn[mode], dim(n_slots * 16, 1, 1), dim(256, 1, 1), 0, s, &args);
+}
+
+test "prMinM / prPathM16 / prBucket contracts" {
+    try std.testing.expectEqual(@as(?usize, null), parsePrMinM(null));
+    try std.testing.expectEqual(@as(?usize, 0), parsePrMinM("0"));
+    try std.testing.expectEqual(@as(?usize, 4), parsePrMinM("4"));
+    try std.testing.expectEqual(@as(?usize, 16), parsePrMinM("16"));
+    try std.testing.expectEqual(@as(?usize, null), parsePrMinM("17"));
+    try std.testing.expectEqual(@as(?usize, null), parsePrMinM("abc"));
+    try std.testing.expect(!prPathM16For(8, 0));
+    try std.testing.expect(!prPathM16For(3, 4));
+    try std.testing.expect(prPathM16For(4, 4));
+    try std.testing.expect(prPathM16For(16, 4));
+    try std.testing.expect(!prPathM16For(17, 4));
+    try std.testing.expectEqual(PrBucket.m16, prBucket(1));
+    try std.testing.expectEqual(PrBucket.m16, prBucket(16));
+    try std.testing.expectEqual(PrBucket.m32, prBucket(17));
+    try std.testing.expectEqual(PrBucket.m32, prBucket(32));
+    try std.testing.expectEqual(PrBucket.m64, prBucket(33));
+    try std.testing.expect(@sizeOf(PrArgs) <= Args.max_bytes);
+    try std.testing.expect(@sizeOf(PrGroupArgs) <= Args.max_bytes);
 }
