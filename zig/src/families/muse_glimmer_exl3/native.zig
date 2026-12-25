@@ -56,6 +56,17 @@ pub fn maxChunk() usize {
     max_chunk_cached = v;
     return v;
 }
+
+pub fn parseSampleOn(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "on") or std.mem.eql(u8, s, "true");
+}
+
+pub fn sampleRequested(sample_on: bool, sampling: ?lanes.Sampling) bool {
+    if (!sample_on) return false;
+    const x = sampling orelse return false;
+    return x.temperature > 0;
+}
 const verify_tile_rows: usize = 16;
 const default_taps = [_]u32{ 1, 13, 25, 37, 49 };
 const draft_prior = [_]f64{ 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.41, 0.37, 0.33, 0.30, 0.27, 0.24 };
@@ -176,6 +187,9 @@ const Engine = struct {
     arena: hip.Arena,
     ids_buf: hip.DeviceBuffer,
     logits_buf: hip.DeviceBuffer,
+    logits_bf16: ?hip.DeviceBuffer = null,
+    drawer: ?serve.draw.Drawer = null,
+    sample_on: bool = false,
     tok_buf: hip.DeviceBuffer,
     logits_rows_cap: usize = 1,
     max_batch_rows: usize = 1,
@@ -214,6 +228,8 @@ const Engine = struct {
         if (e.ids_host) |*hb| hb.free();
         e.tok_buf.free();
         if (e.logits_host.len > 0) e.gpa.free(e.logits_host);
+        if (e.drawer) |*dr| dr.deinit();
+        if (e.logits_bf16) |*db| db.free();
         e.logits_buf.free();
         e.ids_buf.free();
         e.arena.deinit();
@@ -236,6 +252,21 @@ const Engine = struct {
             .prefill = prefill_mode,
             .window = !prefill_mode,
         };
+    }
+
+    fn samplingOn(e: *const Engine, s: *const Stream) bool {
+        return sampleRequested(e.sample_on, s.sampling);
+    }
+
+    fn drawSampledRows(e: *Engine, reqs: []const serve.draw.Request, out: []u32) !void {
+        const rows = reqs.len;
+        const vocab = e.weights.cfg.vocab;
+        const bf16_buf = e.logits_bf16 orelse return error.InvalidLogits;
+        const dr = if (e.drawer) |*d| d else return error.InvalidLogits;
+        e.arena.reset();
+        const ops = e.makeOps(false);
+        try ops.cast(.{ .ptr = e.logits_buf.base(), .kind = .f32 }, .{ .ptr = bf16_buf.base(), .kind = .bf16 }, rows * vocab);
+        try dr.draw(ops, e.stream, .{ .ptr = bf16_buf.base(), .kind = .bf16 }, reqs, out, false);
     }
 
     fn opsForDraft(ctx: *anyopaque, arena: *hip.Arena) hip.ops.Ops {
@@ -643,11 +674,18 @@ const Engine = struct {
             const end = @min(i + maxChunk(), prompt.len);
             const done = end == prompt.len;
             const skip_l51 = prefill_plan.shouldSkipFinalLayerPostKv(done, if (done) 1 else 0, true, e.weights.cfg.layers, false, &.{}, false);
-            const tok = try e.runIdsOpts(slot, prompt[i..end], i, true, true, .{
+            var tok = try e.runIdsOpts(slot, prompt[i..end], i, true, true, .{
                 .kv_only_final_layer = skip_l51,
                 .emit_logits = done,
             });
-            if (done) e.slots.items[slot].last_tok = tok;
+            if (done) {
+                if (e.samplingOn(s)) {
+                    var out_tok: [1]u32 = undefined;
+                    try e.drawSampledRows(&.{.{ .sampling = s.sampling, .position = prompt.len }}, &out_tok);
+                    tok = out_tok[0];
+                }
+                e.slots.items[slot].last_tok = tok;
+            }
             i = end;
         }
         e.slots.items[slot].active_pos = prompt.len;
@@ -668,13 +706,20 @@ const Engine = struct {
             const done = end == prompt.len;
             const tw = prefill_plan.dflash2PrefillTapWindow(i, end - i, prompt.len, tr.rows);
             const skip_l51 = prefill_plan.shouldSkipFinalLayerPostKv(done, if (done) 1 else 0, true, e.weights.cfg.layers, tw != null, tr.list(), false);
-            const tok = try e.runIdsOpts(slot, prompt[i..end], i, true, true, .{
+            var tok = try e.runIdsOpts(slot, prompt[i..end], i, true, true, .{
                 .taps = if (tw != null) tr else null,
                 .tap_skip_rows = if (tw) |w| w.skip_rows else 0,
                 .kv_only_final_layer = skip_l51,
                 .emit_logits = done,
             });
-            if (done) e.slots.items[slot].last_tok = tok;
+            if (done) {
+                if (e.samplingOn(s)) {
+                    var out_tok: [1]u32 = undefined;
+                    try e.drawSampledRows(&.{.{ .sampling = s.sampling, .position = prompt.len }}, &out_tok);
+                    tok = out_tok[0];
+                }
+                e.slots.items[slot].last_tok = tok;
+            }
             if (tw) |w| {
                 try tr.noteWrite(slot, w.start_pos, w.tail_rows);
                 const f: Features = .{
@@ -708,10 +753,16 @@ const Engine = struct {
         const words = (vocab + 31) / 32;
         if (mask.len != words) return error.InvalidGrammarMasks;
         if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
-        try e.stream.synchronize();
-        const row = try e.ensureLogitsHost(vocab);
-        try e.logits_buf.download(0, std.mem.sliceAsBytes(row));
-        const tok = try pickAllowedF32(row, mask);
+        const tok = if (e.samplingOn(s)) blk: {
+            var out_tok: [1]u32 = undefined;
+            try e.drawSampledRows(&.{.{ .sampling = s.sampling, .position = position, .mask = mask }}, &out_tok);
+            break :blk out_tok[0];
+        } else blk: {
+            try e.stream.synchronize();
+            const row = try e.ensureLogitsHost(vocab);
+            try e.logits_buf.download(0, std.mem.sliceAsBytes(row));
+            break :blk try pickAllowedF32(row, mask);
+        };
         e.slots.items[slot].last_tok = tok;
         return e.stash(tok);
     }
@@ -726,7 +777,12 @@ const Engine = struct {
         if (position == 0) return error.InvalidPosition;
         const p: usize = @intCast(position - 1);
         const tap_ptr: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
-        const next_tok = try e.runIdsOpts(slot, &.{tok}, p, false, true, .{ .taps = tap_ptr, .stream_slot = slot });
+        var next_tok = try e.runIdsOpts(slot, &.{tok}, p, false, true, .{ .taps = tap_ptr, .stream_slot = slot });
+        if (e.samplingOn(s)) {
+            var out_tok: [1]u32 = undefined;
+            try e.drawSampledRows(&.{.{ .sampling = s.sampling, .position = position }}, &out_tok);
+            next_tok = out_tok[0];
+        }
         e.slots.items[slot].last_tok = next_tok;
         if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, p, 1);
         e.slots.items[slot].active_pos = p + 1;
@@ -745,6 +801,7 @@ const Engine = struct {
         var pos0s: [max_streams]usize = undefined;
         var row_counts: [max_streams]usize = undefined;
         var any_masked = false;
+        var any_sampled = false;
         var total_rows: usize = 0;
         for (windows, 0..) |w, wi| {
             const slot = e.slots.find(w.stream) orelse return error.UnknownStream;
@@ -758,6 +815,7 @@ const Engine = struct {
             const p0: usize = @intCast(w.positions[0] - 1);
             if (p0 + n > e.context) return error.ContextOverflow;
             if (w.masks.len > 0) any_masked = true;
+            if (e.samplingOn(w.stream)) any_sampled = true;
             slots[wi] = slot;
             pos0s[wi] = p0;
             row_counts[wi] = n;
@@ -784,7 +842,25 @@ const Engine = struct {
                 for (segs[0..windows.len]) |seg| try tr.noteWrite(seg.slot, seg.pos0, seg.rows);
             }
         }
-        if (any_masked) {
+        if (any_sampled) {
+            var reqs: [max_streams * verify_tile_rows]serve.draw.Request = undefined;
+            var flat_out: [max_streams * verify_tile_rows]u32 = undefined;
+            for (windows, segs[0..windows.len]) |w, seg| {
+                const w_sample = e.samplingOn(w.stream);
+                for (0..seg.rows) |r| {
+                    reqs[seg.row_off + r] = .{
+                        .sampling = if (w_sample) w.stream.sampling else null,
+                        .position = w.positions[r],
+                        .mask = if (w.masks.len > 0) w.masks[r * words .. (r + 1) * words] else &.{},
+                    };
+                }
+            }
+            try e.drawSampledRows(reqs[0..total_rows], flat_out[0..total_rows]);
+            if (e.target_graph) |*tg| tg.afterRead();
+            for (segs[0..windows.len], 0..) |seg, wi| {
+                for (0..seg.rows) |r| out[wi].sampled[r] = flat_out[seg.row_off + r];
+            }
+        } else if (any_masked) {
             try e.stream.synchronize();
             const rows_buf = try e.ensureLogitsHost(total_rows * vocab);
             try e.logits_buf.download(0, std.mem.sliceAsBytes(rows_buf));
@@ -841,7 +917,18 @@ const Engine = struct {
                         const idx = done + r;
                         tile_ids[r] = if (idx == 0) w.pending else w.tokens[idx - 1];
                     }
-                    if (masked) {
+                    if (e.samplingOn(w.stream)) {
+                        try e.runVerifyTile(slot, tile_ids[0..take], p0 + done, out[wi].sampled[done .. done + take]);
+                        var reqs: [verify_tile_rows]serve.draw.Request = undefined;
+                        for (0..take) |r| {
+                            reqs[r] = .{
+                                .sampling = w.stream.sampling,
+                                .position = w.positions[done + r],
+                                .mask = if (masked) w.masks[(done + r) * words .. (done + r + 1) * words] else &.{},
+                            };
+                        }
+                        try e.drawSampledRows(reqs[0..take], out[wi].sampled[done .. done + take]);
+                    } else if (masked) {
                         try e.runVerifyTileMasked(slot, tile_ids[0..take], p0 + done, w.masks[done * words .. (done + take) * words], out[wi].sampled[done .. done + take]);
                     } else {
                         try e.runVerifyTile(slot, tile_ids[0..take], p0 + done, out[wi].sampled[done .. done + take]);
@@ -854,7 +941,13 @@ const Engine = struct {
             }
             const tap_ptr: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
             var cur_p: usize = p0;
-            out[wi].sampled[0] = if (masked)
+            const w_sample = e.samplingOn(w.stream);
+            out[wi].sampled[0] = if (w_sample) blk: {
+                _ = try e.runIdsOpts(slot, &.{w.pending}, cur_p, false, true, .{ .taps = tap_ptr, .stream_slot = slot });
+                var out_tok: [1]u32 = undefined;
+                try e.drawSampledRows(&.{.{ .sampling = w.stream.sampling, .position = w.positions[0], .mask = if (masked) w.masks[0..words] else &.{} }}, &out_tok);
+                break :blk out_tok[0];
+            } else if (masked)
                 try e.runVerifyRowMasked(slot, w.pending, cur_p, w.masks[0..words], tap_ptr)
             else
                 try e.runIdsOpts(slot, &.{w.pending}, cur_p, false, true, .{ .taps = tap_ptr, .stream_slot = slot });
@@ -862,7 +955,12 @@ const Engine = struct {
             for (w.tokens, 0..) |t, ti| {
                 if (w.positions[ti + 1] == 0) return error.InvalidPosition;
                 cur_p = @intCast(w.positions[ti + 1] - 1);
-                out[wi].sampled[ti + 1] = if (masked)
+                out[wi].sampled[ti + 1] = if (w_sample) blk: {
+                    _ = try e.runIdsOpts(slot, &.{t}, cur_p, false, true, .{ .taps = tap_ptr, .stream_slot = slot });
+                    var out_tok: [1]u32 = undefined;
+                    try e.drawSampledRows(&.{.{ .sampling = w.stream.sampling, .position = w.positions[ti + 1], .mask = if (masked) w.masks[(ti + 1) * words .. (ti + 2) * words] else &.{} }}, &out_tok);
+                    break :blk out_tok[0];
+                } else if (masked)
                     try e.runVerifyRowMasked(slot, t, cur_p, w.masks[(ti + 1) * words .. (ti + 2) * words], tap_ptr)
                 else
                     try e.runIdsOpts(slot, &.{t}, cur_p, false, true, .{ .taps = tap_ptr, .stream_slot = slot });
@@ -984,6 +1082,12 @@ pub fn open(
     errdefer if (!owned_by_e) ids_buf.free();
     var logits_buf = try hip.DeviceBuffer.alloc(&driver, max_batch_rows * cfg.vocab * 4);
     errdefer if (!owned_by_e) logits_buf.free();
+    const sample_on = parseSampleOn(sys.getenv("TF_EXL3_SAMPLE"));
+    if (sample_on) std.log.info("muse_glimmer EXL3: coupled target sampling enabled (bf16 GPU drawer)", .{});
+    var logits_bf16: ?hip.DeviceBuffer = if (sample_on) try hip.DeviceBuffer.alloc(&driver, max_batch_rows * cfg.vocab * 2) else null;
+    errdefer if (!owned_by_e) if (logits_bf16) |*db| db.free();
+    var drawer: ?serve.draw.Drawer = if (sample_on) try serve.draw.Drawer.init(gpa, &driver, .bf16, cfg.vocab, max_batch_rows) else null;
+    errdefer if (!owned_by_e) if (drawer) |*dr| dr.deinit();
     var tok_buf = try hip.DeviceBuffer.alloc(&driver, max_batch_rows * 4);
     errdefer if (!owned_by_e) tok_buf.free();
     const use_graphs = target_graph_mod.TargetGraph.enabled(dev.policy.graphsOn(), o.world, n_streams, false);
@@ -1009,6 +1113,9 @@ pub fn open(
         .arena = arena,
         .ids_buf = ids_buf,
         .logits_buf = logits_buf,
+        .logits_bf16 = logits_bf16,
+        .drawer = drawer,
+        .sample_on = sample_on,
         .tok_buf = tok_buf,
         .target_graph = target_graph,
         .ids_host = ids_host,
@@ -1266,4 +1373,15 @@ test "parseMaxChunk accepts 2048/4096/8192 and rejects others" {
     try std.testing.expectEqual(@as(?usize, null), parseMaxChunk("1024"));
     try std.testing.expectEqual(@as(?usize, null), parseMaxChunk("16384"));
     try std.testing.expectEqual(@as(?usize, null), parseMaxChunk("abc"));
+}
+
+test "parseSampleOn and sampleRequested gate greedy vs sampled cleanly" {
+    try std.testing.expect(!parseSampleOn(null));
+    try std.testing.expect(!parseSampleOn("0"));
+    try std.testing.expect(parseSampleOn("1"));
+    try std.testing.expect(parseSampleOn("on"));
+    try std.testing.expect(!sampleRequested(false, .{ .seed = 1, .temperature = 0.7 }));
+    try std.testing.expect(!sampleRequested(true, null));
+    try std.testing.expect(!sampleRequested(true, .{ .seed = 1, .temperature = 0.0 }));
+    try std.testing.expect(sampleRequested(true, .{ .seed = 1, .temperature = 0.7 }));
 }
