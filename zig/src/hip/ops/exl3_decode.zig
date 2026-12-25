@@ -31,7 +31,8 @@ fn mmPlan(o: Ops, halves: u32, count: usize, k: usize, total_nb: usize) ?MmPlan 
     const mm = launch.mm16;
     if (!o.l.dense.wmma12 or o.l.exl3.flags == 0 or std.mem.indexOfScalar(u32, &mm.widths, halves) == null) return null;
     const rot = total_nb <= launch.Fns.flags_cap;
-    if (!rot and count != 1) return null;
+    // Wide single heads (e.g. lm_head nb=1579) stay on denseWide -> 1-pass WK=8 linear_body (~4 ms faster than mm16_w4).
+    _ = count; if (!rot) return null;
     const sk: usize = if (rot) mm.splitKFor(k, total_nb) else @intFromBool(mm.sliceFits(k, 1));
     return if (sk == 0) null else .{ .rot = rot, .sk = sk };
 }

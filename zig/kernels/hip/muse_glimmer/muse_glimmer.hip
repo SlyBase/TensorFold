@@ -901,14 +901,11 @@ extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12_split(
     const int blk_k_start = (window > 0 && blk_min_pos > window) ? (blk_min_pos - window) : 0;
     const int blk_k_end = (tree != nullptr) ? (pos0 + rows) : (pos0 + r_last + 1);
 
-    const int total_k = blk_k_end - blk_k_start;
-    const int total_tiles = (total_k + kBK - 1) / kBK;
-    const int tiles_per_sp = (total_tiles + num_splits - 1) / num_splits;
-    const int sp_k_lo = blk_k_start + sp * tiles_per_sp * kBK;
-    const int sp_k_hi_raw = sp_k_lo + tiles_per_sp * kBK;
-    const int sp_k_hi = (sp_k_hi_raw < blk_k_end) ? sp_k_hi_raw : blk_k_end;
+    const int first_tile = blk_k_start >> 4;
+    const int sp_rem = (sp - (first_tile % num_splits) + num_splits) % num_splits;
+    const int first_sp_t0 = (first_tile + sp_rem) * kBK;
 
-    if (sp_k_lo >= sp_k_hi) {
+    if (first_sp_t0 >= blk_k_end) {
         if (live) {
             if (num_splits > 1) {
                 const long long part_idx = (static_cast<long long>(sp) * rows + r) * n_q + kh * kGqa + c;
@@ -970,9 +967,9 @@ extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12_split(
     const int col_t = (tid & 15) * 8;
     const int prefix_end = (tree != nullptr) ? pos0 : q_k_end;
 
-    for (int t0 = sp_k_lo; t0 < sp_k_hi; t0 += kBK) {
+    for (int t0 = first_sp_t0; t0 < blk_k_end; t0 += num_splits * kBK) {
         const int kp = t0 + row_t;
-        if (kp < sp_k_hi) {
+        if (kp < blk_k_end) {
             const bool in_stage = (ks_base != nullptr && kp >= pos0);
             const long long off_kv = in_stage
                 ? (static_cast<long long>(kp - pos0) * kDim + col_t)
@@ -1002,7 +999,7 @@ extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12_split(
                 const mg_bf16x8 kb = *reinterpret_cast<const mg_bf16x8*>(&k_smem[c][16 * kt + 8 * h]);
                 s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(kb, qv[kt], s);
             }
-            const bool full_tile = (t0 >= q_k_start && t0 + kBK <= prefix_end && t0 + kBK <= sp_k_hi);
+            const bool full_tile = (t0 >= q_k_start && t0 + kBK <= prefix_end && t0 + kBK <= blk_k_end);
             float sc[8];
             if (full_tile) {
 #pragma unroll
@@ -1011,7 +1008,7 @@ extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12_split(
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     const int ke = t0 + 8 * h + e;
-                    bool ok = (ke >= q_k_start && ke < sp_k_hi && ke < q_k_end);
+                    bool ok = (ke >= q_k_start && ke < blk_k_end && ke < q_k_end);
                     if (ok && tree != nullptr && ke >= pos0) {
                         ok = ((tree_mask >> (ke - pos0)) & 1u) != 0u;
                     }

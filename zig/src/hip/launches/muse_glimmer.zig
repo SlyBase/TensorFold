@@ -80,9 +80,8 @@ pub fn wmmaAttnOn() bool {
     return v;
 }
 pub fn wmmaVerifySplits(max_klen: usize) usize {
-    if (max_klen <= 128) return 1;
-    if (max_klen <= 1024) return 8;
-    if (max_klen <= 8192) return 16;
+    if (max_klen <= 4096) return 8;
+    if (max_klen <= 16384) return 16;
     return 32;
 }
 pub fn canUseWmmaPrefillAttn(wmma12: bool, prefill: bool, window_mode: bool, rows: usize, n_q: usize, n_kv: usize, d: usize) bool {
@@ -538,11 +537,9 @@ test "parseWmmaAttn and wmmaVerifySplits bucket contracts" {
     try std.testing.expect(!parseWmmaAttn("0"));
     try std.testing.expect(parseWmmaAttn("1"));
     try std.testing.expect(parseWmmaAttn("on"));
-    try std.testing.expectEqual(@as(usize, 1), wmmaVerifySplits(64));
-    try std.testing.expectEqual(@as(usize, 1), wmmaVerifySplits(128));
-    try std.testing.expectEqual(@as(usize, 8), wmmaVerifySplits(129));
-    try std.testing.expectEqual(@as(usize, 8), wmmaVerifySplits(1024));
-    try std.testing.expectEqual(@as(usize, 16), wmmaVerifySplits(2049));
-    try std.testing.expectEqual(@as(usize, 16), wmmaVerifySplits(8192));
-    try std.testing.expectEqual(@as(usize, 32), wmmaVerifySplits(8193));
+    try std.testing.expectEqual(@as(usize, 8), wmmaVerifySplits(64));
+    try std.testing.expectEqual(@as(usize, 8), wmmaVerifySplits(4096));
+    try std.testing.expectEqual(@as(usize, 16), wmmaVerifySplits(4097));
+    try std.testing.expectEqual(@as(usize, 16), wmmaVerifySplits(16384));
+    try std.testing.expectEqual(@as(usize, 32), wmmaVerifySplits(16385));
 }
