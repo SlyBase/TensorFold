@@ -885,16 +885,11 @@ extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12_split(
     const int r_base = q_blk * kBR;
     const int r = r_base + wave;
     const bool live = (r < rows);
-    const int depth = (tree != nullptr && live) ? tree[r * 19 + 1] : r;
+    const int* rt = (tree != nullptr && live) ? (tree + r * 19) : nullptr;
+    const int depth = (rt != nullptr) ? rt[1] : r;
     const int q_pos = pos0 + depth;
     const int q_k_start = (window > 0 && q_pos > window) ? (q_pos - window) : 0;
-    const int q_k_end = (tree != nullptr) ? (pos0 + rows) : (q_pos + 1);
-
-    uint32_t tree_mask = 0u;
-    if (tree != nullptr && live) {
-        const int* rt = tree + r * 19;
-        for (int a = 0; a <= depth; ++a) tree_mask |= (1u << rt[3 + a]);
-    }
+    const int q_k_end = q_pos + 1;
 
     const int r_last = (r_base + kBR - 1 < rows) ? (r_base + kBR - 1) : (rows - 1);
     const int blk_min_pos = (tree != nullptr) ? pos0 : (pos0 + r_base);
@@ -938,6 +933,22 @@ extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12_split(
 
     __shared__ uint16_t k_smem[kBK][kDim];
     __shared__ uint16_t vt_smem[kDim][24];
+    __shared__ uint16_t k_tree[16][kDim];
+    __shared__ uint16_t v_tree[16][kDim];
+
+    const int row_t = tid >> 4;
+    const int col_t = (tid & 15) * 8;
+    if (tree != nullptr) {
+        if (row_t < rows) {
+            const bool in_stage = (ks_base != nullptr);
+            const long long off_kv = in_stage
+                ? (static_cast<long long>(row_t) * kDim + col_t)
+                : (static_cast<long long>(ring_slot(pos0 + row_t, total_slots, window, pow2, slot_mask)) * kDim + col_t);
+            *reinterpret_cast<uint4*>(&k_tree[row_t][col_t]) = *reinterpret_cast<const uint4*>((in_stage ? ks_base : k_base) + off_kv);
+            *reinterpret_cast<uint4*>(&v_tree[row_t][col_t]) = *reinterpret_cast<const uint4*>((in_stage ? vs_base : v_base) + off_kv);
+        }
+        __syncthreads();
+    }
 
     mg_bf16x8 qv[kNks];
     if (live) {
@@ -962,14 +973,12 @@ extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12_split(
     float m_ref = -3.0e38f;
     float off = 3.0e38f;
     float l_i = 0.f;
-
-    const int row_t = tid >> 4;
-    const int col_t = (tid & 15) * 8;
-    const int prefix_end = (tree != nullptr) ? pos0 : q_k_end;
+    const mg_bf16x8 zero_bf = __builtin_bit_cast(mg_bf16x8, make_uint4(0u, 0u, 0u, 0u));
 
     for (int t0 = first_sp_t0; t0 < blk_k_end; t0 += num_splits * kBK) {
+        const bool tree_tail = (tree != nullptr && t0 + kBK > pos0);
         const int kp = t0 + row_t;
-        if (kp < blk_k_end) {
+        if (kp < blk_k_end && (!tree_tail || kp < pos0)) {
             const bool in_stage = (ks_base != nullptr && kp >= pos0);
             const long long off_kv = in_stage
                 ? (static_cast<long long>(kp - pos0) * kDim + col_t)
@@ -994,12 +1003,29 @@ extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12_split(
 
         if (live && t0 < q_k_end && t0 + kBK > q_k_start) {
             mg_f32x8 s = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            if (!tree_tail) {
 #pragma unroll
-            for (int kt = 0; kt < kNks; ++kt) {
-                const mg_bf16x8 kb = *reinterpret_cast<const mg_bf16x8*>(&k_smem[c][16 * kt + 8 * h]);
-                s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(kb, qv[kt], s);
+                for (int kt = 0; kt < kNks; ++kt) {
+                    const mg_bf16x8 kb = *reinterpret_cast<const mg_bf16x8*>(&k_smem[c][16 * kt + 8 * h]);
+                    s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(kb, qv[kt], s);
+                }
+            } else {
+                const int ke_c = t0 + c;
+                const int phys_c = (ke_c >= pos0 && ke_c <= q_pos) ? rt[3 + (ke_c - pos0)] : -1;
+#pragma unroll
+                for (int kt = 0; kt < kNks; ++kt) {
+                    mg_bf16x8 kb;
+                    if (ke_c < pos0) {
+                        kb = *reinterpret_cast<const mg_bf16x8*>(&k_smem[c][16 * kt + 8 * h]);
+                    } else if (phys_c >= 0) {
+                        kb = *reinterpret_cast<const mg_bf16x8*>(&k_tree[phys_c][16 * kt + 8 * h]);
+                    } else {
+                        kb = zero_bf;
+                    }
+                    s = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(kb, qv[kt], s);
+                }
             }
-            const bool full_tile = (t0 >= q_k_start && t0 + kBK <= prefix_end && t0 + kBK <= blk_k_end);
+            const bool full_tile = (t0 >= q_k_start && t0 + kBK <= q_k_end && t0 + kBK <= blk_k_end);
             float sc[8];
             if (full_tile) {
 #pragma unroll
@@ -1008,10 +1034,7 @@ extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12_split(
 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
                     const int ke = t0 + 8 * h + e;
-                    bool ok = (ke >= q_k_start && ke < blk_k_end && ke < q_k_end);
-                    if (ok && tree != nullptr && ke >= pos0) {
-                        ok = ((tree_mask >> (ke - pos0)) & 1u) != 0u;
-                    }
+                    const bool ok = (ke >= q_k_start && ke < blk_k_end && ke < q_k_end);
                     sc[e] = ok ? s[e] : -INFINITY;
                 }
             }
@@ -1042,10 +1065,33 @@ extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12_split(
             }
             const mg_bf16x8 p16 = __builtin_bit_cast(mg_bf16x8, make_uint4(pw[0], pw[1], pw[2], pw[3]));
 
+            if (!tree_tail) {
 #pragma unroll
-            for (int dt = 0; dt < kNks; ++dt) {
-                const mg_bf16x8 vb = *reinterpret_cast<const mg_bf16x8*>(&vt_smem[dt * 16 + c][8 * h]);
-                acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vb, p16, acc[dt]);
+                for (int dt = 0; dt < kNks; ++dt) {
+                    const mg_bf16x8 vb = *reinterpret_cast<const mg_bf16x8*>(&vt_smem[dt * 16 + c][8 * h]);
+                    acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vb, p16, acc[dt]);
+                }
+            } else {
+                int phys_e[8];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int ke = t0 + 8 * h + e;
+                    phys_e[e] = (ke >= pos0 && ke <= q_pos) ? rt[3 + (ke - pos0)] : -1;
+                }
+#pragma unroll
+                for (int dt = 0; dt < kNks; ++dt) {
+                    const int dc = dt * 16 + c;
+                    uint32_t vw[4];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int e0 = 2 * e, e1 = 2 * e + 1;
+                        const uint16_t v0 = (t0 + 8 * h + e0 < pos0) ? vt_smem[dc][8 * h + e0] : ((phys_e[e0] >= 0) ? v_tree[phys_e[e0]][dc] : 0u);
+                        const uint16_t v1 = (t0 + 8 * h + e1 < pos0) ? vt_smem[dc][8 * h + e1] : ((phys_e[e1] >= 0) ? v_tree[phys_e[e1]][dc] : 0u);
+                        vw[e] = static_cast<uint32_t>(v0) | (static_cast<uint32_t>(v1) << 16);
+                    }
+                    const mg_bf16x8 vb = __builtin_bit_cast(mg_bf16x8, make_uint4(vw[0], vw[1], vw[2], vw[3]));
+                    acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vb, p16, acc[dt]);
+                }
             }
         }
         __syncthreads();
