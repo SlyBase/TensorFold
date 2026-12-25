@@ -7,7 +7,7 @@ const shortlist = @import("shortlist.zig");
 pub const Segment = hip.draft_ops.Segment;
 
 /// Drafts a stream holds at most: a block of 16, the ring's padded block (config.ringRows), but its pending row.
-pub const most_held = 15;
+pub const most_held = 31;
 
 /// A stream's context: its layers' key/value ring (device address) over [begin, end), and the chain or tree held.
 pub const Ctx = struct {

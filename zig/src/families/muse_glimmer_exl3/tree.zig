@@ -1,7 +1,8 @@
 //! DFlash2 15-node tree verification helpers for Muse-Glimmer EXL3 (16 verify rows max).
 const std = @import("std");
 
-pub const max_rows: usize = 16;
+pub const max_rows: usize = 32;
+pub const max_depth: usize = 16;
 pub const stride: usize = 19; // { parent, depth, unused, anc[0..15] }
 pub const anc_off: usize = 3;
 
@@ -21,7 +22,7 @@ pub fn buildTable(parents: []const i32, out: [][stride]i32) !void {
             if (par < 0 or par >= @as(i32, @intCast(r))) return error.BadTree;
             const pu: usize = @intCast(par);
             const pdepth: usize = @intCast(out[pu][1]);
-            if (pdepth + 1 >= max_rows) return error.BadTree;
+            if (pdepth + 1 >= max_depth) return error.BadTree;
             row[0] = par;
             row[1] = @intCast(pdepth + 1);
             for (0..pdepth + 1) |a| row[anc_off + a] = out[pu][anc_off + a];

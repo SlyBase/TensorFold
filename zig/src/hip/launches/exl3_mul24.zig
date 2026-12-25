@@ -521,6 +521,42 @@ pub const PrBucket = enum { m16, m32, m64 };
 pub fn prBucket(m: usize) PrBucket {
     return if (m > 32) .m64 else if (m > 16) .m32 else .m16;
 }
+var nb312_cached_sk: ?usize = null;
+pub fn parseSk1to8(raw: ?[]const u8) ?usize {
+    const s = raw orelse return null;
+    const x = std.fmt.parseInt(usize, s, 10) catch return null;
+    return if (x >= 1 and x <= 8) x else null;
+}
+fn skNb312Override() ?usize {
+    if (nb312_cached_sk) |x| return if (x == 0) null else x;
+    const raw: ?[]const u8 = if (std.c.getenv("TF_EXL3_SK_NB312")) |ptr| std.mem.span(ptr) else null;
+    const r = parseSk1to8(raw);
+    nb312_cached_sk = r orelse 0;
+    return r;
+}
+
+/// Split-K selector for dec_i8_pr kernels that support arbitrary uneven k-block splits (128-element k-blocks).
+pub fn splitKPr(k: usize, nb: usize, m: usize) usize {
+    const total_kb = k / 128;
+    if (nb == 0 or total_kb == 0 or nb > exl3.Fns.flags_cap) return 1;
+    if (nb == 312) {
+        const def: usize = if (m <= 4) 4 else if (m <= 32) 2 else 1;
+        const sk = skNb312Override() orelse def;
+        return @min(sk, total_kb);
+    }
+    if (nb == 52) {
+        const def: usize = if (m <= 32) 4 else 2;
+        const sk = skNb52Override() orelse def;
+        return @min(sk, total_kb);
+    }
+    if (nb == 68) {
+        const def: usize = if (m <= 32) 3 else 2;
+        const sk = skNb68Override() orelse def;
+        return @min(sk, total_kb);
+    }
+    return splitK(k, nb);
+}
+
 pub fn splitK(k: usize, nb: usize) usize {
     if (nb == 0 or nb >= 128 or nb > exl3.Fns.flags_cap) return 1;
     var sk: usize = if (nb <= 8) 16 else if (nb <= 16) 8 else if (nb <= 32) 4 else 2;
@@ -852,4 +888,18 @@ test "prMinM / prPathM16 / prBucket contracts" {
     try std.testing.expectEqual(PrBucket.m64, prBucket(33));
     try std.testing.expect(@sizeOf(PrArgs) <= Args.max_bytes);
     try std.testing.expect(@sizeOf(PrGroupArgs) <= Args.max_bytes);
+}
+
+test "splitKPr adapts split-K by m bucket for nb=312/52/68" {
+    try std.testing.expectEqual(@as(usize, 4), splitKPr(6656, 312, 1));
+    try std.testing.expectEqual(@as(usize, 4), splitKPr(6656, 312, 4));
+    try std.testing.expectEqual(@as(usize, 2), splitKPr(6656, 312, 8));
+    try std.testing.expectEqual(@as(usize, 2), splitKPr(6656, 312, 16));
+    try std.testing.expectEqual(@as(usize, 2), splitKPr(6656, 312, 32));
+    try std.testing.expectEqual(@as(usize, 1), splitKPr(6656, 312, 64));
+    try std.testing.expectEqual(@as(usize, 4), splitKPr(19968, 52, 16));
+    try std.testing.expectEqual(@as(usize, 2), splitKPr(19968, 52, 64));
+    try std.testing.expectEqual(@as(usize, 3), splitKPr(6656, 68, 16));
+    try std.testing.expectEqual(@as(usize, 2), splitKPr(6656, 68, 64));
+    try std.testing.expectEqual(@as(usize, 1), splitKPr(6656, 1579, 16));
 }

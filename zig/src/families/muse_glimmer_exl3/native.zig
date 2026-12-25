@@ -41,6 +41,47 @@ pub const tp_refusal = "--tp: Muse-Glimmer text-only MVP runs on one HIP GPU; se
 const max_chunk_default: usize = 2048;
 const max_chunk_cap: usize = 8192;
 var max_chunk_cached: ?usize = null;
+extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
+extern "c" fn fwrite(ptr: *const anyopaque, size: usize, nmemb: usize, stream: *anyopaque) usize;
+extern "c" fn fclose(stream: *anyopaque) c_int;
+
+pub fn parseLogitsDumpStep(raw: ?[]const u8) usize {
+    const s = raw orelse return 0;
+    if (std.mem.eql(u8, s, "prefill") or std.mem.eql(u8, s, "0")) return 0;
+    if (std.mem.eql(u8, s, "decode1")) return 1;
+    if (std.mem.eql(u8, s, "verify16")) return 16;
+    const x = std.fmt.parseInt(usize, s, 10) catch return 0;
+    return if (x >= 1 and x <= 32) x else 0;
+}
+
+pub fn formatVerifyPrices(widths: []const usize, ms_all: []const f64, cap: usize, buf: []u8) ![]const u8 {
+    const targets: []const usize = if (cap <= 16)
+        &.{ 1, 2, 4, 8, 12, 16 }
+    else if (cap <= 32)
+        &.{ 1, 2, 4, 8, 12, 16, 24, 32 }
+    else
+        &.{ 1, 4, 8, 16, 24, 32, 48, 64 };
+    var pos: usize = 0;
+    for (targets) |tw| {
+        var found: ?usize = null;
+        for (widths, 0..) |w, wi| {
+            if (w == tw) {
+                found = wi;
+                break;
+            }
+        }
+        if (found) |wi| {
+            const sep: []const u8 = if (pos == 0) "" else " ";
+            const part = try std.fmt.bufPrint(buf[pos..], "{s}{d}:{d:.2}", .{ sep, tw, ms_all[wi] });
+            pos += part.len;
+        }
+    }
+    if (cap > 16) {
+        const tail = try std.fmt.bufPrint(buf[pos..], " (cap={d})", .{cap});
+        pos += tail.len;
+    }
+    return buf[0..pos];
+}
 
 pub fn parseMaxChunk(raw: ?[]const u8) ?usize {
     const s = raw orelse return null;
@@ -73,7 +114,8 @@ pub fn sampleRequested(sample_on: bool, sampling: ?lanes.Sampling) bool {
     const x = sampling orelse return false;
     return x.temperature > 0;
 }
-const verify_tile_rows: usize = 16;
+const verify_tile_rows: usize = 32;
+const batch_tile_rows: usize = 16;
 const default_taps = [_]u32{ 1, 13, 25, 37, 49 };
 const draft_prior = [_]f64{ 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.41, 0.37, 0.33, 0.30, 0.27, 0.24 };
 
@@ -200,6 +242,8 @@ const Engine = struct {
     logits_rows_cap: usize = 1,
     max_batch_rows: usize = 1,
     logits_host: []f32 = &.{},
+    logits_dump_path: ?[]u8 = null,
+    logits_dump_step: usize = 0,
     context: usize,
     device_index: i32 = 0,
     tap_ring: ?taps_mod.TapRing = null,
@@ -238,6 +282,7 @@ const Engine = struct {
         if (e.tok_host) |*hb| hb.free();
         if (e.ids_host) |*hb| hb.free();
         e.tok_buf.free();
+        if (e.logits_dump_path) |p| e.gpa.free(p);
         if (e.logits_host.len > 0) e.gpa.free(e.logits_host);
         if (e.drawer) |*dr| dr.deinit();
         if (e.logits_bf16) |*db| db.free();
@@ -747,7 +792,7 @@ const Engine = struct {
     fn priceBatchRows(e: *Engine, ids: []const u32, pos0: usize) !void {
         var segs: [max_streams]fwd.BatchSeg = undefined;
         const ns = try packEvenSegs(e.slots.cap, ids.len, pos0, e.logits_rows_cap, &segs);
-        var ib: [max_streams * verify_tile_rows]i32 = undefined;
+        var ib: [max_streams * batch_tile_rows]i32 = undefined;
         for (ids, 0..) |tok, i| ib[i] = @intCast(tok);
         try e.ids_buf.upload(0, std.mem.sliceAsBytes(ib[0..ids.len]));
         e.arena.reset();
@@ -785,13 +830,9 @@ const Engine = struct {
         if (e.tap_ring) |*tr| tr.reset();
         for (0..e.slots.cap) |sl| e.slots.items[sl].active_pos = 0;
         e.logits_owner = null;
-        if (e.max_batch_rows >= 64 and nw == 16) {
-            std.log.info("muse_glimmer: verify window ms 1:{d:.2} 4:{d:.2} 8:{d:.2} 16:{d:.2} 24:{d:.2} 32:{d:.2} 48:{d:.2} 64:{d:.2} (cap={d})", .{ ms_all[0], ms_all[2], ms_all[4], ms_all[7], ms_all[9], ms_all[11], ms_all[13], ms_all[15], e.max_batch_rows });
-        } else if (e.max_batch_rows > e.logits_rows_cap) {
-            std.log.info("muse_glimmer: verify window ms 1:{d:.2} 4:{d:.2} 8:{d:.2} 16:{d:.2} {d}:{d:.2} (cap={d})", .{ ms_all[0], ms_all[2], ms_all[4], ms_all[7], widths[nw - 1], ms_all[nw - 1], e.max_batch_rows });
-        } else {
-            std.log.info("muse_glimmer: verify window ms 1:{d:.2} 2:{d:.2} 4:{d:.2} 8:{d:.2} 12:{d:.2} 16:{d:.2}", .{ ms_all[0], ms_all[1], ms_all[3], ms_all[7], ms_all[11], ms_all[15] });
-        }
+        var line_buf: [256]u8 = undefined;
+        const line = try formatVerifyPrices(widths[0..nw], ms_all[0..nw], e.max_batch_rows, &line_buf);
+        std.log.info("muse_glimmer: verify window ms {s}", .{line});
     }
 
     fn stash(e: *Engine, tok: u32) !u64 {
@@ -839,6 +880,72 @@ const Engine = struct {
         return tr.featuresFor(slot, taps, start, count, e.device_index);
     }
 
+    fn dumpPrefillLogits(e: *Engine, slot: usize, prompt: []const u32) !u32 {
+        const path = e.logits_dump_path orelse return error.InvalidLogits;
+        const fp = fopen(@ptrCast(path.ptr), "wb") orelse return error.OpenFailed;
+        defer _ = fclose(fp);
+        const vocab = e.weights.cfg.vocab;
+        const step = e.logits_dump_step;
+        var last_tok: u32 = 0;
+        if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
+        if (step == 0) {
+            const SinkCtx = struct {
+                eng: *Engine,
+                fp: *anyopaque,
+                vocab: usize,
+                last_tok: *u32,
+                fn write(raw_ctx: *anyopaque, take: usize) anyerror!void {
+                    const sc: *@This() = @ptrCast(@alignCast(raw_ctx));
+                    try sc.eng.stream.synchronize();
+                    const host = try sc.eng.ensureLogitsHost(take * sc.vocab);
+                    const bytes = std.mem.sliceAsBytes(host[0 .. take * sc.vocab]);
+                    try sc.eng.logits_buf.download(0, bytes);
+                    if (fwrite(bytes.ptr, 1, bytes.len, sc.fp) != bytes.len) return error.WriteFailed;
+                    sc.last_tok.* = try pickArgmaxF32(host[(take - 1) * sc.vocab .. take * sc.vocab]);
+                }
+            };
+            var sctx: SinkCtx = .{ .eng = e, .fp = fp, .vocab = vocab, .last_tok = &last_tok };
+            var i: usize = 0;
+            while (i < prompt.len) {
+                const end = @min(i + maxChunk(), prompt.len);
+                const n = end - i;
+                var i32_buf: [max_chunk_cap]i32 = undefined;
+                for (prompt[i..end], 0..) |tok, k| i32_buf[k] = @intCast(tok);
+                try e.ids_buf.upload(0, std.mem.sliceAsBytes(i32_buf[0..n]));
+                e.arena.reset();
+                try fwd.forwardOpts(e.makeOps(true), &e.weights, &e.kv, e.ids_buf.base(), i, n, e.logits_buf.base(), false, .{
+                    .emit_logits = false,
+                    .stream_slot = slot,
+                    .logits_dump = .{ .ctx = &sctx, .cap_rows = e.logits_rows_cap, .write = SinkCtx.write },
+                });
+                i = end;
+            }
+        } else {
+            const tile_cap = @min(step, e.logits_rows_cap);
+            var pos: usize = 0;
+            while (pos < prompt.len) {
+                const take = @min(tile_cap, prompt.len - pos);
+                var i32_buf: [verify_tile_rows]i32 = undefined;
+                for (prompt[pos .. pos + take], 0..) |tok, k| i32_buf[k] = @intCast(tok);
+                try e.ids_buf.upload(0, std.mem.sliceAsBytes(i32_buf[0..take]));
+                e.arena.reset();
+                try fwd.forwardOpts(e.makeOps(false), &e.weights, &e.kv, e.ids_buf.base(), pos, take, e.logits_buf.base(), false, .{
+                    .emit_logits = true,
+                    .stream_slot = slot,
+                });
+                try e.stream.synchronize();
+                const host = try e.ensureLogitsHost(take * vocab);
+                const bytes = std.mem.sliceAsBytes(host[0 .. take * vocab]);
+                try e.logits_buf.download(0, bytes);
+                if (fwrite(bytes.ptr, 1, bytes.len, fp) != bytes.len) return error.WriteFailed;
+                last_tok = try pickArgmaxF32(host[(take - 1) * vocab .. take * vocab]);
+                pos += take;
+            }
+        }
+        e.logits_owner = null;
+        return last_tok;
+    }
+
     fn bPrefill(ptr: *anyopaque, s: *Stream) anyerror!void {
         const e = of(ptr);
         const prompt = s.prompt();
@@ -846,6 +953,11 @@ const Engine = struct {
         const slot = try e.slots.acquire(s);
         e.slots.items[slot].active_pos = 0;
         if (e.tap_ring) |*tr| try tr.resetSlot(slot);
+        if (e.logits_dump_path != null) {
+            e.slots.items[slot].last_tok = try e.dumpPrefillLogits(slot, prompt);
+            e.slots.items[slot].active_pos = prompt.len;
+            return;
+        }
         var i: usize = 0;
         while (i < prompt.len) {
             const end = @min(i + maxChunk(), prompt.len);
@@ -877,6 +989,11 @@ const Engine = struct {
         const slot = try e.slots.acquire(s);
         e.slots.items[slot].active_pos = 0;
         try tr.resetSlot(slot);
+        if (e.logits_dump_path != null) {
+            e.slots.items[slot].last_tok = try e.dumpPrefillLogits(slot, prompt);
+            e.slots.items[slot].active_pos = prompt.len;
+            return;
+        }
         var i: usize = 0;
         while (i < prompt.len) {
             const end = @min(i + maxChunk(), prompt.len);
@@ -1002,7 +1119,7 @@ const Engine = struct {
         var segs: [max_streams]fwd.BatchSeg = undefined;
         const packed_rows = try fwd.packBatchSegs(e.slots.cap, e.context, slots[0..windows.len], pos0s[0..windows.len], row_counts[0..windows.len], segs[0..windows.len]);
         std.debug.assert(packed_rows == total_rows);
-        var i32_buf: [max_streams * verify_tile_rows]i32 = undefined;
+        var i32_buf: [max_streams * batch_tile_rows]i32 = undefined;
         for (windows, segs[0..windows.len]) |w, seg| {
             for (0..seg.rows) |r| {
                 i32_buf[seg.row_off + r] = @intCast(if (r == 0) w.pending else w.tokens[r - 1]);
@@ -1020,8 +1137,8 @@ const Engine = struct {
             }
         }
         if (any_sampled) {
-            var reqs: [max_streams * verify_tile_rows]serve.draw.Request = undefined;
-            var flat_out: [max_streams * verify_tile_rows]u32 = undefined;
+            var reqs: [max_streams * batch_tile_rows]serve.draw.Request = undefined;
+            var flat_out: [max_streams * batch_tile_rows]u32 = undefined;
             for (windows, segs[0..windows.len]) |w, seg| {
                 const w_sample = e.samplingOn(w.stream);
                 for (0..seg.rows) |r| {
@@ -1057,7 +1174,7 @@ const Engine = struct {
             const part_i: u64 = if (parts > 1) try e.arena.of(i32, total_rows * parts) else 0;
             try hip.launches.muse_glimmer.argmaxParts(&e.lib, e.logits_buf.base(), part_v, part_i, e.tok_buf.base(), total_rows, vocab, parts, e.stream.handle);
             try e.stream.synchronizeSpin();
-            var out_ids: [max_streams * verify_tile_rows]i32 = undefined;
+            var out_ids: [max_streams * batch_tile_rows]i32 = undefined;
             try e.tok_buf.download(0, std.mem.sliceAsBytes(out_ids[0..total_rows]));
             if (e.target_graph) |*tg| tg.afterRead();
             for (segs[0..windows.len], 0..) |seg, wi| {
@@ -1292,7 +1409,14 @@ pub fn open(
         tap_ring = try taps_mod.TapRing.init(&driver, &default_taps, cfg.layers, cfg.hidden, taps_mod.default_ring_rows, n_streams);
     }
 
-    const logits_rows_cap: usize = if (draft_cfg != null) verify_tile_rows else 1;
+    const tree_req = parseTreeOn(sys.getenv("TF_EXL3_TREE"));
+    const tree_on = tree_req and kv_fmt == .bf16 and draft_cfg != null and n_streams == 1;
+    const tree_cap: usize = if (tree_on) blk: {
+        const raw = sys.getenv("TF_DRAFT_NODES") orelse break :blk 15;
+        const parsed = std.fmt.parseInt(usize, raw, 10) catch break :blk 15;
+        break :blk if (parsed == 0) 0 else @min(parsed, tree_mod.max_rows - 1);
+    } else 0;
+    const logits_rows_cap: usize = if (draft_cfg != null) (if (tree_on and tree_cap >= 16) tree_cap + 1 else batch_tile_rows) else 1;
     const max_batch_rows: usize = n_streams * logits_rows_cap;
     var counter = hip.Arena.counting();
     const count_ops: hip.ops.Ops = .{ .l = &lib, .bf16 = true, .stream = @ptrFromInt(0x1), .arena = &counter, .prefill = true, .window = false };
@@ -1323,15 +1447,25 @@ pub fn open(
     errdefer if (!owned_by_e) if (pos_host) |*hb| hb.free();
     var pos_buf: ?hip.DeviceBuffer = if (use_graphs) try hip.DeviceBuffer.alloc(&driver, 4) else null;
     errdefer if (!owned_by_e) if (pos_buf) |*db| db.free();
-    const tree_req = parseTreeOn(sys.getenv("TF_EXL3_TREE"));
-    const tree_on = tree_req and kv_fmt == .bf16 and draft_cfg != null;
     if (tree_req and kv_fmt != .bf16) std.log.warn("muse_glimmer EXL3: TF_EXL3_TREE=1 ignored with i8_wht KV (bf16 KV required)", .{});
-    if (tree_on) std.log.info("muse_glimmer EXL3: 15-node DFlash2 tree verify enabled", .{});
+    if (tree_req and n_streams > 1) std.log.info("muse_glimmer EXL3: TF_EXL3_TREE=1 disabled for parallel={d} (using batched multi-stream verify)", .{n_streams});
+    if (tree_on and tree_cap > 0) std.log.info("muse_glimmer EXL3: {d}-node DFlash2 tree verify enabled (logits_rows_cap={d})", .{ tree_cap, logits_rows_cap });
     const tree_buf_bytes = tree_mod.max_rows * tree_mod.stride * 4;
     var tree_host: ?hip.HostBuffer = if (tree_on) try hip.HostBuffer.alloc(&driver, tree_buf_bytes) else null;
     errdefer if (!owned_by_e) if (tree_host) |*hb| hb.free();
     var tree_buf: ?hip.DeviceBuffer = if (tree_on) try hip.DeviceBuffer.alloc(&driver, tree_buf_bytes) else null;
     errdefer if (!owned_by_e) if (tree_buf) |*db| db.free();
+    const dump_path_raw = sys.getenv("TF_MG_LOGITS_DUMP");
+    const dump_path: ?[]u8 = if (dump_path_raw) |p| blk: {
+        if (p.len == 0) break :blk null;
+        const b = try gpa.alloc(u8, p.len + 1);
+        @memcpy(b[0..p.len], p);
+        b[p.len] = 0;
+        break :blk b;
+    } else null;
+    errdefer if (!owned_by_e) if (dump_path) |p| gpa.free(p);
+    const dump_step: usize = parseLogitsDumpStep(sys.getenv("TF_MG_LOGITS_STEP"));
+    if (dump_path) |p| std.log.info("muse_glimmer EXL3: logits dump enabled path={s} step={d}", .{ p[0 .. p.len - 1], dump_step });
     var target_graph: ?target_graph_mod.TargetGraph = if (use_graphs) try target_graph_mod.TargetGraph.init(gpa, &driver) else null;
     errdefer if (!owned_by_e) if (target_graph) |*tg| tg.deinit();
 
@@ -1360,6 +1494,8 @@ pub fn open(
         .tree_buf = tree_buf,
         .logits_rows_cap = logits_rows_cap,
         .max_batch_rows = max_batch_rows,
+        .logits_dump_path = dump_path,
+        .logits_dump_step = dump_step,
         .context = ctx_len,
         .device_index = dev.index,
         .tap_ring = tap_ring,
@@ -1404,7 +1540,7 @@ pub fn open(
             .taps = &e.draft_taps,
             .graphs = dev.policy.graphsOn(),
             .prior = &draft_prior,
-            .tree_nodes = if (tree_on) tree_mod.max_rows - 1 else 0,
+            .tree_nodes = if (tree_on) tree_cap else 0,
             .full_block = true,
         };
         const d = try serve.draft.Draft.init(gpa, io, target, ddir, n_streams);
@@ -1447,7 +1583,7 @@ pub fn open(
 
 /// Greedy argmax over a finite f32 logit row (first largest; non-finite is an error).
 pub fn priceWidths(logits_rows_cap: usize, max_batch_rows: usize, out: *[16]usize) usize {
-    if (max_batch_rows <= logits_rows_cap) {
+    if (max_batch_rows <= logits_rows_cap and logits_rows_cap <= out.len) {
         const n = @min(logits_rows_cap, out.len);
         for (0..n) |i| out[i] = i + 1;
         return n;
@@ -1577,7 +1713,7 @@ test "StreamSlots enforces capacity, isolates per-stream state, and preserves c=
 }
 
 test "drafterBitsFromOpen preserves serve.Options.drafter_bits=0 and logs bf16 mode" {
-    const bf16_opts: serve.Options = .{ .window = 8192, .streams = 1, .drafter = "d", .drafter_bits = 0 };
+    const bf16_opts = .{ .window = @as(usize, 8192), .streams = @as(usize, 1), .drafter = "d", .drafter_bits = @as(u8, 0) };
     const q4_opts: serve.Options = .{ .window = 8192, .streams = 1, .drafter = "d" };
     try std.testing.expectEqual(@as(u8, 0), drafterBitsFromOpen(bf16_opts));
     try std.testing.expectEqual(@as(u8, 4), drafterBitsFromOpen(q4_opts));
@@ -1632,4 +1768,43 @@ test "tree_mod and parseTreeOn contracts" {
     try std.testing.expect(!parseTreeOn("0"));
     try std.testing.expect(parseTreeOn("1"));
     try std.testing.expect(parseTreeOn("on"));
+}
+
+test "formatVerifyPrices maps actual widths without uninitialized 16:0.00" {
+    var buf: [256]u8 = undefined;
+    var w16: [16]usize = undefined;
+    const n16 = priceWidths(16, 16, &w16);
+    var m16: [16]f64 = @splat(0);
+    for (0..n16) |i| m16[i] = 29.0 + @as(f64, @floatFromInt(i));
+    const out16 = try formatVerifyPrices(w16[0..n16], m16[0..n16], 16, &buf);
+    try std.testing.expectEqualStrings("1:29.00 2:30.00 4:32.00 8:36.00 12:40.00 16:44.00", out16);
+
+    var w32: [16]usize = undefined;
+    const n32 = priceWidths(32, 32, &w32);
+    try std.testing.expectEqual(@as(usize, 12), n32);
+    var m32: [16]f64 = @splat(0);
+    for (0..n32) |i| m32[i] = 20.0 + @as(f64, @floatFromInt(w32[i]));
+    const out32 = try formatVerifyPrices(w32[0..n32], m32[0..n32], 32, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, out32, "16:0.00") == null);
+    try std.testing.expectEqualStrings("1:21.00 2:22.00 4:24.00 8:28.00 12:32.00 16:36.00 24:44.00 32:52.00 (cap=32)", out32);
+
+    var w64: [16]usize = undefined;
+    const n64 = priceWidths(16, 64, &w64);
+    var m64: [16]f64 = @splat(0);
+    for (0..n64) |i| m64[i] = 10.0 + @as(f64, @floatFromInt(w64[i]));
+    const out64 = try formatVerifyPrices(w64[0..n64], m64[0..n64], 64, &buf);
+    try std.testing.expectEqualStrings("1:11.00 4:14.00 8:18.00 16:26.00 24:34.00 32:42.00 48:58.00 64:74.00 (cap=64)", out64);
+}
+
+test "parseLogitsDumpStep parses prefill/verify16/decode1 and numeric steps" {
+    try std.testing.expectEqual(@as(usize, 0), parseLogitsDumpStep(null));
+    try std.testing.expectEqual(@as(usize, 0), parseLogitsDumpStep("0"));
+    try std.testing.expectEqual(@as(usize, 0), parseLogitsDumpStep("prefill"));
+    try std.testing.expectEqual(@as(usize, 1), parseLogitsDumpStep("1"));
+    try std.testing.expectEqual(@as(usize, 1), parseLogitsDumpStep("decode1"));
+    try std.testing.expectEqual(@as(usize, 16), parseLogitsDumpStep("16"));
+    try std.testing.expectEqual(@as(usize, 16), parseLogitsDumpStep("verify16"));
+    try std.testing.expectEqual(@as(usize, 32), parseLogitsDumpStep("32"));
+    try std.testing.expectEqual(@as(usize, 0), parseLogitsDumpStep("99"));
+    try std.testing.expectEqual(@as(usize, 0), parseLogitsDumpStep("bogus"));
 }

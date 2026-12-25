@@ -1105,7 +1105,7 @@ extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12_split(
     const int r_last = (r_base + kBR - 1 < rows) ? (r_base + kBR - 1) : (rows - 1);
     const int blk_min_pos = (tree != nullptr) ? pos0 : (pos0 + r_base);
     const int blk_k_start = (window > 0 && blk_min_pos > window) ? (blk_min_pos - window) : 0;
-    const int blk_k_end = (tree != nullptr) ? (pos0 + rows) : (pos0 + r_last + 1);
+    const int blk_k_end = (tree != nullptr) ? (pos0 + (rows < 16 ? rows : 16)) : (pos0 + r_last + 1);
 
     const int first_tile = blk_k_start >> 4;
     const int sp_rem = (sp - (first_tile % num_splits) + num_splits) % num_splits;
@@ -1144,19 +1144,19 @@ extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12_split(
 
     __shared__ uint16_t k_smem[kBK][kDim];
     __shared__ uint16_t vt_smem[kDim][24];
-    __shared__ uint16_t k_tree[16][kDim];
-    __shared__ uint16_t v_tree[16][kDim];
+    __shared__ uint16_t k_tree[32][kDim];
+    __shared__ uint16_t v_tree[32][kDim];
 
     const int row_t = tid >> 4;
     const int col_t = (tid & 15) * 8;
     if (tree != nullptr) {
-        if (row_t < rows) {
+        for (int rr = row_t; rr < rows; rr += 16) {
             const bool in_stage = (ks_base != nullptr);
             const long long off_kv = in_stage
-                ? (static_cast<long long>(row_t) * kDim + col_t)
-                : (static_cast<long long>(ring_slot(pos0 + row_t, total_slots, window, pow2, slot_mask)) * kDim + col_t);
-            *reinterpret_cast<uint4*>(&k_tree[row_t][col_t]) = *reinterpret_cast<const uint4*>((in_stage ? ks_base : k_base) + off_kv);
-            *reinterpret_cast<uint4*>(&v_tree[row_t][col_t]) = *reinterpret_cast<const uint4*>((in_stage ? vs_base : v_base) + off_kv);
+                ? (static_cast<long long>(rr) * kDim + col_t)
+                : (static_cast<long long>(ring_slot(pos0 + rr, total_slots, window, pow2, slot_mask)) * kDim + col_t);
+            *reinterpret_cast<uint4*>(&k_tree[rr][col_t]) = *reinterpret_cast<const uint4*>((in_stage ? ks_base : k_base) + off_kv);
+            *reinterpret_cast<uint4*>(&v_tree[rr][col_t]) = *reinterpret_cast<const uint4*>((in_stage ? vs_base : v_base) + off_kv);
         }
         __syncthreads();
     }

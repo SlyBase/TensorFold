@@ -287,10 +287,9 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
     const int m = lane & 15;
     const int h = lane >> 4;
     const int split = static_cast<int>(blockIdx.y);
-    const int kslice = K / SK;
-    const int k0 = split * kslice;
-    const int kb_start = k0 >> 7;
-    const int n_kb = kslice >> 7;
+    const int total_kb = K >> 7;
+    const int kb_start = (total_kb * split) / SK;
+    const int n_kb = ((total_kb * (split + 1)) / SK) - kb_start;
     const int total_steps = n_kb * 8;
     const int n_vec = M << 3;
 

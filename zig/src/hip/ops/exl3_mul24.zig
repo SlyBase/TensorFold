@@ -143,8 +143,9 @@ pub fn project(o: Ops, x: Tensor, proj: Projection, h: Matrix, m: usize, f32_out
         }
     } else {
         const nb = n / 128;
-        const sk = if (o.l.exl3.flags != 0) m24.splitK(k, nb) else 1;
         const use_i8 = o.dense_int8 and o.l.exl3_adapter.denseInt8() and nb <= launch.Fns.flags_cap;
+        const use_pr_sk = use_i8 and (m > 16 or m24.prPathM16(m));
+        const sk = if (o.l.exl3.flags != 0) (if (use_pr_sk) m24.splitKPr(k, nb, m) else m24.splitK(k, nb)) else 1;
         if (use_i8 and (m > 16 or m24.prPathM16(m))) {
             var r0: usize = 0;
             while (r0 < m) : (r0 += 64) {
@@ -506,7 +507,8 @@ pub fn projectGroup(o: Ops, x: Tensor, ps: []const Projection, m: usize, outs: [
     }
     if (total_nb == 0 or total_nb > launch.Fns.flags_cap) return false;
     const use_i8 = o.dense_int8 and o.l.exl3_adapter.denseInt8() and uniform_k2;
-    const sk = if (o.l.exl3.flags != 0) m24.splitK(k, total_nb) else 1;
+    const use_pr_sk = use_i8 and (m > 16 or m24.prPathM16(m));
+    const sk = if (o.l.exl3.flags != 0) (if (use_pr_sk) m24.splitKPr(k, total_nb, m) else m24.splitK(k, total_nb)) else 1;
     var base_mats: [m24.max_group]m24.GroupMat = @splat(.{});
     var nb_off: usize = 0;
     for (ps, 0..) |pr, idx| {
@@ -851,7 +853,7 @@ pub fn projectMulSigmoid(o: Ops, att_f32: u64, gate: Tensor, proj: Projection, h
     const n: usize = proj.n;
     const nb = n / 128;
     if (nb > launch.Fns.flags_cap) return null;
-    const sk = if (o.l.exl3.flags != 0) m24.splitK(k, nb) else 1;
+    const sk = if (o.l.exl3.flags != 0) m24.splitKPr(k, nb, m) else 1;
     const out: Tensor = .{ .ptr = try o.arena.take(m * n * 2), .kind = .bf16 };
     const mark = o.arena.mark();
     defer o.arena.release(mark);
@@ -901,7 +903,7 @@ pub fn projectSwiglu(o: Ops, gate: Tensor, up: Tensor, proj: Projection, h: Matr
     const n: usize = proj.n;
     const nb = n / 128;
     if (nb > launch.Fns.flags_cap) return null;
-    const sk = if (o.l.exl3.flags != 0) m24.splitK(k, nb) else 1;
+    const sk = if (o.l.exl3.flags != 0) m24.splitKPr(k, nb, m) else 1;
     const out: Tensor = .{ .ptr = try o.arena.take(m * n * 2), .kind = .bf16 };
     const mark = o.arena.mark();
     defer o.arena.release(mark);

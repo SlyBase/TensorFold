@@ -209,8 +209,8 @@ test "TapRing per-stream slot bounds, offsets, and isolated state for c=1..16" {
     try tr.resetSlot(0);
     try std.testing.expectEqual(@as(usize, 0), tr.written[0]);
     try std.testing.expectEqual(@as(usize, 516), tr.written[3]);
-    try std.testing.expectError(error.InvalidStreamSlot, tr.noteWrite(4, 0, 1));
-    try std.testing.expectError(error.InvalidStreamSlot, tr.resetSlot(4));
+    try std.testing.expectError(error.InvalidStreamSlot, tr.noteWrite(16, 0, 1));
+    try std.testing.expectError(error.InvalidStreamSlot, tr.resetSlot(16));
     tr.reset();
     try std.testing.expectEqual(@as(usize, 0), tr.written[3]);
 }

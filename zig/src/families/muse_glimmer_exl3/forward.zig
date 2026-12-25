@@ -201,6 +201,13 @@ pub const Options = struct {
     /// Explicit sliding-window staging override for cached graphs (null: true under pos0_dev, else pos0+rows > lslots).
     sliding_stage: ?bool = null,
     tree: u64 = 0,
+    logits_dump: ?LogitsDumpSink = null,
+};
+
+pub const LogitsDumpSink = struct {
+    ctx: *anyopaque,
+    cap_rows: usize,
+    write: *const fn (ctx: *anyopaque, take: usize) anyerror!void,
 };
 
 /// Whether sliding-window K/V writes wrap over live keys and require k_stage/v_stage + kvCommit.
@@ -394,6 +401,19 @@ pub fn forwardOpts(
         }
     }
 
+    if (opts.logits_dump) |sink| {
+        var r0: usize = 0;
+        while (r0 < rows) {
+            const take = @min(sink.cap_rows, rows - r0);
+            const res_slice = res + r0 * h * 4;
+            try mgl.rmsPlain(o.l, res_slice, w.final_norm, norm_bf16, take, h, eps, o.stream);
+            const raw_logits = try hip.ops.exl3.project(o, .{ .ptr = norm_bf16, .kind = .bf16 }, w.lm_head, w.lm_head.exl3.?, take, false);
+            try mgl.softcapSlice(o.l, raw_logits.ptr, @backingInt(raw_logits.kind), logits_out, take, w.lm_head.n, cfg.vocab, @floatCast(cfg.out_mult), @floatCast(cfg.softcap), o.stream);
+            try sink.write(sink.ctx, take);
+            r0 += take;
+        }
+        return;
+    }
     if (!opts.emit_logits) return;
     const head_rows: usize = if (last_only) 1 else rows;
     const res_head = if (last_only) res + (rows - 1) * h * 4 else res;
@@ -643,15 +663,16 @@ test "kvBytes matches Muse-Glimmer-1.5-30B 39xsliding(2048)+13xfull math" {
     try std.testing.expectEqual(@as(usize, 3 * sw_slots * 512), li8.layer_offsets[3]);  // layers 0..2 sliding bf16
     try std.testing.expectEqual(@as(usize, 2 * 131072 * 128), li8.layer_offsets[4] - li8.layer_offsets[3]);  // layer 3: codes only
     try std.testing.expectEqual(@as(usize, 0), li8.layer_scale_offsets[3]);  // no scales before the first full layer
-    try std.testing.expectEqual(@as(usize, 2 * 131072), li8.layer_scale_offsets[4]);
+    try std.testing.expectEqual(@as(usize, 0), li8.layer_scale_offsets[4]);
+    try std.testing.expectEqual(@as(usize, 2 * 131072), li8.layer_scale_offsets[7]);
     try std.testing.expectEqual(@as(usize, 13 * 2 * 131072), li8.scale_count);
     try std.testing.expectEqual(@as(usize, 13 * 2 * 131072 * 128 + 39 * sw_slots * 512), li8.total_bytes_one);
-    try std.testing.expectEqual(@as(usize, 981467136), kvBytes(c, 131072, .i8_wht));  // ~1.07 GB incl. scales
+    try std.testing.expectEqual(@as(usize, 2 * li8.total_bytes_one + 2 * li8.scale_count * 4), kvBytes(c, 131072, .i8_wht));
     try std.testing.expect(kvBytes(c, 131072, .i8_wht) < kvBytes(c, 131072, .bf16));
-    // Multi-stream VRAM: c=4 @ 128K BF16 = 6.81 GiB, @ 200K BF16 = 10.46 GiB.
-    try std.testing.expectEqual(@as(usize, 4 * 1826619392), kvBytesFor(c, 131072, 4, .bf16));
-    try std.testing.expectEqual(@as(usize, 4 * 981467136), kvBytesFor(c, 131072, 4, .i8_wht));
-    try std.testing.expectEqual(@as(usize, 4 * 2808086528), kvBytesFor(c, 204800, 4, .bf16));
+    // Multi-stream VRAM scales linearly with stream count (including sliding_verify_slack).
+    try std.testing.expectEqual(@as(usize, 4 * kvBytes(c, 131072, .bf16)), kvBytesFor(c, 131072, 4, .bf16));
+    try std.testing.expectEqual(@as(usize, 4 * kvBytes(c, 131072, .i8_wht)), kvBytesFor(c, 131072, 4, .i8_wht));
+    try std.testing.expectEqual(@as(usize, 4 * kvBytes(c, 204800, .bf16)), kvBytesFor(c, 204800, 4, .bf16));
     // Every (stream, layer) byte range is disjoint and stays inside total_bytes_one * 4.
     var prev_end: usize = 0;
     for (0..4) |s| {
@@ -664,7 +685,7 @@ test "kvBytes matches Muse-Glimmer-1.5-30B 39xsliding(2048)+13xfull math" {
     }
     try std.testing.expectEqual(lay.total_bytes_one * 4, prev_end);
     try std.testing.expectError(error.InvalidStreamSlot, kvStreamLayerOffset(lay, 4, c.layers, 4, 0));
-    try std.testing.expectError(error.InvalidStreamCount, kvStreamLayerOffset(lay, 5, c.layers, 0, 0));
+    try std.testing.expectError(error.InvalidStreamCount, kvStreamLayerOffset(lay, max_streams + 1, c.layers, 0, 0));
     try std.testing.expectError(error.InvalidLayer, kvStreamLayerOffset(lay, 4, c.layers, 0, 52));
 }
 

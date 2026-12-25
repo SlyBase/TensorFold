@@ -20,7 +20,7 @@ pub const row_buckets = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
 
 /// Whether `rows` hits one of Muse-Glimmer's cached target HIP graph row counts (exact 1..16).
 pub fn isGraphRowBucket(rows: usize) bool {
-    return rows >= 1 and rows <= 16;
+    return rows >= 1 and rows <= 32;
 }
 
 /// Sliding-window KV wrap with rows > 1 triggers dynamic k_stage/v_stage + kvCommit: fall back eager.
@@ -262,7 +262,8 @@ const Mock = struct {
 
 test "TargetGraph admits Muse exact rows 1..16 and checks dynamic sliding stage helper" {
     for (row_buckets) |r| try std.testing.expect(isGraphRowBucket(r));
-    for ([_]usize{ 0, 17, 32 }) |r| try std.testing.expect(!isGraphRowBucket(r));
+    for ([_]usize{ 17, 24, 32 }) |r| try std.testing.expect(isGraphRowBucket(r));
+    for ([_]usize{ 0, 33, 64 }) |r| try std.testing.expect(!isGraphRowBucket(r));
     try std.testing.expect(!hasDynamicStage(0, 16, 4096, 2048));
     try std.testing.expect(!hasDynamicStage(2047, 1, 4096, 2048));
     try std.testing.expect(!hasDynamicStage(2047, 16, 2032, 2048));
