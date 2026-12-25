@@ -211,6 +211,42 @@ pub const Packer = struct {
     }
 };
 
+/// Permutes a host-quantized 4-bit g64 matrix into the WMMA12 record layout in place.
+fn packW12InPlace(gpa: std.mem.Allocator, q: *Quantized) !void {
+    const nt_n = q.n / 16;
+    const groups = q.k / 64;
+    const pw = try gpa.alloc(u32, q.words.len);
+    errdefer gpa.free(pw);
+    const ps = try gpa.alloc(u16, q.scales.len);
+    errdefer gpa.free(ps);
+    const pb = try gpa.alloc(u16, q.biases.len);
+    errdefer gpa.free(pb);
+    for (0..nt_n) |nt| {
+        for (0..groups) |g| {
+            for (0..2) |rh| {
+                for (0..16) |cl| {
+                    const lane = rh * 16 + cl;
+                    const src = (nt * 16 + cl) * (q.k / 8) + g * 8 + rh * 4;
+                    const dst = ((nt * groups + g) * 32 + lane) * 4;
+                    @memcpy(pw[dst..][0..4], q.words[src..][0..4]);
+                }
+            }
+            for (0..16) |cl| {
+                const src = (nt * 16 + cl) * groups + g;
+                const dst = (nt * groups + g) * 16 + cl;
+                ps[dst] = q.scales[src];
+                pb[dst] = q.biases[src];
+            }
+        }
+    }
+    gpa.free(q.words);
+    gpa.free(q.scales);
+    gpa.free(q.biases);
+    q.words = pw;
+    q.scales = ps;
+    q.biases = pb;
+}
+
 const Loader = struct {
     gpa: std.mem.Allocator,
     up: hip.Upload,
@@ -219,6 +255,7 @@ const Loader = struct {
     packer: ?Packer = null,
     /// BF16 matrices go to rocBLAS (the target's handle) rather than the dot2 dense tile.
     blas: bool = false,
+    pack_w12: bool = false,
 
     /// An (n, k) projection: quantized to MLX affine-4 from BF16, or a ModelOpt checkpoint's own NVFP4 or BF16.
     fn linear(l: Loader, name: []const u8, n: usize, k: usize) !Projection {
@@ -226,7 +263,11 @@ const Loader = struct {
         const t = try l.ck.expect(name, .bf16, &.{ n, k });
         var q = try quantize(l.gpa, std.mem.bytesAsSlice(u16, t.bytes), n, k);
         defer q.deinit(l.gpa);
-        return hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .mlx = q.host() }), false);
+        const do_pack = l.pack_w12 and n % 16 == 0 and k % 64 == 0;
+        if (do_pack) try packW12InPlace(l.gpa, &q);
+        var view = try hip.quant.view(try hip.quant.upload(l.up.uploader(), .{ .mlx = q.host() }), false);
+        if (do_pack) view.handle.?.mlx.packed_w12 = true;
+        return view;
     }
 
     /// A ModelOpt projection as stored: NVFP4 where `name`'s group scales sit beside it, else its BF16 rows.
@@ -277,11 +318,15 @@ const Loader = struct {
 
 /// The drafter checkpoint in `dir` (model.safetensors) on the device `d`, shaped as `s`.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape, packer: ?Packer, blas: bool) !Weights {
+    return loadWith(gpa, io, d, dir, s, packer, blas, false);
+}
+
+pub fn loadWith(gpa: std.mem.Allocator, io: std.Io, d: *const hip.Runtime, dir: []const u8, s: Shape, packer: ?Packer, blas: bool, pack_w12: bool) !Weights {
     var ck = try Checkpoint.openModel(gpa, io, dir);
     defer ck.close();
     var w: Weights = .{ .gpa = gpa };
     errdefer w.deinit();
-    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .stored = stored(&ck), .packer = packer, .blas = blas };
+    const l: Loader = .{ .gpa = gpa, .up = .{ .r = d, .buffers = &w.buffers, .gpa = gpa }, .ck = &ck, .stored = stored(&ck), .packer = packer, .blas = blas, .pack_w12 = pack_w12 };
     w.fc = try l.linear("fc.weight", s.hidden, s.taps * s.hidden);
     w.hidden_norm = try l.vector("hidden_norm.weight", &.{s.hidden});
     w.final_norm = try l.vector("norm.weight", &.{s.hidden});

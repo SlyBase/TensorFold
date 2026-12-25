@@ -1042,6 +1042,8 @@ pub fn open(
         };
         const d = try serve.draft.Draft.init(gpa, io, target, ddir, n_streams);
         e.draft = d;
+        try d.reserve(n_streams);
+        try d.timeHolds();
         e.draft_active = true;
         try e.priceVerifyWindows(io, d);
         e.draft_active = false;

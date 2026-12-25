@@ -49,11 +49,14 @@ pub const Ops = struct {
     route_tap: ?RouteTap = null,
     /// false keeps this mixer's dense EXL3 projections FP16 under exl3_int8=on (QSA layers).
     dense_int8: bool = true,
+    /// Drafter forward/absorb rows: admits WMMA12 from m=1..64.
+    draft: bool = false,
 
     pub const project = products.project;
     pub const projectSilu = products.projectSilu;
     pub const projectGroup = products.projectGroup;
     pub const projectSwiglu = products.projectSwiglu;
+    pub const projectPairSilu = products.projectPairSilu;
     pub const projectRoutedAct = products.projectRoutedAct;
     pub const projectRouted = products.projectRouted;
     pub const projectRelu2 = products.projectRelu2;

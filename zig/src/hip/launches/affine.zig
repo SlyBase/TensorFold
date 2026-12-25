@@ -138,6 +138,8 @@ pub const Kernels = struct {
     item: @import("matrix_item.zig").Functions,
     /// gfx12 only: the matrix tile on blocks of 64 and 32 rows.
     rows12: @import("matrix_rows.zig").Functions,
+    /// gfx12 only: the WMMA tile of 16 to 64 rows outside a lane round (null elsewhere and with matrix cores off).
+    wmma12: ?@import("affine_wmma12.zig").Functions,
     kp: [bit_widths.len][kp_tiles.len]Function,
     span: [2]Function,
     fold: Function,
@@ -148,6 +150,11 @@ pub const Kernels = struct {
     reg: Registry,
 
     /// `tiles` holds dot2_tiles.hip's kernels, `dot2` dot2.hip's; bf16 on the WMMA build, fp16 on RDNA2.
+    /// Whether gfx12 WMMA12 drafter/tile kernels load for caps and choices (on under default matrix=auto on gfx12).
+    pub fn wmma12Enabled(caps: Caps, choices: Choices) bool {
+        return caps.act == .bf16 and caps.matrix == .wmma12 and choices.matrix != .off;
+    }
+
     pub fn load(tiles_obj: Module, dot2_obj: Module, caps: Caps, choices: Choices) Error!Kernels {
         var k: Kernels = undefined;
         const wmma = caps.act == .bf16;
@@ -156,6 +163,7 @@ pub const Kernels = struct {
         // gfx12's tiles sum a group in another order than dot2, so a prompt's bytes change: only when asked
         k.matrix = wmma and (caps.matrix == .wmma11 or (caps.matrix == .wmma12 and choices.gfx12));
         k.matrix_item = wmma and caps.matrix == .wmma11;
+        k.wmma12 = if (wmma12Enabled(caps, choices)) try @import("affine_wmma12.zig").Functions.load(tiles_obj) else null;
         k.wmma_pair = @splat(null);
         k.mode = choices.matrix;
         k.tile = if (choices.gemm) .gemm else .block;
@@ -590,6 +598,16 @@ test "the lane groups of a row tile" {
     try std.testing.expectEqual(@as(c_int, 0), Kernels.rowLanes(3));
     try std.testing.expectEqual(@as(c_int, 4), Kernels.rowLanes(4));
     try std.testing.expectEqual(@as(c_int, 32), Kernels.rowLanes(64));
+}
+
+test "wmma12 enables on gfx12 under default matrix=auto and disables under matrix=off" {
+    const gfx12 = Caps.of("gfx1201").?;
+    const gfx11 = Caps.of("gfx1100").?;
+    const gfx10 = Caps.of("gfx1030").?;
+    try std.testing.expect(Kernels.wmma12Enabled(gfx12, .{}));
+    try std.testing.expect(!Kernels.wmma12Enabled(gfx12, .{ .matrix = .off }));
+    try std.testing.expect(!Kernels.wmma12Enabled(gfx11, .{}));
+    try std.testing.expect(!Kernels.wmma12Enabled(gfx10, .{}));
 }
 
 test {

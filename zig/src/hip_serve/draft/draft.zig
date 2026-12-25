@@ -38,7 +38,7 @@ pub const Target = struct {
     full_block: bool = false,
 
     pub fn ops(t: Target, arena: *hip.Arena) hip.ops.Ops {
-        return .{ .l = t.lib, .bf16 = t.act == .bf16, .stream = t.stream.handle, .arena = arena, .blas = t.blas };
+        return .{ .l = t.lib, .bf16 = t.act == .bf16, .stream = t.stream.handle, .arena = arena, .blas = t.blas, .draft = true };
     }
 
     pub fn from(src: anytype) Target {
@@ -153,7 +153,10 @@ pub const Draft = struct {
             .shortlist_on = shortlist.headSlices(t.head) != null and c.topk <= 64,
             .graphs = frame.Graphs.init(gpa),
         };
-        d.w = try weights.load(gpa, io, t.driver, dir, weights.Shape.of(c), weights.Packer.of(t.lib, t.stream), t.blas != null);
+        var probe_arena = hip.Arena.counting();
+        const probe_ops = t.ops(&probe_arena);
+        const pack_w12 = t.act == .bf16 and streams * c.block <= 64 and !probe_ops.window and !probe_ops.prefill and probe_ops.fused() and probe_ops.l.affine.wmma12 != null;
+        d.w = try weights.loadWith(gpa, io, t.driver, dir, weights.Shape.of(c), weights.Packer.of(t.lib, t.stream), t.blas != null, pack_w12);
         errdefer d.w.deinit();
         const drafts = streams * (c.block - 1);
         d.logits = try gpa.alloc(f32, drafts * c.topk);

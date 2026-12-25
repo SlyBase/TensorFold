@@ -66,7 +66,7 @@ fn renderStartsOut(srv: *Server, cx: *Cx, messages: Value, tools: []const Value,
         error.OutOfMemory => return error.OutOfMemory,
         error.Template => return cx.fail(.request, "{s}", .{problem}),
     };
-    return finishThinkingClose(srv, cx, rendered.ids, rendered.closed, thinking, generation, require_off);
+    return finishThinkingClose(srv, cx, rendered.ids, rendered.closed, thinking, generation, require_off, tools.len > 0);
 }
 
 /// Renders real `messages`, reusing `prefix_ids` across a proven tokenizer barrier when `prefix_rend` matches.
@@ -92,12 +92,33 @@ pub fn renderIdsWithPrefix(srv: *Server, cx: *Cx, messages: Value, tools: []cons
         error.Template => return cx.fail(.request, "{s}", .{problem}),
     });
     if (reused) |r| r.* = fast != null;
-    return finishThinkingClose(srv, cx, ids, templateClosed(rend, srv.markers.close), thinking, generation, false);
+    return finishThinkingClose(srv, cx, ids, templateClosed(rend, srv.markers.close), thinking, generation, false, tools.len > 0);
 }
 
-fn finishThinkingClose(srv: *Server, cx: *Cx, base_ids: []u32, base_closed: bool, thinking: bool, generation: bool, require_off: bool) errors.Refused![]const u32 {
+fn finishThinkingClose(srv: *Server, cx: *Cx, base_ids: []u32, base_closed: bool, thinking: bool, generation: bool, require_off: bool, tools_offered: bool) errors.Refused![]const u32 {
     var ids = base_ids;
     var closed = base_closed;
+    if (!thinking and generation and srv.recipients and !tools_offered and ids.len > 0) {
+        if (srv.text.tokenId("<|start|>")) |start_id| if (srv.text.tokenId("<|message|>")) |msg_id| {
+            if (std.mem.lastIndexOfScalar(u32, ids, start_id)) |at| {
+                const lead = try srv.text.decode(cx.a, ids[at + 1 ..]);
+                if (std.mem.indexOf(u8, lead, "<|message|>") == null and
+                    std.mem.indexOf(u8, lead, "<|eom|>") == null and
+                    std.mem.indexOf(u8, lead, "<|eot|>") == null and
+                    std.mem.indexOf(u8, lead, "to=") == null)
+                {
+                    const to_user = srv.text.encode(cx.a, " to=user", false) catch |e| switch (e) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.Template => &[_]u32{},
+                    };
+                    if (to_user.len > 0) {
+                        ids = try std.mem.concat(cx.a, u32, &.{ ids, to_user, &.{msg_id} });
+                        closed = true;
+                    }
+                }
+            }
+        };
+    }
     // MiniMax-M3 thinks adaptively: with thinking off, its reply begins after the `</mm:think>` the prompt ends with
     if (!thinking and generation and std.mem.eql(u8, srv.markers.close, @import("reply_text.zig").mm_markers.close)) {
         if (srv.text.tokenId(srv.markers.close)) |close| return try std.mem.concat(cx.a, u32, &.{ ids, &.{close} });
@@ -472,7 +493,7 @@ pub fn rewindLenWithPrefix(srv: *Server, cx: *Cx, messages: Value, real_count: u
         return cached_rewind;
     }
     const raw = rend.encode(srv.text, cx.a, &problem) catch return 0;
-    const probe = finishThinkingClose(srv, &scratch, raw, templateClosed(rend, srv.markers.close), thinking, true, false) catch return 0;
+    const probe = finishThinkingClose(srv, &scratch, raw, templateClosed(rend, srv.markers.close), thinking, true, false, false) catch return 0;
     const i = std.mem.indexOfDiff(u32, prompt, probe) orelse return 0;
     return if (i < prompt.len) i else 0;
 }

@@ -261,9 +261,12 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
         const mark = o.arena.mark();
         defer o.arena.release(mark);
         try o.rms(h, w.input_norm, x, B, hd, c.eps);
-        const dyn = try o.project(x, w.attn_conv, B, false);
         const xin = try take(o, net.act, B * hd);
-        try dops.dynConv(o, x, dyn, w.attn_base, null, xin, B, hd, c.group, 0, block);
+        const dyn = (try dops.projectDynConv(o, x, w.attn_conv, w.attn_base, xin, B, hd, c.group, block)) orelse blk: {
+            const d = try o.project(x, w.attn_conv, B, false);
+            try dops.dynConv(o, x, d, w.attn_base, null, xin, B, hd, c.group, 0, block);
+            break :blk d;
+        };
         var outs: [4]Tensor = undefined;
         const q, const k, const v = if (try o.projectGroup(xin, &.{ w.q, w.k, w.v }, B, &outs))
             .{ outs[0], outs[1], outs[2] }
@@ -285,11 +288,15 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
         // the ring holds absorbed rows only (block keys come from k32 and v); causal masks block rows past local
         try dops.attention(o, q32, k32, v, attentionMask(c.causal, dev, l), dev + l.segs, shape, parts, att);
         const attn = try o.project(att, w.o, B, false);
-        try dops.dynConv(o, attn, dyn, w.attn_base, h, h2, B, hd, c.group, 1, block);
-        try o.rms(h2, w.post_norm, x, B, hd, c.eps);
-        const mdyn = try o.project(x, w.mlp_conv, B, false);
-        try dops.dynConv(o, x, mdyn, w.mlp_base, null, xin, B, hd, c.group, 0, block);
-        const act = if (try o.projectSwiglu(xin, w.gate, w.up, B)) |fused| fused else blk: {
+        const mdyn = (try dops.projectRmsDynConv(o, attn, dyn, w.attn_base, h, w.post_norm, h2, x, w.mlp_conv, w.mlp_base, xin, null, B, hd, c.group, block, c.eps)) orelse blk: {
+            try dops.dynConv(o, attn, dyn, w.attn_base, h, h2, B, hd, c.group, 1, block);
+            try o.rms(h2, w.post_norm, x, B, hd, c.eps);
+            if (try dops.projectDynConv(o, x, w.mlp_conv, w.mlp_base, xin, B, hd, c.group, block)) |d| break :blk d;
+            const d = try o.project(x, w.mlp_conv, B, false);
+            try dops.dynConv(o, x, d, w.mlp_base, null, xin, B, hd, c.group, 0, block);
+            break :blk d;
+        };
+        const act = if (try o.projectSwiglu(xin, w.gate, w.up, B) orelse try o.projectPairSilu(xin, w.gate, w.up, B)) |fused| fused else blk: {
             const gate, const up = if (try o.projectGroup(xin, &.{ w.gate, w.up }, B, &outs))
                 .{ outs[0], outs[1] }
             else

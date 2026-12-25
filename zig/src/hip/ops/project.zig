@@ -28,7 +28,7 @@ fn affineOf(proj: Projection, h: mlx.Matrix) Affine {
         .bf16 => .bf16,
         .f16 => .f16,
     };
-    return .{ .words = h.words, .scale = h.scale, .bias = h.bias, .tables = tables, .n = proj.n, .k = proj.k, .bits = h.bits, .group = h.group, .partial = proj.partial };
+    return .{ .words = h.words, .scale = h.scale, .bias = h.bias, .tables = tables, .n = proj.n, .k = proj.k, .bits = h.bits, .group = h.group, .partial = proj.partial, .packed_w12 = h.packed_w12 };
 }
 
 /// matmul(x, proj) for a projection of any format: fp32 when `f32_out`, else x's kind (the MLX rules of `affine`).
@@ -299,6 +299,26 @@ pub fn affine(o: Ops, x: Tensor, w: Affine, m: usize, f32_out: bool) Error!Tenso
     var half = false;
     const z = o.l;
     const shape = shapeOf(o, x, w, m);
+    if (wmma12(o, x, &.{w}, m)) |fs| {
+        const out = try o.arena.take(m * n * @as(usize, if (f32_out) 4 else 2));
+        const pk: c_int = if (w.packed_w12) 3 else kind;
+        try fs.go(z.r, .{
+            .x = x.ptr,
+            .words = w.words,
+            .scale = .{ .p = w.scale, .kind = pk },
+            .bias = .{ .p = w.bias, .kind = pk },
+            .out = if (f32_out) out else 0,
+            .m = int(m),
+            .n = int(n),
+            .k = int(w.k),
+            .bits = w.bits,
+            .group = w.group,
+            .fp16 = 0,
+            .out16 = if (f32_out) 0 else out,
+        }, .{}, o.stream);
+        return .{ .ptr = out, .kind = if (f32_out) .f32 else x.kind };
+    }
+    if (w.packed_w12) return error.BadShape;
     const tile = z.affine.choose(.project, if (o.prefill) .prefill else .decode, shape) orelse return error.BadShape;
     half = !f32_out and tile.roundsAct(shape);
     const out = try o.arena.take(m * n * @as(usize, if (half) 2 else 4));
@@ -340,7 +360,11 @@ pub fn affineGroup(o: Ops, x: Tensor, ws: []const Affine, m: usize, outs: []Tens
     const kind = ws[0].tables.table();
     var widest_w = ws[0];
     widest_w.n = widest;
-    if (z.affine.choose(.group, .decode, shapeOf(o, x, widest_w, m)) == null) return false;
+    const fast = wmma12(o, x, ws, m);
+    if (fast == null) {
+        for (ws) |w| if (w.packed_w12) return false;
+        if (z.affine.choose(.group, .decode, shapeOf(o, x, widest_w, m)) == null) return false;
+    }
     var sides: [4]affine_launch.Side = undefined;
     for (ws, outs[0..ws.len], sides[0..ws.len]) |w, *out, *side| {
         out.* = .{ .ptr = try o.arena.take(m * w.n * 2), .kind = x.kind };
@@ -359,8 +383,73 @@ pub fn affineGroup(o: Ops, x: Tensor, ws: []const Affine, m: usize, outs: []Tens
         .group = int(ws[0].group),
         .fp16 = @intFromBool(x.kind == .f16),
     };
+    if (fast) |fs| {
+        var parg = arg;
+        if (ws[0].packed_w12) {
+            parg.scale.kind = 3;
+            parg.bias.kind = 3;
+        }
+        var group: affine_launch.StreamSides = .{ .count = @intCast(ws.len), .out_half = 1 };
+        for (sides[0..ws.len], 0..) |side, at| {
+            group.words[at] = side.words;
+            group.scale[at] = side.scale;
+            group.bias[at] = side.bias;
+            group.out[at] = side.out;
+            group.n[at] = side.n;
+        }
+        try fs.go(z.r, parg, group, o.stream);
+        return true;
+    }
     try z.affine.groupRun(z.r, arg, sides[0..ws.len], true, o.stream);
     return true;
+}
+
+/// silu(x gate) * up in x kind in one gfx12 WMMA launch for a drafter rows; null where the tile does not take them.
+pub fn projectPairSilu(o: Ops, x: Tensor, gate: Projection, up: Projection, m: usize) Error!?Tensor {
+    const g = switch (gate.handle orelse return null) {
+        .mlx => |h| affineOf(gate, h),
+        .dense, .bf16 => return null,
+    };
+    const u = switch (up.handle orelse return null) {
+        .mlx => |h| affineOf(up, h),
+        .dense, .bf16 => return null,
+    };
+    if (m > @import("../launches/affine_wmma12.zig").pair_rows or g.n != u.n or g.k != u.k or g.group != u.group or g.tables != u.tables) return null;
+    const fs = wmma12(o, x, &.{ g, u }, m) orelse return null;
+    const out = try o.arena.take(m * g.n * 2);
+    const kind: c_int = if (g.packed_w12) 3 else g.tables.table();
+    var sides: affine_launch.StreamSides = .{ .count = 2, .out_half = 1 };
+    for ([2]Affine{ g, u }, 0..) |w, at| {
+        sides.words[at] = w.words;
+        sides.scale[at] = w.scale;
+        sides.bias[at] = w.bias;
+        sides.out[at] = out;
+        sides.n[at] = int(w.n);
+    }
+    try fs.goPair(o.l.r, .{
+        .x = x.ptr,
+        .words = 0,
+        .scale = .{ .p = 0, .kind = kind },
+        .bias = .{ .p = 0, .kind = kind },
+        .out = 0,
+        .m = int(m),
+        .n = int(g.n),
+        .k = int(g.k),
+        .bits = int(g.bits),
+        .group = int(g.group),
+        .fp16 = 0,
+    }, sides, o.stream);
+    return .{ .ptr = out, .kind = x.kind };
+}
+
+fn wmma12(o: Ops, x: Tensor, ws: []const Affine, m: usize) ?*const @import("../launches/affine_wmma12.zig").Functions {
+    const fs = if (o.l.affine.wmma12) |*fs| fs else return null;
+    if (o.prefill or o.window or !o.fused() or x.kind != .bf16 or x.ptr % 16 != 0) return null;
+    for (ws) |w| {
+        if (w.partial or w.tables == .f32 or w.words % 16 != 0) return null;
+        if (!@import("../launches/affine_wmma12.zig").takes(m, w.k, w.bits, w.group, o.draft)) return null;
+    }
+    return fs;
 }
 
 /// Routed gate and up in one launch, silu(gate) * up as epilogue into x's kind; null when the tile cannot.
@@ -509,4 +598,23 @@ test "nvfp4Group and projectSwiglu accept packed records on the counting stream 
     try std.testing.expect((try projectSwiglu(o, x, packed_q, packed_q, 16)) != null);
     try std.testing.expect((try projectSwiglu(o, x, packed_q, packed_k, 16)) == null);
     try std.testing.expect((try projectSwiglu(o, x, packed_q, unpacked, 16)) == null);
+}
+
+test "packed_w12 propagates through affineOf and refuses non-wmma12 fallback" {
+    const proj: Projection = .{
+        .n = 256,
+        .k = 1024,
+        .handle = .{ .mlx = .{ .words = 64, .scale = 128, .bias = 192, .tables = .bf16, .bits = 4, .group = 64, .packed_w12 = true } },
+    };
+    const w = affineOf(proj, proj.handle.?.mlx);
+    try std.testing.expect(w.packed_w12);
+    var arena = @import("../arena.zig").Arena.counting();
+    var l: @import("../launches.zig").Launcher = undefined;
+    l.fuse = true;
+    l.affine.wmma12 = null;
+    const o: Ops = .{ .l = &l, .bf16 = true, .stream = counting, .arena = &arena, .draft = true };
+    const x = Tensor{ .ptr = 64, .kind = .bf16 };
+    try std.testing.expectError(error.BadShape, affine(o, x, w, 16, false));
+    var outs: [4]Tensor = undefined;
+    try std.testing.expect(!(try affineGroup(o, x, &.{ w, w }, 16, &outs)));
 }
